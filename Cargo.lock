@@ -2417,6 +2417,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "reach-amf-sys"
+version = "0.0.1"
+
+[[package]]
 name = "reach-net"
 version = "0.0.1"
 dependencies = [
@@ -2898,7 +2902,9 @@ name = "spike-capture-encode"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "clap",
  "hdrhistogram",
+ "reach-amf-sys",
  "windows 0.101.0",
 ]
 

@@ -7,6 +7,9 @@ use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LE
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 
 pub struct Captured {
     /// Index into the duplicator's texture pool holding this frame (BGRA8).
@@ -20,7 +23,7 @@ pub struct Captured {
 pub struct Duplicator {
     pub device: ID3D11Device,
     pub context: ID3D11DeviceContext,
-    dup: IDXGIOutputDuplication,
+    dup: Option<IDXGIOutputDuplication>,
     pub width: u32,
     pub height: u32,
     pub adapter_name: String,
@@ -31,8 +34,9 @@ pub struct Duplicator {
 }
 
 impl Duplicator {
-    /// Duplicate output `output_index` of the first adapter that has it.
-    pub fn new(output_index: u32, pool_size: usize) -> Result<Self> {
+    /// Duplicate output `output_index` of the first adapter that has it. With `capture = false`
+    /// only the device and texture pool are created (for synthetic sources).
+    pub fn new(output_index: u32, pool_size: usize, capture: bool) -> Result<Self> {
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1().context("CreateDXGIFactory1")?;
             let mut found = None;
@@ -73,14 +77,25 @@ impl Duplicator {
             }
 
             let output1: IDXGIOutput1 = output.cast()?;
-            let dup = match output.cast::<IDXGIOutput5>() {
-                Ok(o5) => o5
-                    .DuplicateOutput1(&device, 0, &[DXGI_FORMAT_B8G8R8A8_UNORM])
-                    .context("DuplicateOutput1")?,
-                Err(_) => output1.DuplicateOutput(&device).context("DuplicateOutput")?,
+            // Physical pixels everywhere; DuplicateOutput1 also requires per-monitor-v2 awareness.
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let (dup, width, height) = if capture {
+                let dup = match output
+                    .cast::<IDXGIOutput5>()
+                    .and_then(|o5| o5.DuplicateOutput1(&device, 0, &[DXGI_FORMAT_B8G8R8A8_UNORM]))
+                {
+                    Ok(d) => d,
+                    Err(e) => {
+                        eprintln!("DuplicateOutput1 unavailable ({e}); falling back to DuplicateOutput");
+                        output1.DuplicateOutput(&device).context("DuplicateOutput")?
+                    }
+                };
+                let desc = dup.GetDesc();
+                (Some(dup), desc.ModeDesc.Width, desc.ModeDesc.Height)
+            } else {
+                let r = output.GetDesc()?.DesktopCoordinates;
+                (None, (r.right - r.left) as u32, (r.bottom - r.top) as u32)
             };
-            let desc = dup.GetDesc();
-            let (width, height) = (desc.ModeDesc.Width, desc.ModeDesc.Height);
 
             let tex_desc = D3D11_TEXTURE2D_DESC {
                 Width: width,
@@ -120,17 +135,37 @@ impl Duplicator {
         &self.pool[slot]
     }
 
+    /// Re-create the texture pool at a different size (synthetic mode only).
+    pub fn resize_pool(&mut self, width: u32, height: u32) -> Result<()> {
+        anyhow::ensure!(self.dup.is_none(), "cannot resize a capturing duplicator");
+        unsafe {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            self.pool[0].GetDesc(&mut desc);
+            desc.Width = width;
+            desc.Height = height;
+            for t in self.pool.iter_mut() {
+                let mut n = None;
+                self.device.CreateTexture2D(&desc, None, Some(&mut n))?;
+                *t = n.unwrap();
+            }
+        }
+        self.width = width;
+        self.height = height;
+        Ok(())
+    }
+
     /// Wait up to `timeout_ms` for a new desktop frame and copy it into the next pool slot.
     /// Returns `None` on timeout or for cursor-only updates.
     pub fn acquire(&mut self, timeout_ms: u32) -> Result<Option<Captured>> {
+        let Some(dup) = self.dup.clone() else { anyhow::bail!("capture disabled") };
         unsafe {
             if self.holding {
-                let _ = self.dup.ReleaseFrame();
+                let _ = dup.ReleaseFrame();
                 self.holding = false;
             }
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource = None;
-            match self.dup.AcquireNextFrame(timeout_ms, &mut info, &mut resource) {
+            match dup.AcquireNextFrame(timeout_ms, &mut info, &mut resource) {
                 Ok(()) => {}
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
                 Err(e) => return Err(e).context("AcquireNextFrame (access lost? re-create duplicator)"),
@@ -147,7 +182,7 @@ impl Duplicator {
             self.next_slot = (self.next_slot + 1) % self.pool.len();
             self.context.CopyResource(&self.pool[slot], &tex);
             // Release immediately so DWM can keep composing; the copy is queued on the GPU.
-            let _ = self.dup.ReleaseFrame();
+            let _ = dup.ReleaseFrame();
             self.holding = false;
             Ok(Some(Captured {
                 slot,

@@ -1,0 +1,105 @@
+//! AMF component IDs and property names (wide-string macros in the C headers).
+//!
+//! Every constant is a NUL-terminated UTF-16 string suitable for `*const wchar_t`.
+
+macro_rules! wide {
+    ($($(#[$m:meta])* $name:ident = $s:literal;)*) => {$(
+        $(#[$m])*
+        pub const $name: &[u16] = &{
+            const S: &str = concat!($s, "\0");
+            let b = S.as_bytes();
+            let mut out = [0u16; S.len()];
+            let mut i = 0;
+            while i < b.len() {
+                out[i] = b[i] as u16;
+                i += 1;
+            }
+            out
+        };
+    )*};
+}
+
+// Components
+wide! {
+    VIDEO_ENCODER_HEVC = "AMFVideoEncoderHW_HEVC";
+    VIDEO_ENCODER_AV1 = "AMFVideoEncoderHW_AV1";
+    VIDEO_ENCODER_AVC = "AMFVideoEncoderVCE_AVC";
+    VIDEO_CONVERTER = "AMFVideoConverter";
+}
+
+// Video converter
+wide! {
+    CONVERTER_OUTPUT_FORMAT = "OutputFormat";
+    CONVERTER_MEMORY_TYPE = "MemoryType";
+    CONVERTER_OUTPUT_SIZE = "OutputSize";
+    CONVERTER_COLOR_PROFILE = "ColorProfile";
+    CONVERTER_OUTPUT_COLOR_RANGE = "OutputColorRange";
+}
+
+// HEVC encoder
+wide! {
+    HEVC_USAGE = "HevcUsage";
+    HEVC_PROFILE = "HevcProfile";
+    HEVC_FRAMESIZE = "HevcFrameSize";
+    HEVC_FRAMERATE = "HevcFrameRate";
+    HEVC_QUALITY_PRESET = "HevcQualityPreset";
+    HEVC_LOWLATENCY_MODE = "LowLatencyInternal";
+    HEVC_RATE_CONTROL_METHOD = "HevcRateControlMethod";
+    HEVC_TARGET_BITRATE = "HevcTargetBitrate";
+    HEVC_PEAK_BITRATE = "HevcPeakBitrate";
+    HEVC_VBV_BUFFER_SIZE = "HevcVBVBufferSize";
+    HEVC_INITIAL_VBV_BUFFER_FULLNESS = "HevcInitialVBVBufferFullness";
+    HEVC_ENFORCE_HRD = "HevcEnforceHRD";
+    HEVC_FILLER_DATA_ENABLE = "HevcFillerDataEnable";
+    HEVC_PREENCODE_ENABLE = "HevcRateControlPreAnalysisEnable";
+    HEVC_GOP_SIZE = "HevcGOPSize";
+    HEVC_NUM_GOPS_PER_IDR = "HevcGOPSPerIDR";
+    HEVC_HEADER_INSERTION_MODE = "HevcHeaderInsertionMode";
+    HEVC_MAX_NUM_REFRAMES = "HevcMaxNumRefFrames";
+    HEVC_INTRA_REFRESH_NUM_CTBS_PER_SLOT = "HevcIntraRefreshCTBsNumberPerSlot";
+    HEVC_QUERY_TIMEOUT = "HevcQueryTimeout";
+    HEVC_INPUT_QUEUE_SIZE = "HevcInputQueueSize";
+    /// Per-surface: force IDR etc.
+    HEVC_FORCE_PICTURE_TYPE = "HevcForcePictureType";
+    /// Per-surface: emit VPS/SPS/PPS with this frame.
+    HEVC_INSERT_HEADER = "HevcInsertHeader";
+    /// Per-output-buffer: IDR / I / P.
+    HEVC_OUTPUT_DATA_TYPE = "HevcOutputDataType";
+}
+
+// AV1 encoder
+wide! {
+    AV1_USAGE = "Av1Usage";
+    AV1_FRAMESIZE = "Av1FrameSize";
+    AV1_FRAMERATE = "Av1FrameRate";
+    AV1_QUALITY_PRESET = "Av1QualityPreset";
+    AV1_ENCODING_LATENCY_MODE = "Av1EncodingLatencyMode";
+    AV1_RATE_CONTROL_METHOD = "Av1RateControlMethod";
+    AV1_TARGET_BITRATE = "Av1TargetBitrate";
+    AV1_PEAK_BITRATE = "Av1PeakBitrate";
+    AV1_VBV_BUFFER_SIZE = "Av1VBVBufferSize";
+    AV1_ENFORCE_HRD = "Av1EnforceHRD";
+    AV1_FILLER_DATA = "Av1FillerData";
+    AV1_GOP_SIZE = "Av1GOPSize";
+    AV1_HEADER_INSERTION_MODE = "Av1HeaderInsertionMode";
+    AV1_ALIGNMENT_MODE = "Av1AlignmentMode";
+    AV1_MAX_NUM_REFRAMES = "Av1MaxNumRefFrames";
+    AV1_INTRA_REFRESH_MODE = "Av1IntraRefreshMode";
+    AV1_QUERY_TIMEOUT = "Av1QueryTimeout";
+    AV1_INPUT_QUEUE_SIZE = "Av1InputQueueSize";
+    /// Per-surface: force key frame.
+    AV1_FORCE_FRAME_TYPE = "Av1ForceFrameType";
+    AV1_FORCE_INSERT_SEQUENCE_HEADER = "Av1ForceInsertSequenceHeader";
+    /// Per-output-buffer.
+    AV1_OUTPUT_FRAME_TYPE = "Av1OutputFrameType";
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn wide_strings_are_nul_terminated_utf16() {
+        let s = super::HEVC_USAGE;
+        assert_eq!(*s.last().unwrap(), 0);
+        assert_eq!(String::from_utf16(&s[..s.len() - 1]).unwrap(), "HevcUsage");
+    }
+}

@@ -1,0 +1,12 @@
+[package]
+name = "reach-amf-sys"
+description = "Raw FFI bindings to the AMD AMF C interface (Windows)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
