@@ -1,0 +1,17 @@
+[package]
+name = "spike-wayland-input"
+description = "Phase 0 spike: Hyprland/Wayland pointer lock, relative motion, custom cursor, fractional scale"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# No xkbcommon: Reach forwards physical keys (evdev -> USB HID usages), not keysyms.
+smithay-client-toolkit = { version = "0.21.1", default-features = false }
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "unstable", "staging"] }
+anyhow = "1"
+
+[lints]
+workspace = true
