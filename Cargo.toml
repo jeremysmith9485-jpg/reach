@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/*",
+    "spikes/*",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+rust-version = "1.85"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+
+[profile.release]
+debug = 1
+lto = "thin"
+codegen-units = 4
+
+# Spikes and benches should measure optimized code but stay debuggable.
+[profile.bench]
+debug = 1

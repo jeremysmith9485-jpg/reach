@@ -1,0 +1,19 @@
+/target
+**/*.rs.bk
+*.pdb
+*.etl
+/out
+/third_party/*/build
+.idea/
+.vscode/
+*.swp
+# Android
+clients/android/.gradle/
+clients/android/build/
+clients/android/app/build/
+clients/android/local.properties
+# Spike capture dumps
+*.h265
+*.hevc
+*.ivf
+*.h264

@@ -1,0 +1,17 @@
+[package]
+name = "spike-capture-encode"
+description = "Phase 0 spike: DXGI Desktop Duplication -> AMF hardware encode, zero-copy, with timing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_LibraryLoader", "Win32_System_Performance"] }
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+hdrhistogram = "7.6.0"
