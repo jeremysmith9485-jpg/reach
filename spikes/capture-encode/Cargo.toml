@@ -8,7 +8,7 @@ publish = false
 
 [target.'cfg(windows)'.dependencies]
 reach-amf-sys = { version = "0.0.1", path = "../../crates/reach-amf-sys" }
-windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_LibraryLoader", "Win32_System_Performance", "Win32_UI_HiDpi", "Win32_Graphics_Gdi", "Win32_System_StationsAndDesktops", "Win32_System_RemoteDesktop"] }
+windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_LibraryLoader", "Win32_System_Performance", "Win32_UI_HiDpi", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Threading", "Win32_System_StationsAndDesktops", "Win32_System_RemoteDesktop"] }
 
 [lints]
 workspace = true

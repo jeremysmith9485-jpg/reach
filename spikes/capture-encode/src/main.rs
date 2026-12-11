@@ -10,6 +10,8 @@
 mod amf;
 #[cfg(windows)]
 mod dda;
+#[cfg(windows)]
+mod gpu_priority;
 
 #[cfg(not(windows))]
 fn main() {
@@ -42,6 +44,9 @@ struct Args {
     /// Override encode height (synthetic mode only).
     #[arg(long)]
     height: Option<u32>,
+    /// Raise GPU scheduling priority (REALTIME needs an elevated/admin terminal).
+    #[arg(long)]
+    gpu_priority: bool,
     /// Write the elementary stream to this file.
     #[arg(long)]
     out: Option<std::path::PathBuf>,
@@ -65,6 +70,9 @@ fn main() -> anyhow::Result<()> {
     }
     let (w, h) = (dup.width, dup.height);
     println!("adapter: {}  output: {}x{}", dup.adapter_name, w, h);
+    if args.gpu_priority {
+        gpu_priority::raise(&dup.device);
+    }
 
     let rt = amf::Runtime::load()?;
     let ctx = rt.context_dx11(&dup.device)?;

@@ -23,6 +23,7 @@ pub struct Captured {
 pub struct Duplicator {
     pub device: ID3D11Device,
     pub context: ID3D11DeviceContext,
+    output: Option<IDXGIOutput>,
     dup: Option<IDXGIOutputDuplication>,
     pub width: u32,
     pub height: u32,
@@ -119,6 +120,7 @@ impl Duplicator {
             Ok(Self {
                 device,
                 context,
+                output: Some(output),
                 dup,
                 width,
                 height,
@@ -133,6 +135,40 @@ impl Duplicator {
 
     pub fn texture(&self, slot: usize) -> &ID3D11Texture2D {
         &self.pool[slot]
+    }
+
+    /// Re-create the duplication after `DXGI_ERROR_ACCESS_LOST` (mode change, fullscreen
+    /// transition, secure desktop). Keeps the device, so encoder state stays valid.
+    pub fn recreate(&mut self) -> Result<()> {
+        let output = self.output.clone().context("no output")?;
+        self.dup = None;
+        self.holding = false;
+        let mut last_err = None;
+        for _ in 0..50 {
+            let r = unsafe {
+                output
+                    .cast::<IDXGIOutput5>()
+                    .and_then(|o5| o5.DuplicateOutput1(&self.device, 0, &[DXGI_FORMAT_B8G8R8A8_UNORM]))
+            };
+            match r {
+                Ok(d) => {
+                    let desc = unsafe { d.GetDesc() };
+                    if (desc.ModeDesc.Width, desc.ModeDesc.Height) != (self.width, self.height) {
+                        eprintln!(
+                            "output size changed to {}x{} (encoder would need re-init)",
+                            desc.ModeDesc.Width, desc.ModeDesc.Height
+                        );
+                    }
+                    self.dup = Some(d);
+                    return Ok(());
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+        }
+        Err(last_err.unwrap()).context("re-create duplication")
     }
 
     /// Re-create the texture pool at a different size (synthetic mode only).
@@ -168,6 +204,11 @@ impl Duplicator {
             match dup.AcquireNextFrame(timeout_ms, &mut info, &mut resource) {
                 Ok(()) => {}
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
+                Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
+                    eprintln!("[dda] access lost ({e}) - recreating duplication");
+                    self.recreate()?;
+                    return Ok(None);
+                }
                 Err(e) => return Err(e).context("AcquireNextFrame (access lost? re-create duplicator)"),
             }
             self.holding = true;
