@@ -98,6 +98,11 @@ struct
 } Options;
 vector<tuple<int, int, int, int>> monitorModes;
 vector< DISPLAYCONFIG_VIDEO_SIGNAL_INFO> s_KnownMonitorModes2;
+// REACH-PATCH v1: registry of live monitors so pipe commands can change their modes at runtime.
+std::mutex g_ReachMonitorsMutex;
+std::vector<IDDCX_MONITOR> g_ReachMonitors;
+void CreateTargetMode(IDDCX_TARGET_MODE& Mode, UINT Width, UINT Height, UINT VSyncNum, UINT VSyncDen);
+void CreateTargetMode2(IDDCX_TARGET_MODE2& Mode, UINT Width, UINT Height, UINT VSyncNum, UINT VSyncDen);
 UINT numVirtualDisplays;
 wstring gpuname;
 wstring confpath = L"C:\\VirtualDisplayDriver";
@@ -2177,6 +2182,56 @@ void ReloadDriver(HANDLE hPipe) {
 }
 
 
+// REACH: make WxH@Hz the preferred mode of every live monitor without reloading the driver.
+// The caller (Reach host) then applies it with SetDisplayConfig/ChangeDisplaySettingsEx.
+std::string ReachSetMode(UINT width, UINT height, UINT hz)
+{
+	if (width < 640 || height < 480 || width > 7680 || height > 4320 || (width & 1) || (height & 1) || hz < 24 || hz > 500) {
+		return "ERROR SETMODE_INVALID";
+	}
+	vector<tuple<int, int, int, int>> candidates;
+	candidates.emplace_back(static_cast<int>(width), static_cast<int>(height), static_cast<int>(hz), 1);
+	for (const auto& m : monitorModes) {
+		candidates.push_back(m);
+	}
+	SetMonitorModes(candidates); // new mode first (preferred); dedupes and caps the list
+
+	std::lock_guard<std::mutex> lock(g_ReachMonitorsMutex);
+	if (g_ReachMonitors.empty()) {
+		return "ERROR SETMODE_NO_MONITOR";
+	}
+	const bool v2 = IDD_IS_FIELD_AVAILABLE(IDD_CX_CLIENT_CONFIG, EvtIddCxAdapterQueryTargetInfo);
+	for (auto monitor : g_ReachMonitors) {
+		NTSTATUS status;
+		if (v2) {
+			std::vector<IDDCX_TARGET_MODE2> modes(monitorModes.size());
+			for (size_t i = 0; i < monitorModes.size(); ++i) {
+				CreateTargetMode2(modes[i], std::get<0>(monitorModes[i]), std::get<1>(monitorModes[i]), std::get<2>(monitorModes[i]), std::get<3>(monitorModes[i]));
+			}
+			IDARG_IN_UPDATEMODES2 in{};
+			in.Reason = IDDCX_UPDATE_REASON_OTHER;
+			in.TargetModeCount = static_cast<UINT>(modes.size());
+			in.pTargetModes = modes.data();
+			status = IddCxMonitorUpdateModes2(monitor, &in);
+		}
+		else {
+			std::vector<IDDCX_TARGET_MODE> modes(monitorModes.size());
+			for (size_t i = 0; i < monitorModes.size(); ++i) {
+				CreateTargetMode(modes[i], std::get<0>(monitorModes[i]), std::get<1>(monitorModes[i]), std::get<2>(monitorModes[i]), std::get<3>(monitorModes[i]));
+			}
+			IDARG_IN_UPDATEMODES in{};
+			in.Reason = IDDCX_UPDATE_REASON_OTHER;
+			in.TargetModeCount = static_cast<UINT>(modes.size());
+			in.pTargetModes = modes.data();
+			status = IddCxMonitorUpdateModes(monitor, &in);
+		}
+		if (!NT_SUCCESS(status)) {
+			return "ERROR SETMODE_UPDATE " + std::to_string(status);
+		}
+	}
+	return "OK SETMODE " + std::to_string(width) + " " + std::to_string(height) + " " + std::to_string(hz) +
+		" modes=" + std::to_string(monitorModes.size()) + (v2 ? " v2" : " v1");
+}
 void HandleClient(HANDLE hPipe) {
 	g_pipeHandle = hPipe;
 	vddlog("p", "Client Handling Enabled");
@@ -2385,6 +2440,18 @@ void HandleClient(HANDLE hPipe) {
 			}
 			else {
 				SendToPipe("ERROR INVALID_REENCODECOUNT");
+			}
+		}
+		else if (wcsncmp(buffer, L"SETMODE ", 8) == 0) { // REACH
+			UINT w = 0, h = 0, hz = 60;
+			if (swscanf_s(buffer + 8, L"%u %u %u", &w, &h, &hz) < 2) {
+				SendToPipe("ERROR SETMODE_PARSE");
+			}
+			else if (!IsPipeClientAdministrator(hPipe)) {
+				SendToPipe("ERROR SETMODE_ACCESS_DENIED");
+			}
+			else {
+				SendToPipe(ReachSetMode(w, h, hz));
 			}
 		}
 		else if (wcsncmp(buffer, L"PING", 4) == 0) {
@@ -3924,6 +3991,11 @@ void IndirectDeviceContext::CreateMonitor(unsigned int index)
 	WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, IndirectDeviceContextWrapper);
 	attributes.EvtCleanupCallback = [](WDFOBJECT object) {
 		auto* context = WdfObjectGet_IndirectDeviceContextWrapper(object);
+		{
+			std::lock_guard<std::mutex> reachLock(g_ReachMonitorsMutex); // REACH
+			auto monitor = reinterpret_cast<IDDCX_MONITOR>(object);
+			g_ReachMonitors.erase(std::remove(g_ReachMonitors.begin(), g_ReachMonitors.end(), monitor), g_ReachMonitors.end());
+		}
 		delete context->i2c;
 		context->i2c = nullptr;
 	};
@@ -3964,6 +4036,10 @@ void IndirectDeviceContext::CreateMonitor(unsigned int index)
 		status = IddCxMonitorArrival(created.MonitorObject, &arrived);
 		if (NT_SUCCESS(status)) {
 			m_Monitor = created.MonitorObject;
+			{
+				std::lock_guard<std::mutex> reachLock(g_ReachMonitorsMutex); // REACH
+				g_ReachMonitors.push_back(created.MonitorObject);
+			}
 		}
 		else {
 			WdfObjectDelete(created.MonitorObject);

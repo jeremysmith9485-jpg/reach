@@ -3002,6 +3002,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "spike-vdd"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "clap",
+ "windows 0.101.0",
+]
+
+[[package]]
 name = "spike-wayland-input"
 version = "0.0.1"
 dependencies = [

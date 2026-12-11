@@ -17,3 +17,7 @@ clients/android/local.properties
 *.hevc
 *.ivf
 *.h264
+
+# Downloaded Windows SDK/WDK NuGet packages (drivers/reach-vdd/build.ps1)
+/third_party/winkits/
+/drivers/reach-vdd/out/
