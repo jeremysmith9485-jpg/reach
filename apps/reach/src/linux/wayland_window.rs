@@ -324,13 +324,17 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         }
 
         if let Some(guard) = conn.prepare_read() {
+            let conn_fd = conn.as_fd();
+            let wake_fd = wake_rx.as_fd();
             let mut fds = [
-                PollFd::new(conn.as_fd(), PollFlags::IN),
-                PollFd::new(wake_rx.as_fd(), PollFlags::IN),
+                PollFd::new(&conn_fd, PollFlags::IN),
+                PollFd::new(&wake_fd, PollFlags::IN),
             ];
             let ts = Timespec { tv_sec: 0, tv_nsec: 25_000_000 };
             let _ = poll(&mut fds, Some(&ts));
-            if !fds[0].revents().is_empty() {
+            let wl_ready = !fds[0].revents().is_empty();
+            drop(fds);
+            if wl_ready {
                 let _ = guard.read();
             } else {
                 drop(guard);

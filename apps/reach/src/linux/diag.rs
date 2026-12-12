@@ -2,7 +2,7 @@ use std::ffi::CStr;
 
 use ash::vk;
 use reach_media::nvdec;
-use wayland_client::globals::registry_queue_init;
+use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::wl_registry;
 use wayland_client::{Connection, Dispatch, QueueHandle};
 
@@ -10,12 +10,12 @@ use crate::state::SharedHandle;
 
 struct ProbeDummy;
 
-impl Dispatch<wl_registry::WlRegistry, ()> for ProbeDummy {
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for ProbeDummy {
     fn event(
         _: &mut Self,
         _: &wl_registry::WlRegistry,
         _: wl_registry::Event,
-        _: &(),
+        _: &GlobalListContents,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
