@@ -1,0 +1,8 @@
+pub mod diag;
+pub mod wayland_window;
+
+use crate::state::SharedHandle;
+
+pub fn run_self_check(shared: &SharedHandle) {
+    diag::run_all_probes(shared);
+}

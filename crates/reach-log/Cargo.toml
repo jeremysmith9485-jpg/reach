@@ -1,0 +1,16 @@
+[package]
+name = "reach-log"
+description = "Structured logging, panic capture, diagnostic sections, and one-click Downloads export"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow = "1"
+chrono = "0.4"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[lints]
+workspace = true

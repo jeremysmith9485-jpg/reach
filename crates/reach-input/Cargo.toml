@@ -1,0 +1,12 @@
+[package]
+name = "reach-input"
+description = "Cross-platform keyboard scancode translation (Linux evdev <-> USB HID <-> Windows Set 1)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

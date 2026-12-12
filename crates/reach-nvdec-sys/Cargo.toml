@@ -1,0 +1,12 @@
+[package]
+name = "reach-nvdec-sys"
+description = "Runtime-loaded FFI types for NVIDIA CUDA Driver + NVDEC/CUVID (MIT nv-codec-headers)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

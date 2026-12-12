@@ -39,6 +39,11 @@
             <height>2160</height>
             <refresh_rate>60</refresh_rate>
         </resolution>
+        <resolution>
+            <width>7680</width>
+            <height>4320</height>
+            <refresh_rate>60</refresh_rate>
+        </resolution>
     </resolutions>
 
     <!-- === LOGGING CONFIGURATION === -->

@@ -1,0 +1,124 @@
+use std::ffi::CStr;
+
+use ash::vk;
+use reach_media::nvdec;
+use wayland_client::globals::registry_queue_init;
+use wayland_client::protocol::wl_registry;
+use wayland_client::{Connection, Dispatch, QueueHandle};
+
+use crate::state::SharedHandle;
+
+struct ProbeDummy;
+
+impl Dispatch<wl_registry::WlRegistry, ()> for ProbeDummy {
+    fn event(
+        _: &mut Self,
+        _: &wl_registry::WlRegistry,
+        _: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+pub fn probe_wayland() -> String {
+    let conn = match Connection::connect_to_env() {
+        Ok(c) => c,
+        Err(e) => {
+            return format!(
+                "Wayland compositor not connected ({e}). (Normal in headless environments without $WAYLAND_DISPLAY.)"
+            );
+        }
+    };
+    let (globals, _queue) = match registry_queue_init::<ProbeDummy>(&conn) {
+        Ok(v) => v,
+        Err(e) => return format!("Wayland registry init failed: {e}"),
+    };
+    let interesting = [
+        "zwp_pointer_constraints_v1",
+        "zwp_relative_pointer_manager_v1",
+        "wp_fractional_scale_manager_v1",
+        "wp_viewporter",
+        "wp_tearing_control_manager_v1",
+        "wp_cursor_shape_manager_v1",
+        "zwp_keyboard_shortcuts_inhibit_manager_v1",
+        "zwp_linux_dmabuf_v1",
+        "wl_data_device_manager",
+    ];
+    let list = globals.contents().clone_list();
+    let mut lines = vec![format!("Wayland globals ({} total):", list.len())];
+    for name in interesting {
+        if let Some(g) = list.iter().find(|g| g.interface == name) {
+            lines.push(format!("  [OK] {name} v{}", g.version));
+        } else {
+            lines.push(format!("  [--] {name} (not advertised)"));
+        }
+    }
+    lines.join("\n")
+}
+
+pub fn probe_vulkan() -> String {
+    let entry = match unsafe { ash::Entry::load() } {
+        Ok(e) => e,
+        Err(e) => return format!("Vulkan loader (libvulkan.so.1) unavailable: {e}"),
+    };
+    let app_info = vk::ApplicationInfo::default().api_version(vk::make_api_version(0, 1, 3, 0));
+    let inst_info = vk::InstanceCreateInfo::default().application_info(&app_info);
+    let inst = match unsafe { entry.create_instance(&inst_info, None) } {
+        Ok(i) => i,
+        Err(e) => return format!("vkCreateInstance failed: {e}"),
+    };
+    let mut lines = Vec::new();
+    match unsafe { inst.enumerate_physical_devices() } {
+        Ok(devs) => {
+            lines.push(format!("Vulkan physical devices ({}):", devs.len()));
+            for dev in devs {
+                let props = unsafe { inst.get_physical_device_properties(dev) };
+                let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
+                    .to_string_lossy()
+                    .into_owned();
+                let exts: Vec<String> = unsafe { inst.enumerate_device_extension_properties(dev) }
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|e| {
+                        unsafe { CStr::from_ptr(e.extension_name.as_ptr()) }
+                            .to_str()
+                            .ok()
+                            .map(str::to_owned)
+                    })
+                    .collect();
+                let has = |ext: &str| exts.iter().any(|x| x == ext);
+                lines.push(format!(
+                    "  - {name} (api {}.{}.{}) | video_decode_queue={} h265={} av1={}",
+                    vk::api_version_major(props.api_version),
+                    vk::api_version_minor(props.api_version),
+                    vk::api_version_patch(props.api_version),
+                    has("VK_KHR_video_decode_queue"),
+                    has("VK_KHR_video_decode_h265"),
+                    has("VK_KHR_video_decode_av1"),
+                ));
+            }
+        }
+        Err(e) => lines.push(format!("enumerate_physical_devices failed: {e}")),
+    }
+    unsafe { inst.destroy_instance(None) };
+    lines.join("\n")
+}
+
+pub fn run_all_probes(shared: &SharedHandle) {
+    let wl = probe_wayland();
+    reach_log::set_section("Linux Wayland Globals", &wl);
+
+    let vk = probe_vulkan();
+    reach_log::set_section("Linux Vulkan Probe", &vk);
+
+    let nv = nvdec::probe();
+    let nv_sum = nv.summary();
+    reach_log::set_section("Linux NVDEC Probe", &nv_sum);
+
+    let combined = format!("{wl}\n\n{vk}\n\n{nv_sum}");
+    if let Ok(mut g) = shared.lock() {
+        g.linux_diag_summary = combined;
+    }
+}

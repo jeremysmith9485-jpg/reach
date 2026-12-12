@@ -1,0 +1,1250 @@
+use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Write};
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use bytes::Bytes;
+use eframe::egui;
+use hdrhistogram::Histogram;
+use iroh::endpoint::presets;
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, TransportAddr};
+use reach_input::{evdev_to_hid, HID_LEFT_META, HID_RIGHT_META};
+use reach_media::{create_decoder, nvdec, BgraFrame, VideoDecoder};
+use reach_net::fec::Reassembler;
+use reach_net::ticket::ConnectionTicket;
+use reach_proto::control::{
+    encode_frame, ClientCaps, ClientMsg, Codec, DisplayRequest, FrameDecoder, HostMsg,
+    MouseButton, MouseMode, MouseModePolicy,
+};
+use reach_proto::datagram::{self, DatagramKind, MouseAbs, MouseRel};
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
+use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
+use smithay_client_toolkit::delegate_registry;
+use smithay_client_toolkit::globals::ProvidesBoundGlobal;
+use smithay_client_toolkit::output::{OutputHandler, OutputState};
+use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
+use smithay_client_toolkit::registry_handlers;
+use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
+use smithay_client_toolkit::seat::pointer_constraints::{
+    PointerConstraintsHandler, PointerConstraintsState,
+};
+use smithay_client_toolkit::seat::relative_pointer::{
+    RelativeMotionEvent, RelativePointerHandler, RelativePointerState,
+};
+use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
+use smithay_client_toolkit::shell::xdg::window::{
+    Window, WindowConfigure, WindowDecorations, WindowHandler,
+};
+use smithay_client_toolkit::shell::xdg::XdgShell;
+use smithay_client_toolkit::shell::WaylandSurface;
+use smithay_client_toolkit::shm::slot::{Buffer, SlotPool};
+use smithay_client_toolkit::shm::{Shm, ShmHandler};
+use wayland_client::globals::registry_queue_init;
+use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
+use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
+use wayland_protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
+};
+use wayland_protocols::wp::pointer_constraints::zv1::client::{
+    zwp_confined_pointer_v1, zwp_locked_pointer_v1, zwp_pointer_constraints_v1,
+};
+use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1;
+use wayland_protocols::wp::tearing_control::v1::client::{
+    wp_tearing_control_manager_v1, wp_tearing_control_v1,
+};
+use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
+
+use crate::state::SharedHandle;
+
+// Linux evdev keycodes (linux/input-event-codes.h)
+const KEY_ESC: u32 = 1;
+const KEY_Q: u32 = 16;
+const KEY_C: u32 = 46;
+const KEY_G: u32 = 34;
+const KEY_K: u32 = 37;
+const KEY_M: u32 = 50;
+const KEY_Z: u32 = 44;
+const KEY_LEFTCTRL: u32 = 29;
+const KEY_RIGHTCTRL: u32 = 97;
+const KEY_LEFTALT: u32 = 56;
+const KEY_RIGHTALT: u32 = 100;
+
+// Linux BTN_* evdev button codes
+const BTN_LEFT: u32 = 0x110;
+const BTN_RIGHT: u32 = 0x111;
+const BTN_MIDDLE: u32 = 0x112;
+const BTN_SIDE: u32 = 0x113;
+const BTN_EXTRA: u32 = 0x114;
+
+const CURSOR_TEST_SIZE: i32 = 32;
+
+pub enum WindowMode {
+    OfflineHyprlandTest,
+    LiveStream { ticket: ConnectionTicket },
+}
+
+enum NetToWayland {
+    Frame(BgraFrame),
+    HostMsg(HostMsg),
+    Status(String),
+    Closed(String),
+}
+
+enum WaylandToNet {
+    Ctrl(ClientMsg),
+    MouseAbs(MouseAbs),
+    MouseRel(MouseRel),
+}
+
+#[derive(Clone)]
+struct CachedCursor {
+    width: u16,
+    height: u16,
+    hotspot_x: u16,
+    hotspot_y: u16,
+    /// Premultiplied ARGB8888 little-endian bytes for `wl_shm::Format::Argb8888`.
+    argb: Vec<u8>,
+}
+
+pub fn spawn_window(shared: SharedHandle, ctx: egui::Context, mode: WindowMode) {
+    if let Ok(mut g) = shared.lock() {
+        if g.streaming_client {
+            return;
+        }
+        g.streaming_client = true;
+        g.client_status_line = match &mode {
+            WindowMode::OfflineHyprlandTest => "Offline Hyprland input test window open".into(),
+            WindowMode::LiveStream { ticket } => format!("Connecting to {}...", ticket.host_name),
+        };
+    }
+    ctx.request_repaint();
+
+    std::thread::Builder::new()
+        .name("reach-wayland-client".into())
+        .spawn(move || {
+            let res = run_window(shared.clone(), ctx.clone(), mode);
+            if let Err(e) = &res {
+                tracing::error!("Wayland window exited with error: {e:#}");
+            }
+            if let Ok(mut g) = shared.lock() {
+                g.streaming_client = false;
+                if let Err(e) = res {
+                    g.client_status_line = format!("Client error: {e}");
+                } else {
+                    g.client_status_line = "Client window closed".into();
+                }
+            }
+            ctx.request_repaint();
+        })
+        .ok();
+}
+
+fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -> Result<()> {
+    let conn = Connection::connect_to_env().context("connect to Wayland display")?;
+    let (globals, mut queue) = registry_queue_init::<App>(&conn)?;
+    let qh = queue.handle();
+
+    let compositor = CompositorState::bind(&globals, &qh).context("wl_compositor")?;
+    let shm = Shm::bind(&globals, &qh).context("wl_shm")?;
+    let xdg = XdgShell::bind(&globals, &qh).context("xdg_wm_base")?;
+
+    let surface = compositor.create_surface(&qh);
+    let title = match &mode {
+        WindowMode::OfflineHyprlandTest => {
+            "Reach — Hyprland Input Test (G=lock Esc=unlock C=cursor Q=quit)".to_string()
+        }
+        WindowMode::LiveStream { ticket } => format!("Reach — {}", ticket.host_name),
+    };
+    let window = xdg.create_window(surface.clone(), WindowDecorations::ServerDefault, &qh);
+    window.set_title(&title);
+    window.set_app_id("dev.reach.client");
+    window.set_min_size(Some((320, 240)));
+
+    let fractional_mgr = globals
+        .bind::<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, _, _>(&qh, 1..=1, ())
+        .ok();
+    let viewporter = globals.bind::<wp_viewporter::WpViewporter, _, _>(&qh, 1..=1, ()).ok();
+    let tearing_mgr = globals
+        .bind::<wp_tearing_control_manager_v1::WpTearingControlManagerV1, _, _>(&qh, 1..=1, ())
+        .ok();
+
+    let fractional = fractional_mgr.as_ref().map(|m| m.get_fractional_scale(&surface, &qh, ()));
+    let viewport = viewporter.as_ref().map(|v| v.get_viewport(&surface, &qh, ()));
+    if let Some(m) = &tearing_mgr {
+        let t = m.get_tearing_control(&surface, &qh, ());
+        t.set_presentation_hint(wp_tearing_control_v1::PresentationHint::Async);
+    }
+    window.commit();
+
+    let cursor_surface = compositor.create_surface(&qh);
+    let pool = SlotPool::new(16 << 20, &shm)?;
+    let cursor_pool = SlotPool::new(1 << 20, &shm)?;
+
+    let (wake_rx, wake_tx) = UnixStream::pair()?;
+    wake_rx.set_nonblocking(true)?;
+    wake_tx.set_nonblocking(true)?;
+
+    let (to_wl_tx, to_wl_rx) = mpsc::channel::<NetToWayland>();
+    let stop_flag = Arc::new(AtomicBool::new(false));
+
+    let (is_live, to_net_tx, net_thread) = match mode {
+        WindowMode::OfflineHyprlandTest => (false, None, None),
+        WindowMode::LiveStream { ticket } => {
+            let (tx, rx) = mpsc::channel::<WaylandToNet>();
+            let stop_c = stop_flag.clone();
+            let shared_c = shared.clone();
+            let ctx_c = egui_ctx.clone();
+            let wake_c = wake_tx.try_clone()?;
+            let handle = std::thread::Builder::new()
+                .name("reach-net-client".into())
+                .spawn(move || {
+                    let rt = match tokio::runtime::Runtime::new() {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let _ = to_wl_tx.send(NetToWayland::Closed(format!("{e:#}")));
+                            return;
+                        }
+                    };
+                    if let Err(e) =
+                        rt.block_on(run_net_client(ticket, to_wl_tx.clone(), rx, wake_c, stop_c, shared_c, ctx_c))
+                    {
+                        let _ = to_wl_tx.send(NetToWayland::Closed(format!("{e:#}")));
+                    }
+                })?;
+            (true, Some(tx), Some(handle))
+        }
+    };
+
+    let mut app = App {
+        registry_state: RegistryState::new(&globals),
+        seat_state: SeatState::new(&globals, &qh),
+        output_state: OutputState::new(&globals, &qh),
+        _compositor: compositor,
+        shm,
+        _xdg: xdg,
+        relative_state: RelativePointerState::bind(&globals, &qh),
+        constraints_state: PointerConstraintsState::bind(&globals, &qh),
+        window,
+        viewport,
+        _fractional: fractional,
+        pool,
+        cursor_pool,
+        current_buffer: None,
+        current_cursor_buf: None,
+        cursor_surface,
+        offline_cursor_shape: 0,
+        cursor_cache: HashMap::new(),
+        active_cursor_id: None,
+        cursor_hidden: false,
+        logical: (1280, 720),
+        scale120: 120,
+        configured: false,
+        pointer: None,
+        keyboard: None,
+        relative: None,
+        lock: None,
+        locked_active: false,
+        pointer_lock_wanted: false,
+        enter_serial: 0,
+        is_live,
+        to_net: to_net_tx,
+        held_ctrl: false,
+        held_alt: false,
+        forward_super: false,
+        policy: MouseModePolicy::Auto,
+        abs_seq: 0,
+        rel_seq: 0,
+        rel_history: VecDeque::with_capacity(16),
+        rel_rem: (0.0, 0.0),
+        last_resize_sent: None,
+        last_size_change: None,
+        latest_frame: None,
+        offline_rel: OfflineRelStats::default(),
+        offline_abs_events: 0,
+        last_offline_report: Instant::now(),
+        shared: shared.clone(),
+        egui_ctx: egui_ctx.clone(),
+        exit: false,
+    };
+
+    while !app.exit {
+        // Drain network messages first.
+        while let Ok(ev) = to_wl_rx.try_recv() {
+            match ev {
+                NetToWayland::Frame(frame) => {
+                    app.latest_frame = Some(frame);
+                    app.draw_live(&qh);
+                }
+                NetToWayland::HostMsg(msg) => app.on_host_msg(msg, &qh),
+                NetToWayland::Status(s) => {
+                    if let Ok(mut g) = shared.lock() {
+                        g.client_status_line = s;
+                    }
+                    egui_ctx.request_repaint();
+                }
+                NetToWayland::Closed(why) => {
+                    tracing::info!("stream ended: {why}");
+                    if let Ok(mut g) = shared.lock() {
+                        g.client_status_line = format!("Disconnected: {why}");
+                    }
+                    app.exit = true;
+                }
+            }
+        }
+
+        // Send debounced live resize after drag stops (250ms).
+        if app.is_live && app.configured {
+            if let Some(at) = app.last_size_change {
+                if at.elapsed() >= Duration::from_millis(250) {
+                    app.last_size_change = None;
+                    let phys = app.physical();
+                    let req = DisplayRequest {
+                        width: phys.0,
+                        height: phys.1,
+                        scale_permille: ((app.scale120 as u32 * 1000 + 60) / 120) as u16,
+                        refresh_mhz: 60_000,
+                    };
+                    if app.last_resize_sent != Some(req) {
+                        app.last_resize_sent = Some(req);
+                        app.send_ctrl(ClientMsg::Resize(req));
+                    }
+                }
+            }
+        }
+
+        queue.dispatch_pending(&mut app)?;
+        let _ = conn.flush();
+
+        if app.exit {
+            break;
+        }
+
+        if let Some(guard) = conn.prepare_read() {
+            let mut fds = [
+                PollFd::new(conn.as_fd(), PollFlags::IN),
+                PollFd::new(wake_rx.as_fd(), PollFlags::IN),
+            ];
+            let ts = Timespec { tv_sec: 0, tv_nsec: 25_000_000 };
+            let _ = poll(&mut fds, Some(&ts));
+            if !fds[0].revents().is_empty() {
+                let _ = guard.read();
+            } else {
+                drop(guard);
+            }
+            // Drain wake pipe.
+            let mut drain = [0u8; 64];
+            let mut rx_ref = &wake_rx;
+            while rx_ref.read(&mut drain).is_ok() {}
+        }
+        queue.dispatch_pending(&mut app)?;
+    }
+
+    if app.is_live {
+        app.send_ctrl(ClientMsg::ReleaseAll);
+        app.send_ctrl(ClientMsg::Goodbye);
+    } else {
+        let summary = format!(
+            "Offline Hyprland Input Test finished: abs_events={}, last_physical={}x{} @ scale {:.2}",
+            app.offline_abs_events,
+            app.physical().0,
+            app.physical().1,
+            app.scale120 as f64 / 120.0
+        );
+        reach_log::set_section("Hyprland Offline Input Test", &summary);
+        tracing::info!("{summary}");
+    }
+
+    stop_flag.store(true, Ordering::Relaxed);
+    if let Some(t) = net_thread {
+        let _ = t.join();
+    }
+    Ok(())
+}
+
+async fn run_net_client(
+    ticket: ConnectionTicket,
+    to_wl: mpsc::Sender<NetToWayland>,
+    from_wl: mpsc::Receiver<WaylandToNet>,
+    mut wake: UnixStream,
+    stop: Arc<AtomicBool>,
+    shared: SharedHandle,
+    egui_ctx: egui::Context,
+) -> Result<()> {
+    let wake_up = |w: &mut UnixStream| {
+        let _ = w.write_all(&[1]);
+    };
+
+    let nv = nvdec::probe();
+    let mut codecs = Vec::new();
+    for c in [Codec::Av1, Codec::Hevc, Codec::H264] {
+        if nv.supports(c) {
+            codecs.push(c);
+        }
+    }
+    if !codecs.contains(&Codec::H264) {
+        codecs.push(Codec::H264);
+    }
+    tracing::info!("Linux client advertising codecs: {codecs:?}");
+
+    let ep = Endpoint::builder(presets::N0)
+        .alpns(vec![reach_proto::ALPN.to_vec()])
+        .bind()
+        .await
+        .context("bind client iroh endpoint")?;
+    let _ = tokio::time::timeout(Duration::from_secs(3), ep.online()).await;
+
+    let id: EndpointId = ticket.endpoint_id.parse().context("parse host endpoint_id")?;
+    let mut t_addrs: Vec<TransportAddr> = ticket.addrs.into_iter().map(TransportAddr::Ip).collect();
+    if let Some(r) = ticket.relay_url.and_then(|s| s.parse::<RelayUrl>().ok()) {
+        t_addrs.push(TransportAddr::Relay(r));
+    }
+    let target = if t_addrs.is_empty() {
+        EndpointAddr::from(id)
+    } else {
+        EndpointAddr::from_parts(id, t_addrs)
+    };
+
+    let conn = ep.connect(target, reach_proto::ALPN).await.context("connect to host")?;
+    let _ = to_wl.send(NetToWayland::Status(format!("Connected to {}", ticket.host_name)));
+
+    let (mut send_stream, mut recv_stream) = conn.open_bi().await.context("open_bi control")?;
+
+    let hello = ClientMsg::Hello {
+        version: reach_proto::PROTOCOL_VERSION,
+        caps: ClientCaps {
+            codecs: codecs.clone(),
+            max_width: 7680,
+            max_height: 4320,
+            cursor_forwarding: true,
+            relative_mouse: true,
+        },
+        display: DisplayRequest {
+            width: 1280,
+            height: 720,
+            scale_permille: 1000,
+            refresh_mhz: 60_000,
+        },
+    };
+    let mut wire = Vec::new();
+    encode_frame(&hello, &mut wire)?;
+    send_stream.write_all(&wire).await?;
+
+    let epoch = Instant::now();
+    let rtt_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+    // Outbound input/control thread (blocking on mpsc::Receiver -> tokio channel).
+    let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<ClientMsg>();
+    let input_stop = stop.clone();
+    let conn_in = conn.clone();
+    let ctrl_tx_clone = ctrl_tx.clone();
+    std::thread::Builder::new()
+        .name("reach-client-input-tx".into())
+        .spawn(move || {
+            let mut dgram = Vec::with_capacity(256);
+            while !input_stop.load(Ordering::Relaxed) {
+                match from_wl.recv_timeout(Duration::from_millis(50)) {
+                    Ok(WaylandToNet::Ctrl(m)) => {
+                        let _ = ctrl_tx_clone.send(m);
+                    }
+                    Ok(WaylandToNet::MouseAbs(m)) => {
+                        dgram.clear();
+                        m.encode(&mut dgram);
+                        let _ = conn_in.send_datagram(Bytes::copy_from_slice(&dgram));
+                    }
+                    Ok(WaylandToNet::MouseRel(m)) => {
+                        dgram.clear();
+                        m.encode(&mut dgram);
+                        let _ = conn_in.send_datagram(Bytes::copy_from_slice(&dgram));
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        })?;
+
+    // Control stream writer + periodic Ping.
+    let writer_stop = stop.clone();
+    let ctrl_tx_ping = ctrl_tx.clone();
+    tokio::spawn(async move {
+        let mut wire = Vec::with_capacity(512);
+        let mut ping_tick = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tokio::select! {
+                _ = ping_tick.tick() => {
+                    let _ = ctrl_tx_ping.send(ClientMsg::Ping {
+                        client_ts_us: epoch.elapsed().as_micros() as u64,
+                    });
+                }
+                msg = ctrl_rx.recv() => {
+                    let Some(m) = msg else { break };
+                    wire.clear();
+                    if encode_frame(&m, &mut wire).is_ok() {
+                        if send_stream.write_all(&wire).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            if writer_stop.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+    });
+
+    // Video decode pipeline on dedicated thread fed by datagrams.
+    let (frame_tx, frame_rx) = mpsc::channel::<(Vec<u8>, u64)>();
+    let (codec_tx, codec_rx) = mpsc::channel::<Codec>();
+    let dec_stop = stop.clone();
+    let to_wl_dec = to_wl.clone();
+    let shared_dec = shared.clone();
+    let ctx_dec = egui_ctx.clone();
+    let rtt_dec = rtt_ms.clone();
+    let mut wake_dec = wake.try_clone()?;
+    std::thread::Builder::new()
+        .name("reach-client-decode".into())
+        .spawn(move || {
+            let mut decoder: Option<Box<dyn VideoDecoder>> = None;
+            let mut hist = Histogram::<u64>::new_with_bounds(1, 10_000_000, 3).unwrap();
+            let mut fps = 0u64;
+            let mut last_rep = Instant::now();
+            while !dec_stop.load(Ordering::Relaxed) {
+                while let Ok(new_c) = codec_rx.try_recv() {
+                    if decoder.as_ref().map(|d| d.codec()) != Some(new_c) {
+                        match create_decoder(new_c) {
+                            Ok(d) => {
+                                tracing::info!("decoder active: {} ({new_c:?})", d.name());
+                                decoder = Some(d);
+                            }
+                            Err(e) => {
+                                tracing::error!("failed to init decoder for {new_c:?}: {e:#}");
+                                let _ = to_wl_dec.send(NetToWayland::Closed(format!("{e:#}")));
+                                wake_up(&mut wake_dec);
+                                return;
+                            }
+                        }
+                    }
+                }
+                match frame_rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok((data, pts_us)) => {
+                        let Some(dec) = decoder.as_mut() else { continue };
+                        let t0 = Instant::now();
+                        match dec.decode(&data, pts_us) {
+                            Ok(Some(bgra)) => {
+                                let _ = hist.record(t0.elapsed().as_micros().max(1) as u64);
+                                fps += 1;
+                                let _ = to_wl_dec.send(NetToWayland::Frame(bgra));
+                                wake_up(&mut wake_dec);
+                            }
+                            Ok(None) => {}
+                            Err(e) => tracing::warn!("decode error: {e:#}"),
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+                if last_rep.elapsed() >= Duration::from_secs(1) {
+                    let dec_name = decoder.as_ref().map(|d| d.name()).unwrap_or("none");
+                    let p50 = hist.value_at_quantile(0.5) as f64 / 1e3;
+                    let p99 = hist.value_at_quantile(0.99) as f64 / 1e3;
+                    let rtt = rtt_dec.load(Ordering::Relaxed) as f64 / 1e3;
+                    let line = format!(
+                        "{dec_name} | {fps} fps | dec p50 {p50:.2}ms p99 {p99:.2}ms | rtt {rtt:.1}ms"
+                    );
+                    reach_log::set_section("Live Client Stream", &line);
+                    if let Ok(mut g) = shared_dec.lock() {
+                        g.client_status_line = line;
+                    }
+                    ctx_dec.request_repaint();
+                    fps = 0;
+                    hist.reset();
+                    last_rep = Instant::now();
+                }
+            }
+        })?;
+
+    // Control reader + datagram reader.
+    let mut dec_ctrl = FrameDecoder::new();
+    let mut ctrl_buf = [0u8; 8192];
+    let mut reasm = Reassembler::new();
+    let mut last_lost = 0u64;
+
+    while !stop.load(Ordering::Relaxed) {
+        tokio::select! {
+            r = recv_stream.read(&mut ctrl_buf) => {
+                match r {
+                    Ok(Some(n)) => {
+                        dec_ctrl.push(&ctrl_buf[..n]);
+                        while let Ok(Some(msg)) = dec_ctrl.next::<HostMsg>() {
+                            match &msg {
+                                HostMsg::StreamStart { codec, .. } => {
+                                    let _ = codec_tx.send(*codec);
+                                }
+                                HostMsg::Pong { client_ts_us, .. } => {
+                                    let now_us = epoch.elapsed().as_micros() as u64;
+                                    rtt_ms.store(now_us.saturating_sub(*client_ts_us), Ordering::Relaxed);
+                                }
+                                HostMsg::TakenOver => {
+                                    let _ = to_wl.send(NetToWayland::Closed("taken over by another device".into()));
+                                    wake_up(&mut wake);
+                                    stop.store(true, Ordering::Relaxed);
+                                }
+                                _ => {}
+                            }
+                            let _ = to_wl.send(NetToWayland::HostMsg(msg));
+                            wake_up(&mut wake);
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            d = conn.read_datagram() => {
+                match d {
+                    Ok(bytes) => {
+                        if datagram::kind_of(&bytes) == Ok(DatagramKind::Video) {
+                            if let Some(frame) = reasm.push(&bytes) {
+                                let stats = reasm.stats();
+                                if stats.frames_lost > last_lost {
+                                    last_lost = stats.frames_lost;
+                                    let _ = ctrl_tx.send(ClientMsg::RequestKeyframe);
+                                }
+                                let _ = frame_tx.send((frame.data, frame.capture_ts_us));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = to_wl.send(NetToWayland::Closed(format!("{e}")));
+                        wake_up(&mut wake);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    ep.close().await;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Wayland App state & handlers
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Default)]
+struct OfflineRelStats {
+    window_start: Option<Instant>,
+    events: u64,
+    sum_raw: (f64, f64),
+}
+
+struct App {
+    registry_state: RegistryState,
+    seat_state: SeatState,
+    output_state: OutputState,
+    _compositor: CompositorState,
+    shm: Shm,
+    _xdg: XdgShell,
+    relative_state: RelativePointerState,
+    constraints_state: PointerConstraintsState,
+    window: Window,
+    viewport: Option<wp_viewport::WpViewport>,
+    _fractional: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
+    pool: SlotPool,
+    cursor_pool: SlotPool,
+    current_buffer: Option<Buffer>,
+    current_cursor_buf: Option<Buffer>,
+    cursor_surface: wl_surface::WlSurface,
+    offline_cursor_shape: usize,
+    cursor_cache: HashMap<u64, CachedCursor>,
+    active_cursor_id: Option<u64>,
+    cursor_hidden: bool,
+    logical: (u32, u32),
+    scale120: u32,
+    configured: bool,
+    pointer: Option<wl_pointer::WlPointer>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    relative: Option<zwp_relative_pointer_v1::ZwpRelativePointerV1>,
+    lock: Option<zwp_locked_pointer_v1::ZwpLockedPointerV1>,
+    locked_active: bool,
+    pointer_lock_wanted: bool,
+    enter_serial: u32,
+    is_live: bool,
+    to_net: Option<mpsc::Sender<WaylandToNet>>,
+    held_ctrl: bool,
+    held_alt: bool,
+    forward_super: bool,
+    policy: MouseModePolicy,
+    abs_seq: u32,
+    rel_seq: u32,
+    rel_history: VecDeque<(i16, i16)>,
+    rel_rem: (f64, f64),
+    last_resize_sent: Option<DisplayRequest>,
+    last_size_change: Option<Instant>,
+    latest_frame: Option<BgraFrame>,
+    offline_rel: OfflineRelStats,
+    offline_abs_events: u64,
+    last_offline_report: Instant,
+    shared: SharedHandle,
+    egui_ctx: egui::Context,
+    exit: bool,
+}
+
+impl App {
+    fn physical(&self) -> (u32, u32) {
+        let w = (self.logical.0 as u64 * self.scale120 as u64 + 60) / 120;
+        let h = (self.logical.1 as u64 * self.scale120 as u64 + 60) / 120;
+        (((w as u32) & !1).max(640), ((h as u32) & !1).max(480))
+    }
+
+    fn send_ctrl(&self, msg: ClientMsg) {
+        if let Some(tx) = &self.to_net {
+            let _ = tx.send(WaylandToNet::Ctrl(msg));
+        }
+    }
+
+    fn on_host_msg(&mut self, msg: HostMsg, qh: &QueueHandle<Self>) {
+        match msg {
+            HostMsg::Welcome { host_name, .. } => {
+                self.window.set_title(&format!("Reach — {host_name}"));
+            }
+            HostMsg::CursorShape { id, width, height, hotspot_x, hotspot_y, rgba } => {
+                let mut argb = vec![0u8; rgba.len()];
+                for (dst, src) in argb.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
+                    let a = src[3] as u16;
+                    let r = (src[0] as u16 * a / 255) as u8;
+                    let g = (src[1] as u16 * a / 255) as u8;
+                    let b = (src[2] as u16 * a / 255) as u8;
+                    // Little-endian Argb8888: bytes [B, G, R, A]
+                    dst[0] = b;
+                    dst[1] = g;
+                    dst[2] = r;
+                    dst[3] = src[3];
+                }
+                if self.cursor_cache.len() > 256 {
+                    self.cursor_cache.clear();
+                }
+                self.cursor_cache.insert(
+                    id,
+                    CachedCursor { width, height, hotspot_x, hotspot_y, argb },
+                );
+            }
+            HostMsg::CursorSet { id } => {
+                self.active_cursor_id = id;
+                self.cursor_hidden = id.is_none();
+                self.apply_cursor();
+            }
+            HostMsg::MouseMode(mode) => {
+                let want = match self.policy {
+                    MouseModePolicy::Auto => mode == MouseMode::Relative,
+                    MouseModePolicy::ForceAbsolute => false,
+                    MouseModePolicy::ForceRelative => true,
+                };
+                self.set_pointer_lock(want, qh);
+            }
+            _ => {}
+        }
+    }
+
+    fn set_pointer_lock(&mut self, want: bool, qh: &QueueHandle<Self>) {
+        if want == self.pointer_lock_wanted {
+            return;
+        }
+        self.pointer_lock_wanted = want;
+        if want {
+            if let (Some(pointer), Ok(_)) = (&self.pointer, self.constraints_state.bound_global()) {
+                if let Ok(lock) = self.constraints_state.lock_pointer(
+                    self.window.wl_surface(),
+                    pointer,
+                    None,
+                    zwp_pointer_constraints_v1::Lifetime::Persistent,
+                    qh,
+                ) {
+                    self.lock = Some(lock);
+                }
+            }
+            self.rel_history.clear();
+            self.rel_rem = (0.0, 0.0);
+        } else {
+            if let Some(lock) = self.lock.take() {
+                lock.destroy();
+            }
+            self.locked_active = false;
+        }
+        self.apply_cursor();
+        if !self.is_live {
+            self.draw_offline();
+        }
+    }
+
+    fn apply_cursor(&mut self) {
+        let Some(pointer) = self.pointer.clone() else { return };
+        if self.pointer_lock_wanted || (self.is_live && self.cursor_hidden) {
+            pointer.set_cursor(self.enter_serial, None, 0, 0);
+            return;
+        }
+        if self.is_live {
+            if let Some(id) = self.active_cursor_id {
+                if let Some(c) = self.cursor_cache.get(&id).cloned() {
+                    let (w, h) = (c.width as i32, c.height as i32);
+                    if let Ok((buffer, canvas)) =
+                        self.cursor_pool.create_buffer(w, h, w * 4, wl_shm::Format::Argb8888)
+                    {
+                        let n = canvas.len().min(c.argb.len());
+                        canvas[..n].copy_from_slice(&c.argb[..n]);
+                        let _ = buffer.attach_to(&self.cursor_surface);
+                        self.cursor_surface.damage_buffer(0, 0, w, h);
+                        self.cursor_surface.commit();
+                        self.current_cursor_buf = Some(buffer);
+                        pointer.set_cursor(
+                            self.enter_serial,
+                            Some(&self.cursor_surface),
+                            c.hotspot_x as i32,
+                            c.hotspot_y as i32,
+                        );
+                    }
+                }
+            }
+            return;
+        }
+        // Offline test cursor shapes (arrow / crosshair / I-beam).
+        let s = CURSOR_TEST_SIZE;
+        if let Ok((buffer, canvas)) =
+            self.cursor_pool.create_buffer(s, s, s * 4, wl_shm::Format::Argb8888)
+        {
+            let shape = self.offline_cursor_shape % 3;
+            for (i, px) in canvas.chunks_exact_mut(4).enumerate() {
+                let x = (i as i32) % s;
+                let y = (i as i32) / s;
+                let on = match shape {
+                    0 => x <= y && x + y / 2 < 20 && y < 26,
+                    1 => (x == s / 2 || y == s / 2) && (x - s / 2).abs() + (y - s / 2).abs() > 3,
+                    _ => {
+                        (x == s / 2 && y > 3 && y < s - 4)
+                            || ((y == 4 || y == s - 5) && (x - s / 2).abs() < 5)
+                    }
+                };
+                let argb: u32 = if on { 0xff_ff_ff_ff } else { 0x00_00_00_00 };
+                px.copy_from_slice(&argb.to_le_bytes());
+            }
+            let _ = buffer.attach_to(&self.cursor_surface);
+            self.cursor_surface.damage_buffer(0, 0, s, s);
+            self.cursor_surface.commit();
+            self.current_cursor_buf = Some(buffer);
+            let (hx, hy) = if shape == 0 { (0, 0) } else { (s / 2, s / 2) };
+            pointer.set_cursor(self.enter_serial, Some(&self.cursor_surface), hx, hy);
+        }
+    }
+
+    fn draw_live(&mut self, _qh: &QueueHandle<Self>) {
+        if !self.configured {
+            return;
+        }
+        let Some(frame) = self.latest_frame.as_ref() else {
+            return;
+        };
+        let (w, h) = (frame.width.max(2), frame.height.max(2));
+        let stride = w as i32 * 4;
+        let Ok((buffer, canvas)) =
+            self.pool.create_buffer(w as i32, h as i32, stride, wl_shm::Format::Xrgb8888)
+        else {
+            return;
+        };
+        let n = canvas.len().min(frame.data.len());
+        canvas[..n].copy_from_slice(&frame.data[..n]);
+        let surface = self.window.wl_surface();
+        if let Some(vp) = &self.viewport {
+            vp.set_destination(self.logical.0 as i32, self.logical.1 as i32);
+        }
+        let _ = buffer.attach_to(surface);
+        surface.damage_buffer(0, 0, w as i32, h as i32);
+        surface.commit();
+        self.current_buffer = Some(buffer);
+    }
+
+    fn draw_offline(&mut self) {
+        if !self.configured {
+            return;
+        }
+        let (w, h) = if self.viewport.is_some() { self.physical() } else { self.logical };
+        let (w, h) = (w.max(2), h.max(2));
+        let Ok((buffer, canvas)) =
+            self.pool.create_buffer(w as i32, h as i32, w as i32 * 4, wl_shm::Format::Xrgb8888)
+        else {
+            return;
+        };
+        let tint: u32 = if self.pointer_lock_wanted { 0x00_35_12_12 } else { 0x00_12_22_38 };
+        for (i, px) in canvas.chunks_exact_mut(4).enumerate() {
+            let x = (i as u32) % w;
+            let y = (i as u32) / w;
+            let c = if ((x / 32) + (y / 32)) % 2 == 0 { 0x00_38_38_38 } else { 0x00_58_58_58 };
+            px.copy_from_slice(&(c + tint).to_le_bytes());
+        }
+        let surface = self.window.wl_surface();
+        if let Some(vp) = &self.viewport {
+            vp.set_destination(self.logical.0 as i32, self.logical.1 as i32);
+        }
+        let _ = buffer.attach_to(surface);
+        surface.damage_buffer(0, 0, w as i32, h as i32);
+        surface.commit();
+        self.current_buffer = Some(buffer);
+    }
+}
+
+impl CompositorHandler for App {
+    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, f: i32) {
+        if self._fractional.is_none() {
+            self.scale120 = (f.max(1) as u32) * 120;
+            self.last_size_change = Some(Instant::now());
+        }
+    }
+    fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
+    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+}
+
+impl OutputHandler for App {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.output_state
+    }
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+}
+
+impl WindowHandler for App {
+    fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
+        self.exit = true;
+    }
+    fn configure(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &Window, c: WindowConfigure, _: u32) {
+        let w = c.new_size.0.map(|v| v.get()).unwrap_or(self.logical.0);
+        let h = c.new_size.1.map(|v| v.get()).unwrap_or(self.logical.1);
+        let changed = (w, h) != self.logical || !self.configured;
+        self.logical = (w, h);
+        self.configured = true;
+        if changed {
+            self.last_size_change = Some(Instant::now());
+            tracing::info!(
+                "Wayland configure: logical={}x{} -> physical={}x{} (scale {:.2})",
+                w,
+                h,
+                self.physical().0,
+                self.physical().1,
+                self.scale120 as f64 / 120.0
+            );
+        }
+        if self.is_live {
+            self.draw_live(qh);
+        } else {
+            self.draw_offline();
+        }
+    }
+}
+
+impl SeatHandler for App {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, cap: Capability) {
+        if cap == Capability::Pointer && self.pointer.is_none() {
+            let pointer = self.seat_state.get_pointer(qh, &seat).expect("pointer");
+            self.relative = self.relative_state.get_relative_pointer(&pointer, qh).ok();
+            self.pointer = Some(pointer);
+        }
+        if cap == Capability::Keyboard && self.keyboard.is_none() {
+            self.keyboard = Some(seat.get_keyboard(qh, ()));
+        }
+    }
+    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, cap: Capability) {
+        if cap == Capability::Pointer {
+            if let Some(p) = self.pointer.take() {
+                p.release();
+            }
+        }
+    }
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+
+impl PointerHandler for App {
+    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        for ev in events {
+            match ev.kind {
+                PointerEventKind::Enter { serial } => {
+                    self.enter_serial = serial;
+                    self.apply_cursor();
+                }
+                PointerEventKind::Leave { .. } => {}
+                PointerEventKind::Motion { .. } => {
+                    if !self.pointer_lock_wanted {
+                        self.offline_abs_events += 1;
+                        if self.is_live {
+                            let nx = (ev.position.0 / self.logical.0.max(1) as f64).clamp(0.0, 1.0);
+                            let ny = (ev.position.1 / self.logical.1.max(1) as f64).clamp(0.0, 1.0);
+                            self.abs_seq = self.abs_seq.wrapping_add(1);
+                            if let Some(tx) = &self.to_net {
+                                let _ = tx.send(WaylandToNet::MouseAbs(MouseAbs {
+                                    seq: self.abs_seq,
+                                    x: (nx * 65535.0) as u16,
+                                    y: (ny * 65535.0) as u16,
+                                }));
+                            }
+                        } else if self.last_offline_report.elapsed() >= Duration::from_secs(1) {
+                            self.last_offline_report = Instant::now();
+                            if let Ok(mut g) = self.shared.lock() {
+                                g.client_status_line = format!(
+                                    "Offline test (Absolute): {} events, physical {}x{}",
+                                    self.offline_abs_events,
+                                    self.physical().0,
+                                    self.physical().1
+                                );
+                            }
+                            self.egui_ctx.request_repaint();
+                        }
+                    }
+                }
+                PointerEventKind::Press { button, .. } | PointerEventKind::Release { button, .. } => {
+                    let down = matches!(ev.kind, PointerEventKind::Press { .. });
+                    let btn = match button {
+                        BTN_LEFT => Some(MouseButton::Left),
+                        BTN_RIGHT => Some(MouseButton::Right),
+                        BTN_MIDDLE => Some(MouseButton::Middle),
+                        BTN_SIDE => Some(MouseButton::Back),
+                        BTN_EXTRA => Some(MouseButton::Forward),
+                        _ => None,
+                    };
+                    if let Some(b) = btn {
+                        self.send_ctrl(ClientMsg::Button { button: b, down });
+                    }
+                }
+                PointerEventKind::Axis { ref horizontal, ref vertical, .. } => {
+                    let dy = if vertical.value120 != 0 {
+                        -vertical.value120
+                    } else {
+                        -(vertical.absolute * 12.0) as i32
+                    };
+                    let dx = if horizontal.value120 != 0 {
+                        horizontal.value120
+                    } else {
+                        (horizontal.absolute * 12.0) as i32
+                    };
+                    if dx != 0 || dy != 0 {
+                        self.send_ctrl(ClientMsg::Scroll { dx, dy });
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl PointerConstraintsHandler for App {
+    fn confined(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &zwp_confined_pointer_v1::ZwpConfinedPointerV1, _: &wl_surface::WlSurface, _: &wl_pointer::WlPointer) {}
+    fn unconfined(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &zwp_confined_pointer_v1::ZwpConfinedPointerV1, _: &wl_surface::WlSurface, _: &wl_pointer::WlPointer) {}
+    fn locked(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &zwp_locked_pointer_v1::ZwpLockedPointerV1, _: &wl_surface::WlSurface, _: &wl_pointer::WlPointer) {
+        self.locked_active = true;
+        tracing::info!("Wayland pointer LOCKED");
+    }
+    fn unlocked(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &zwp_locked_pointer_v1::ZwpLockedPointerV1, _: &wl_surface::WlSurface, _: &wl_pointer::WlPointer) {
+        self.locked_active = false;
+        tracing::info!("Wayland pointer UNLOCKED");
+    }
+}
+
+impl RelativePointerHandler for App {
+    fn relative_pointer_motion(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &zwp_relative_pointer_v1::ZwpRelativePointerV1,
+        _: &wl_pointer::WlPointer,
+        ev: RelativeMotionEvent,
+    ) {
+        if !self.pointer_lock_wanted {
+            return;
+        }
+        if self.is_live {
+            self.rel_rem.0 += ev.delta_unaccel.0;
+            self.rel_rem.1 += ev.delta_unaccel.1;
+            let dx = self.rel_rem.0.trunc() as i16;
+            let dy = self.rel_rem.1.trunc() as i16;
+            self.rel_rem.0 -= dx as f64;
+            self.rel_rem.1 -= dy as f64;
+            if dx != 0 || dy != 0 {
+                self.rel_seq = self.rel_seq.wrapping_add(1);
+                self.rel_history.push_front((dx, dy));
+                self.rel_history.truncate(MouseRel::MAX_DELTAS);
+                if let Some(tx) = &self.to_net {
+                    let _ = tx.send(WaylandToNet::MouseRel(MouseRel {
+                        newest_seq: self.rel_seq,
+                        deltas: self.rel_history.iter().copied().collect(),
+                    }));
+                }
+            }
+        } else {
+            let r = &mut self.offline_rel;
+            let start = *r.window_start.get_or_insert_with(Instant::now);
+            r.events += 1;
+            r.sum_raw.0 += ev.delta_unaccel.0;
+            r.sum_raw.1 += ev.delta_unaccel.1;
+            if start.elapsed() >= Duration::from_secs(1) {
+                let line = format!(
+                    "Offline test (LOCKED): {} ev/s | raw sum ({:.1}, {:.1}) | locked={}",
+                    r.events, r.sum_raw.0, r.sum_raw.1, self.locked_active
+                );
+                tracing::info!("{line}");
+                if let Ok(mut g) = self.shared.lock() {
+                    g.client_status_line = line;
+                }
+                self.egui_ctx.request_repaint();
+                self.offline_rel = OfflineRelStats::default();
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &wl_keyboard::WlKeyboard,
+        ev: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        match ev {
+            wl_keyboard::Event::Leave { .. } => {
+                app.held_ctrl = false;
+                app.held_alt = false;
+                if app.is_live {
+                    app.send_ctrl(ClientMsg::ReleaseAll);
+                }
+            }
+            wl_keyboard::Event::Key { key, state, .. } => {
+                let down = matches!(state, WEnum::Value(wl_keyboard::KeyState::Pressed));
+                match key {
+                    KEY_LEFTCTRL | KEY_RIGHTCTRL => app.held_ctrl = down,
+                    KEY_LEFTALT | KEY_RIGHTALT => app.held_alt = down,
+                    _ => {}
+                }
+
+                if down && app.held_ctrl && app.held_alt {
+                    match key {
+                        KEY_Z => {
+                            app.policy = if app.pointer_lock_wanted {
+                                MouseModePolicy::ForceAbsolute
+                            } else {
+                                MouseModePolicy::Auto
+                            };
+                            app.set_pointer_lock(false, qh);
+                            app.send_ctrl(ClientMsg::SetMouseModePolicy(app.policy));
+                            tracing::info!("Ctrl+Alt+Z: pointer unlocked, policy={:?}", app.policy);
+                            return;
+                        }
+                        KEY_M => {
+                            app.policy = match app.policy {
+                                MouseModePolicy::Auto => MouseModePolicy::ForceAbsolute,
+                                MouseModePolicy::ForceAbsolute => MouseModePolicy::ForceRelative,
+                                MouseModePolicy::ForceRelative => MouseModePolicy::Auto,
+                            };
+                            match app.policy {
+                                MouseModePolicy::ForceAbsolute => app.set_pointer_lock(false, qh),
+                                MouseModePolicy::ForceRelative => app.set_pointer_lock(true, qh),
+                                MouseModePolicy::Auto => {}
+                            }
+                            app.send_ctrl(ClientMsg::SetMouseModePolicy(app.policy));
+                            tracing::info!("Ctrl+Alt+M: policy={:?}", app.policy);
+                            return;
+                        }
+                        KEY_K => {
+                            app.forward_super = !app.forward_super;
+                            tracing::info!("Ctrl+Alt+K: forward_super={}", app.forward_super);
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+
+                if !app.is_live && down {
+                    match key {
+                        KEY_G => {
+                            let want = !app.pointer_lock_wanted;
+                            app.set_pointer_lock(want, qh);
+                        }
+                        KEY_ESC => app.set_pointer_lock(false, qh),
+                        KEY_C => {
+                            app.offline_cursor_shape += 1;
+                            app.apply_cursor();
+                        }
+                        KEY_Q => app.exit = true,
+                        _ => {}
+                    }
+                    return;
+                }
+
+                if app.is_live {
+                    if let Some(usage) = evdev_to_hid(key) {
+                        let is_super = usage == HID_LEFT_META || usage == HID_RIGHT_META;
+                        if is_super && !(app.forward_super || app.pointer_lock_wanted) {
+                            return;
+                        }
+                        app.send_ctrl(ClientMsg::Key { usage, down });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl ShmHandler for App {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+impl ProvidesRegistryState for App {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry_state
+    }
+    registry_handlers![OutputState, SeatState];
+}
+
+delegate_registry!(App);
+smithay_client_toolkit::delegate_dispatch2!(App);
+
+impl Dispatch<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, ()> for App {
+    fn event(_: &mut Self, _: &wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, _: wp_fractional_scale_manager_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for App {
+    fn event(app: &mut Self, _: &wp_fractional_scale_v1::WpFractionalScaleV1, ev: wp_fractional_scale_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = ev {
+            if scale != app.scale120 {
+                app.scale120 = scale;
+                app.last_size_change = Some(Instant::now());
+                if !app.is_live {
+                    app.draw_offline();
+                }
+            }
+        }
+    }
+}
+
+impl Dispatch<wp_viewporter::WpViewporter, ()> for App {
+    fn event(_: &mut Self, _: &wp_viewporter::WpViewporter, _: wp_viewporter::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<wp_viewport::WpViewport, ()> for App {
+    fn event(_: &mut Self, _: &wp_viewport::WpViewport, _: wp_viewport::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<wp_tearing_control_manager_v1::WpTearingControlManagerV1, ()> for App {
+    fn event(_: &mut Self, _: &wp_tearing_control_manager_v1::WpTearingControlManagerV1, _: wp_tearing_control_manager_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<wp_tearing_control_v1::WpTearingControlV1, ()> for App {
+    fn event(_: &mut Self, _: &wp_tearing_control_v1::WpTearingControlV1, _: wp_tearing_control_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}

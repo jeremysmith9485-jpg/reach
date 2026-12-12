@@ -36,6 +36,31 @@ wide! {
     CONVERTER_OUTPUT_COLOR_RANGE = "OutputColorRange";
 }
 
+// H.264 / AVC encoder
+wide! {
+    AVC_USAGE = "Usage";
+    AVC_FRAMESIZE = "FrameSize";
+    AVC_FRAMERATE = "FrameRate";
+    AVC_QUALITY_PRESET = "QualityPreset";
+    AVC_LOWLATENCY_MODE = "LowLatencyInternal";
+    AVC_RATE_CONTROL_METHOD = "RateControlMethod";
+    AVC_TARGET_BITRATE = "TargetBitrate";
+    AVC_PEAK_BITRATE = "PeakBitrate";
+    AVC_VBV_BUFFER_SIZE = "VBVBufferSize";
+    AVC_ENFORCE_HRD = "EnforceHRD";
+    AVC_FILLER_DATA_ENABLE = "FillerDataEnable";
+    AVC_PREENCODE_ENABLE = "RateControlPreanalysisEnable";
+    AVC_IDR_PERIOD = "IDRPeriod";
+    AVC_HEADER_INSERTION_SPACING = "HeaderInsertionSpacing";
+    AVC_B_PIC_PATTERN = "BPicturesPattern";
+    AVC_MAX_NUM_REFRAMES = "MaxNumRefFrames";
+    AVC_QUERY_TIMEOUT = "QueryTimeout";
+    AVC_FORCE_PICTURE_TYPE = "ForcePictureType";
+    AVC_INSERT_SPS = "InsertSPS";
+    AVC_INSERT_PPS = "InsertPPS";
+    AVC_OUTPUT_DATA_TYPE = "OutputDataType";
+}
+
 // HEVC encoder
 wide! {
     HEVC_USAGE = "HevcUsage";

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/*",
     "spikes/*",
+    "apps/*",
 ]
 
 [workspace.package]
@@ -10,7 +11,7 @@ version = "0.0.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 
-rust-version = "1.85"
+rust-version = "1.95"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"

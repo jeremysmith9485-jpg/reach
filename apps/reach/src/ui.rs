@@ -1,0 +1,483 @@
+use std::path::PathBuf;
+
+use eframe::egui;
+use reach_net::discovery::LanScanner;
+use reach_net::ticket::ConnectionTicket;
+
+#[cfg(windows)]
+use crate::state::{CaptureBackend, CodecChoice};
+use crate::state::SharedHandle;
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Host,
+    Connect,
+    Diagnostics,
+}
+
+pub struct ReachApp {
+    shared: SharedHandle,
+    scanner: LanScanner,
+    active_tab: Tab,
+    manual_code: String,
+    clipboard_note: Option<String>,
+    exported_path: Option<PathBuf>,
+    show_logs: bool,
+    #[cfg(windows)]
+    host_ctrl: Option<crate::win::host::HostController>,
+}
+
+impl ReachApp {
+    pub fn new(shared: SharedHandle) -> Self {
+        #[cfg(windows)]
+        let default_tab = Tab::Host;
+        #[cfg(not(windows))]
+        let default_tab = Tab::Connect;
+
+        Self {
+            shared,
+            scanner: LanScanner::start(),
+            active_tab: default_tab,
+            manual_code: String::new(),
+            clipboard_note: None,
+            exported_path: None,
+            show_logs: true,
+            #[cfg(windows)]
+            host_ctrl: None,
+        }
+    }
+
+    fn export_logs(&mut self) {
+        match reach_log::export_to_downloads() {
+            Ok(p) => {
+                self.clipboard_note = Some(format!("Saved diagnostic report to {}", p.display()));
+                self.exported_path = Some(p);
+            }
+            Err(e) => {
+                self.clipboard_note = Some(format!("Export failed: {e:#}"));
+            }
+        }
+    }
+
+    fn copy_logs(&mut self) {
+        let report = reach_log::build_full_report();
+        match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(report)) {
+            Ok(()) => self.clipboard_note = Some("Copied full diagnostic report to clipboard".into()),
+            Err(e) => self.clipboard_note = Some(format!("Clipboard copy failed: {e}")),
+        }
+    }
+
+    fn copy_text(&mut self, text: &str, label: &str) {
+        match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text.to_string())) {
+            Ok(()) => self.clipboard_note = Some(format!("Copied {label} to clipboard")),
+            Err(e) => self.clipboard_note = Some(format!("Clipboard copy failed: {e}")),
+        }
+    }
+}
+
+impl eframe::App for ReachApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        // Keep stats/logs fresh while hosting, streaming, or scanning LAN.
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+
+        let snap = self.shared.lock().unwrap().clone();
+
+        // Top bar: Status + Log Export Actions
+        egui::Panel::top("reach_top_bar").show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.heading("Reach");
+                ui.separator();
+                let badge_color = if snap.hosting || snap.streaming_client {
+                    egui::Color32::from_rgb(70, 200, 110)
+                } else if snap.busy_task.is_some() {
+                    egui::Color32::from_rgb(235, 180, 60)
+                } else {
+                    egui::Color32::LIGHT_GRAY
+                };
+                ui.colored_label(badge_color, format!("● {}", snap.status_badge));
+                if let Some(task) = &snap.busy_task {
+                    ui.spinner();
+                    ui.label(format!("Running: {task}"));
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(p) = self.exported_path.clone() {
+                        if ui.button("Open Downloads Folder").clicked() {
+                            reach_log::reveal_file(&p);
+                        }
+                    }
+                    if ui.button("Copy Logs").clicked() {
+                        self.copy_logs();
+                    }
+                    let export_btn = egui::Button::new("Export Logs to Downloads")
+                        .fill(egui::Color32::from_rgb(45, 110, 200));
+                    if ui.add(export_btn).clicked() {
+                        self.export_logs();
+                    }
+                });
+            });
+
+            if let Some(note) = &self.clipboard_note {
+                ui.colored_label(egui::Color32::from_rgb(120, 220, 140), note);
+            }
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                #[cfg(windows)]
+                {
+                    ui.selectable_value(&mut self.active_tab, Tab::Host, "Host This PC");
+                    ui.selectable_value(
+                        &mut self.active_tab,
+                        Tab::Diagnostics,
+                        "Diagnostics & Driver",
+                    );
+                    ui.selectable_value(&mut self.active_tab, Tab::Connect, "Connect to PC");
+                }
+                #[cfg(not(windows))]
+                {
+                    ui.selectable_value(&mut self.active_tab, Tab::Connect, "Connect to PC");
+                    ui.selectable_value(
+                        &mut self.active_tab,
+                        Tab::Diagnostics,
+                        "Hyprland & GPU Diagnostics",
+                    );
+                }
+            });
+            ui.add_space(2.0);
+        });
+
+        // Bottom collapsible live log panel
+        egui::Panel::bottom("reach_logs_panel")
+            .resizable(true)
+            .default_size(190.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.show_logs, "Live Logs");
+                    if let Some(p) = reach_log::session_log_path() {
+                        ui.weak(format!("Session file: {}", p.display()));
+                    }
+                });
+                if self.show_logs {
+                    let lines = reach_log::recent_lines(180);
+                    egui::ScrollArea::vertical()
+                        .stick_to_bottom(true)
+                        .max_height(160.0)
+                        .show(ui, |ui| {
+                            for line in &lines {
+                                ui.monospace(line);
+                            }
+                        });
+                }
+            });
+
+        // Main content area
+        egui::CentralPanel::default().show(ui, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| match self.active_tab {
+                Tab::Host => self.ui_host(ui, &ctx, &snap),
+                Tab::Connect => self.ui_connect(ui, &ctx, &snap),
+                Tab::Diagnostics => self.ui_diagnostics(ui, &ctx, &snap),
+            });
+        });
+    }
+}
+
+impl ReachApp {
+    fn ui_host(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, snap: &crate::state::SharedState) {
+        #[cfg(not(windows))]
+        {
+            let _ = (ctx, snap);
+            ui.label("Linux hosting arrives in Phase 8. Switch to 'Connect to PC' to stream from your Windows PC.");
+            return;
+        }
+        #[cfg(windows)]
+        {
+            ui.heading("Host This Windows PC");
+            ui.label("Start hosting here, then pick this PC on your Linux desktop (or paste the Connection Code).");
+            ui.add_space(8.0);
+
+            ui.horizontal(|ui| {
+                if !snap.hosting {
+                    let btn = egui::Button::new("  Start Hosting  ")
+                        .fill(egui::Color32::from_rgb(45, 145, 80));
+                    if ui.add(btn).clicked() {
+                        let settings = self.shared.lock().unwrap().host_settings.clone();
+                        self.host_ctrl =
+                            Some(crate::win::host::HostController::start(self.shared.clone(), settings, ctx.clone()));
+                    }
+                } else {
+                    let btn = egui::Button::new("  Stop Hosting  ")
+                        .fill(egui::Color32::from_rgb(175, 55, 55));
+                    if ui.add(btn).clicked() {
+                        if let Some(mut c) = self.host_ctrl.take() {
+                            c.stop();
+                        }
+                    }
+                }
+
+                if ui.button("Refresh Displays").clicked() {
+                    crate::win::diag::refresh_system_sections(&self.shared);
+                }
+            });
+
+            if let Some(ticket) = &snap.host_ticket {
+                ui.add_space(8.0);
+                ui.group(|ui| {
+                    ui.strong("Connection Code (for internet / manual connect):");
+                    ui.horizontal(|ui| {
+                        let mut preview = ticket.clone();
+                        ui.add(
+                            egui::TextEdit::singleline(&mut preview)
+                                .desired_width(420.0)
+                                .interactive(false),
+                        );
+                        if ui.button("Copy Code").clicked() {
+                            self.copy_text(ticket, "Connection Code");
+                        }
+                    });
+                    if !snap.host_stats_line.is_empty() {
+                        ui.monospace(&snap.host_stats_line);
+                    }
+                });
+            }
+
+            ui.add_space(10.0);
+            ui.group(|ui| {
+                ui.strong("Stream Settings");
+                let mut g = self.shared.lock().unwrap();
+                let monitors = g.monitors.clone();
+                let s = &mut g.host_settings;
+
+                let cur_label = monitors
+                    .iter()
+                    .find(|m| m.device_name == s.target_device)
+                    .map(|m| m.display_label())
+                    .unwrap_or_else(|| s.target_device.clone());
+                egui::ComboBox::from_label("Target Display")
+                    .selected_text(cur_label)
+                    .show_ui(ui, |ui| {
+                        for m in &monitors {
+                            ui.selectable_value(&mut s.target_device, m.device_name.clone(), m.display_label());
+                        }
+                    });
+
+                egui::ComboBox::from_label("Screen Capturer")
+                    .selected_text(s.capture_backend.label())
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut s.capture_backend, CaptureBackend::Wgc, CaptureBackend::Wgc.label());
+                        ui.selectable_value(&mut s.capture_backend, CaptureBackend::Dda, CaptureBackend::Dda.label());
+                    });
+
+                egui::ComboBox::from_label("Video Codec")
+                    .selected_text(s.codec.label())
+                    .show_ui(ui, |ui| {
+                        for c in [CodecChoice::Auto, CodecChoice::Av1, CodecChoice::Hevc, CodecChoice::H264] {
+                            ui.selectable_value(&mut s.codec, c, c.label());
+                        }
+                    });
+
+                ui.add(egui::Slider::new(&mut s.bitrate_mbps, 5..=80).text("Mbps bitrate"));
+                ui.checkbox(&mut s.gpu_priority, "Raise GPU Scheduling Priority (recommended for games)");
+                ui.checkbox(&mut s.live_resize_virtual, "Live-resize Virtual Display to match client window");
+                ui.checkbox(&mut s.solo_virtual_display, "Solo Virtual Display while streaming (turns off physical screens)");
+            });
+        }
+    }
+
+    fn ui_connect(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, snap: &crate::state::SharedState) {
+        ui.heading("Connect to a Host PC");
+        if !snap.client_status_line.is_empty() {
+            ui.monospace(&snap.client_status_line);
+        }
+        ui.add_space(6.0);
+
+        ui.group(|ui| {
+            ui.strong("Discovered on Local Network (Auto)");
+            if let Some(err) = self.scanner.bind_error() {
+                ui.weak(format!("LAN listener note: {err}"));
+            }
+            let hosts = self.scanner.discovered_hosts();
+            if hosts.is_empty() {
+                ui.weak("Scanning UDP port 49872... Start Hosting on your Windows PC to appear here automatically.");
+            } else {
+                for h in hosts {
+                    ui.horizontal(|ui| {
+                        ui.label(format!(
+                            "{} ({})",
+                            h.ticket.host_name,
+                            h.source_ip.ip()
+                        ));
+                        #[cfg(target_os = "linux")]
+                        {
+                            let btn = ui.add_enabled(!snap.streaming_client, egui::Button::new("Connect"));
+                            if btn.clicked() {
+                                crate::linux::wayland_window::spawn_window(
+                                    self.shared.clone(),
+                                    ctx.clone(),
+                                    crate::linux::wayland_window::WindowMode::LiveStream {
+                                        ticket: h.ticket.clone(),
+                                    },
+                                );
+                            }
+                        }
+                        #[cfg(windows)]
+                        {
+                            let _ = ctx;
+                            if ui.button("Copy Code").clicked() {
+                                if let Ok(code) = h.ticket.encode() {
+                                    self.copy_text(&code, "host code");
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        });
+
+        ui.add_space(8.0);
+        ui.group(|ui| {
+            ui.strong("Connect by Connection Code (reach1:...)");
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.manual_code)
+                        .hint_text("Paste reach1:... code here")
+                        .desired_width(420.0),
+                );
+                if ui.button("Paste").clicked() {
+                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                        if let Ok(txt) = cb.get_text() {
+                            self.manual_code = txt.trim().to_string();
+                        }
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    let can_connect = !snap.streaming_client && !self.manual_code.trim().is_empty();
+                    if ui.add_enabled(can_connect, egui::Button::new("Connect")).clicked() {
+                        match ConnectionTicket::decode(&self.manual_code) {
+                            Ok(ticket) => crate::linux::wayland_window::spawn_window(
+                                self.shared.clone(),
+                                ctx.clone(),
+                                crate::linux::wayland_window::WindowMode::LiveStream { ticket },
+                            ),
+                            Err(e) => self.clipboard_note = Some(format!("Invalid code: {e:#}")),
+                        }
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    if ui.button("Validate Code").clicked() {
+                        match ConnectionTicket::decode(&self.manual_code) {
+                            Ok(t) => {
+                                self.clipboard_note = Some(format!(
+                                    "Valid code for '{}' ({} addr(s)) — Windows client viewer arrives in Phase 7.",
+                                    t.host_name,
+                                    t.addrs.len()
+                                ));
+                            }
+                            Err(e) => self.clipboard_note = Some(format!("Invalid code: {e:#}")),
+                        }
+                    }
+                }
+            });
+        });
+
+        #[cfg(target_os = "linux")]
+        {
+            ui.add_space(6.0);
+            ui.weak("In-stream shortcuts: Ctrl+Alt+Z = unlock mouse | Ctrl+Alt+M = cycle mouse mode | Ctrl+Alt+K = toggle Super-key forward");
+        }
+    }
+
+    fn ui_diagnostics(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, snap: &crate::state::SharedState) {
+        #[cfg(windows)]
+        {
+            ui.heading("Windows Virtual Display & Performance Diagnostics");
+            ui.label(
+                "Run any check below, then click 'Export Logs to Downloads' at the top and send the file.",
+            );
+            ui.add_space(6.0);
+
+            ui.group(|ui| {
+                ui.label(format!(
+                    "ReachVDD Driver: {} | Pipe: {} | Admin: {}",
+                    if snap.vdd_installed { "Installed" } else { "Not Installed" },
+                    if snap.vdd_pipe_ok { "Ready" } else { "Not Responding" },
+                    if snap.is_elevated { "Yes" } else { "No (normal user)" }
+                ));
+                ui.add_space(4.0);
+                let busy = snap.busy_task.is_some();
+
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("1. Install / Update Virtual Display Driver (Admin UAC)").clicked() {
+                        match crate::win::vdd::launch_driver_install_uac() {
+                            Ok(p) => {
+                                self.clipboard_note = Some(format!(
+                                    "Opened admin installer ({}). Approve UAC, wait for it to finish, then click Refresh Displays.",
+                                    p.display()
+                                ));
+                            }
+                            Err(e) => self.clipboard_note = Some(format!("Driver launch error: {e:#}")),
+                        }
+                    }
+
+                    if ui.add_enabled(!busy, egui::Button::new("2. Test Virtual Display Resize Sweep")).clicked() {
+                        crate::win::diag::spawn_resize_sweep(self.shared.clone(), ctx.clone());
+                    }
+
+                    if ui.add_enabled(!busy, egui::Button::new("3. Test Solo Virtual Display (8s Auto-Restore)")).clicked() {
+                        crate::win::diag::spawn_solo_test(self.shared.clone(), ctx.clone());
+                    }
+
+                    if ui.add_enabled(!busy, egui::Button::new("4. Run 20s Game-Load Capture & Encode Benchmark")).clicked() {
+                        let s = self.shared.lock().unwrap().host_settings.clone();
+                        let codec = s.codec.forced().unwrap_or(reach_proto::control::Codec::Hevc);
+                        crate::win::diag::spawn_capture_benchmark(
+                            self.shared.clone(),
+                            ctx.clone(),
+                            s.capture_backend,
+                            s.target_device,
+                            codec,
+                        );
+                    }
+                });
+            });
+
+            if !snap.last_diag_summary.is_empty() {
+                ui.add_space(8.0);
+                ui.group(|ui| {
+                    ui.strong("Latest Diagnostic Result:");
+                    ui.monospace(&snap.last_diag_summary);
+                });
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            ui.heading("Hyprland, Vulkan & NVDEC Diagnostics");
+            ui.horizontal(|ui| {
+                if ui.button("Re-run System & GPU Check").clicked() {
+                    crate::linux::diag::run_all_probes(&self.shared);
+                }
+                let btn = ui.add_enabled(
+                    !snap.streaming_client,
+                    egui::Button::new("Open Offline Hyprland Mouse & Tile Test Window"),
+                );
+                if btn.clicked() {
+                    crate::linux::wayland_window::spawn_window(
+                        self.shared.clone(),
+                        ctx.clone(),
+                        crate::linux::wayland_window::WindowMode::OfflineHyprlandTest,
+                    );
+                }
+            });
+            ui.weak("In the offline test window: G = toggle pointer lock | Esc = unlock | C = cycle cursor shape | Q = close. Resize the tile to verify fractional scale.");
+            ui.add_space(8.0);
+            ui.group(|ui| {
+                ui.monospace(&snap.linux_diag_summary);
+            });
+        }
+    }
+}

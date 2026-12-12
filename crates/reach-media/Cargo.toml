@@ -1,0 +1,19 @@
+[package]
+name = "reach-media"
+description = "Hardware NVDEC and software OpenH264 video decoders yielding BGRA frames"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow = "1"
+libloading = "0.9"
+openh264 = "0.9.10"
+reach-nvdec-sys = { path = "../reach-nvdec-sys" }
+reach-proto = { path = "../reach-proto" }
+tracing = "0.1"
+yuv = "0.8.22"
+
+[lints]
+workspace = true

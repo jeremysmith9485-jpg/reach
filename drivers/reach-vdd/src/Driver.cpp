@@ -98,7 +98,7 @@ struct
 } Options;
 vector<tuple<int, int, int, int>> monitorModes;
 vector< DISPLAYCONFIG_VIDEO_SIGNAL_INFO> s_KnownMonitorModes2;
-// REACH-PATCH v1: registry of live monitors so pipe commands can change their modes at runtime.
+// REACH-PATCH v2: registry of live monitors so pipe commands can change their modes at runtime.
 std::mutex g_ReachMonitorsMutex;
 std::vector<IDDCX_MONITOR> g_ReachMonitors;
 void CreateTargetMode(IDDCX_TARGET_MODE& Mode, UINT Width, UINT Height, UINT VSyncNum, UINT VSyncDen);
@@ -2447,9 +2447,6 @@ void HandleClient(HANDLE hPipe) {
 			if (swscanf_s(buffer + 8, L"%u %u %u", &w, &h, &hz) < 2) {
 				SendToPipe("ERROR SETMODE_PARSE");
 			}
-			else if (!IsPipeClientAdministrator(hPipe)) {
-				SendToPipe("ERROR SETMODE_ACCESS_DENIED");
-			}
 			else {
 				SendToPipe(ReachSetMode(w, h, hz));
 			}
@@ -3683,15 +3680,15 @@ const UINT64 MHZ = 1000000;
 const UINT64 KHZ = 1000;
 
 constexpr DISPLAYCONFIG_VIDEO_SIGNAL_INFO dispinfo(UINT32 h, UINT32 v, UINT32 rn, UINT32 rd) {
-	const UINT32 clock_rate = rn * (v + 4) * (v + 4) / rd + 1000;
+	const UINT64 clock_rate = (static_cast<UINT64>(rn) * (h + 4) * (v + 4)) / rd + 1000;
 	return {
 	  clock_rate,                                      // pixel clock rate [Hz]
-	{ clock_rate, v + 4 },                         // fractional horizontal refresh rate [Hz]
-	{ clock_rate, (v + 4) * (v + 4) },          // fractional vertical refresh rate [Hz]
-	{ h, v },                                    // (horizontal, vertical) active pixel resolution
-	{ h + 4, v + 4 },                         // (horizontal, vertical) total pixel resolution
-	{ { 255, 0 }},                                   // video standard and vsync divider
-	DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE
+	  { rn * (v + 4), rd },                            // fractional horizontal refresh rate [Hz]
+	  { rn, rd },                                      // fractional vertical refresh rate [Hz]
+	  { h, v },                                        // (horizontal, vertical) active pixel resolution
+	  { h + 4, v + 4 },                                // (horizontal, vertical) total pixel resolution
+	  { { 255, 0 }},                                   // video standard and vsync divider
+	  DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE
 	};
 }
 
