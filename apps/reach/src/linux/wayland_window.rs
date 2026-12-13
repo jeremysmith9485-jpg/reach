@@ -1201,19 +1201,29 @@ impl App {
             return;
         };
 
-        if let Some(vk) = self.vulkan.as_mut() {
+        if self.vulkan.is_some() {
             let dims = (frame.width().max(2), frame.height().max(2));
-            if !self.ext_ring_failed
+            let want_ring = !self.ext_ring_failed
                 && matches!(frame, DecodedFrame::Nv12(_))
-                && vk.supports_external_memory()
                 && self.last_ext_ring_dims != Some(dims)
-            {
+                && self
+                    .vulkan
+                    .as_ref()
+                    .map(|v| v.supports_external_memory())
+                    .unwrap_or(false);
+            if want_ring {
                 self.last_ext_ring_dims = Some(dims);
-                match vk.allocate_external_nv12_ring(dims.0, dims.1) {
+                let alloc_res = self
+                    .vulkan
+                    .as_mut()
+                    .expect("vk")
+                    .allocate_external_nv12_ring(dims.0, dims.1);
+                match alloc_res {
                     Ok(Some(alloc)) => {
                         if let Some(tx) = &self.to_net {
                             if let Err(mpsc::SendError(WaylandToNet::OfferExternalNv12 {
-                                slots, ..
+                                slots,
+                                ..
                             })) = tx.send(WaylandToNet::OfferExternalNv12 {
                                 generation: alloc.generation,
                                 slots: alloc.slots,
@@ -1256,14 +1266,15 @@ impl App {
             if let Some(vp) = &self.viewport {
                 vp.set_destination(self.logical.0 as i32, self.logical.1 as i32);
             }
-            match self.vulkan.as_mut().expect("vk").present_frame(
+            let present_res = self.vulkan.as_mut().expect("vk").present_frame(
                 frame,
                 phys_w,
                 phys_h,
                 self.resize_frozen,
                 ov_ref,
                 ov_dirty,
-            ) {
+            );
+            match present_res {
                 Ok(()) => return,
                 Err(e) => {
                     tracing::error!("Vulkan present failed, dropping to wl_shm fallback: {e:#}");

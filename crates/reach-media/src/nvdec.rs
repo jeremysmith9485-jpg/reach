@@ -292,14 +292,12 @@ struct NvState {
     last_error: Option<String>,
 }
 
-impl NvState {
-    #[cfg(target_os = "linux")]
-    unsafe fn clear_external_ring(&mut self) {
-        if let Some(ring) = self.ext_ring.take() {
-            if let Some(destroy_fn) = self.api.cu_destroy_external_memory {
-                for slot in ring.slots {
-                    let _ = unsafe { destroy_fn(slot.ext_mem) };
-                }
+#[cfg(target_os = "linux")]
+unsafe fn destroy_external_ring(api: &Api, ring: Option<CudaExternalRing>) {
+    if let Some(ring) = ring {
+        if let Some(destroy_fn) = api.cu_destroy_external_memory {
+            for slot in ring.slots {
+                let _ = unsafe { destroy_fn(slot.ext_mem) };
             }
         }
     }
@@ -402,14 +400,15 @@ impl NvdecDecoder {
 impl Drop for NvdecDecoder {
     fn drop(&mut self) {
         unsafe {
-            let _g = CtxGuard::push(&self.state.api, self.state.ctx);
+            let state = &mut *self.state;
+            let _g = CtxGuard::push(&state.api, state.ctx);
             #[cfg(target_os = "linux")]
-            self.state.clear_external_ring();
+            destroy_external_ring(&state.api, state.ext_ring.take());
             if !self.parser.is_null() {
-                let _ = (self.state.api.cuvid_destroy_video_parser)(self.parser);
+                let _ = (state.api.cuvid_destroy_video_parser)(self.parser);
             }
-            if !self.state.decoder.is_null() {
-                let _ = (self.state.api.cuvid_destroy_decoder)(self.state.decoder);
+            if !state.decoder.is_null() {
+                let _ = (state.api.cuvid_destroy_decoder)(state.decoder);
             }
         }
         unsafe {
@@ -487,10 +486,11 @@ impl VideoDecoder for NvdecDecoder {
         };
 
         unsafe {
-            let _g = CtxGuard::push(&self.state.api, self.state.ctx)?;
-            self.state.clear_external_ring();
+            let state = &mut *self.state;
+            let _g = CtxGuard::push(&state.api, state.ctx)?;
+            destroy_external_ring(&state.api, state.ext_ring.take());
 
-            let mut imported = Vec::with_capacity(slots.len());
+            let mut imported: Vec<CudaImportedSlot> = Vec::with_capacity(slots.len());
             let mut slot_iter = slots.into_iter();
             while let Some(slot) = slot_iter.next() {
                 let mut h_desc: CUDA_EXTERNAL_MEMORY_HANDLE_DESC = std::mem::zeroed();
@@ -544,7 +544,7 @@ impl VideoDecoder for NvdecDecoder {
                 });
             }
 
-            self.state.ext_ring = Some(CudaExternalRing {
+            state.ext_ring = Some(CudaExternalRing {
                 generation,
                 slots: imported,
                 free_slot_rx,

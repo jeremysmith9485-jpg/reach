@@ -13,7 +13,7 @@ use std::os::fd::FromRawFd;
 use std::sync::mpsc;
 
 use anyhow::{bail, Context, Result};
-use ash::vk;
+use ash::vk::{self, Handle};
 use reach_media::presenter_assets::{
     compile_presenter_spirv, compute_aspect_fit_rect, OverlaySurface, PresenterParamsGpu,
 };
@@ -348,15 +348,13 @@ impl VulkanPresenter {
         width: u32,
         height: u32,
     ) -> Result<Option<AllocatedExternalRing>> {
-        let Some(ext_loader) = self.ext_mem_fd_loader.as_ref() else {
-            return Ok(None);
-        };
-        if width < 2 || height < 2 {
+        if self.ext_mem_fd_loader.is_none() || width < 2 || height < 2 {
             return Ok(None);
         }
 
         unsafe { self.device.device_wait_idle() }?;
         self.destroy_external_ring();
+        let ext_loader = self.ext_mem_fd_loader.as_ref().expect("ext_mem_fd");
 
         let y_stride = (width + 255) & !255;
         let uv_offset = (y_stride as u64) * (height as u64);
@@ -981,10 +979,10 @@ impl VulkanPresenter {
                     && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
             })
             .or_else(|| {
-                formats.iter().copied().find(|f| {
-                    f.format == vk::Format::R8G8R8A8_UNORM
-                        || f.format == vk::Format::R8G8B8A8_UNORM
-                })
+                formats
+                    .iter()
+                    .copied()
+                    .find(|f| f.format == vk::Format::R8G8B8A8_UNORM)
             })
             .unwrap_or(formats[0]);
 
