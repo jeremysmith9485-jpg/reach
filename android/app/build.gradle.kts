@@ -12,8 +12,8 @@ android {
         applicationId = "dev.reach.android"
         minSdk = 29
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.1.0-alpha.10"
+        versionCode = 3
+        versionName = "0.1.0-alpha.11"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

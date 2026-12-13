@@ -1,0 +1,407 @@
+package dev.reach.android
+
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
+import android.media.MediaFormat
+import android.os.Build
+import android.os.Process
+import android.view.Surface
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.viewinterop.AndroidView
+import java.util.concurrent.ConcurrentHashMap
+import uniffi.reach_android.EncodedVideoFrame
+import uniffi.reach_android.logInfo
+import uniffi.reach_android.pollNextVideoFrame
+import uniffi.reach_android.reportDecodeStats
+import uniffi.reach_android.requestKeyframe
+
+@Composable
+fun VideoDecoderSurface(
+    modifier: Modifier = Modifier,
+    streamWidth: Int,
+    streamHeight: Int,
+    resizeFrozen: Boolean,
+) {
+    val curW by rememberUpdatedState(streamWidth)
+    val curH by rememberUpdatedState(streamHeight)
+
+    BoxWithConstraints(
+        modifier = modifier.background(Color.Black),
+        contentAlignment = Alignment.Center,
+    ) {
+        val childModifier = if (
+            resizeFrozen &&
+            curW > 0 &&
+            curH > 0 &&
+            maxWidth.value > 0f &&
+            maxHeight.value > 0f
+        ) {
+            val containerRatio = maxWidth.value / maxHeight.value
+            val videoRatio = curW.toFloat() / curH.toFloat()
+            if (videoRatio > containerRatio) {
+                Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(videoRatio)
+            } else {
+                Modifier
+                    .fillMaxHeight()
+                    .aspectRatio(videoRatio)
+            }
+        } else {
+            Modifier.fillMaxSize()
+        }
+
+        AndroidView(
+            modifier = childModifier,
+            factory = { ctx ->
+                SurfaceView(ctx).apply {
+                    val controller = SurfaceDecoderController()
+                    tag = controller
+                    holder.addCallback(controller)
+                }
+            },
+            onRelease = { view ->
+                (view.tag as? SurfaceDecoderController)?.stopAndRelease()
+            },
+        )
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            reportDecodeStats(0u, 0.0, 0.0, "")
+        }
+    }
+}
+
+private class SurfaceDecoderController : SurfaceHolder.Callback {
+    private val lock = Any()
+    private var decoder: LowLatencyVideoDecoder? = null
+
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        synchronized(lock) {
+            decoder?.stop()
+            decoder = LowLatencyVideoDecoder(holder.surface).also { it.start() }
+        }
+    }
+
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        // MediaCodec auto-scales onto the SurfaceView native window geometry.
+    }
+
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        stopAndRelease()
+    }
+
+    fun stopAndRelease() {
+        val d = synchronized(lock) {
+            val existing = decoder
+            decoder = null
+            existing
+        }
+        d?.stop()
+    }
+}
+
+private class LowLatencyVideoDecoder(private val surface: Surface) {
+    @Volatile
+    private var running = false
+    private var worker: Thread? = null
+
+    private var activeCodec: MediaCodec? = null
+    private var activeCodecName = ""
+    private var activeKey: StreamConfig? = null
+    private var awaitingKeyframe = true
+    private var lastKfReqMs = 0L
+
+    private val submitNsByPts = ConcurrentHashMap<Long, Long>()
+    private val latencyWindow = ArrayDeque<Double>(128)
+    private var renderedInWindow = 0u
+    private var lastStatsReportNs = System.nanoTime()
+    private val bufInfo = MediaCodec.BufferInfo()
+
+    private data class StreamConfig(
+        val codec: String,
+        val width: Int,
+        val height: Int,
+        val streamGen: UInt,
+    )
+
+    fun start() {
+        if (running) return
+        running = true
+        worker = Thread({ runLoop() }, "ReachMediaCodec").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    fun stop() {
+        running = false
+        val t = worker
+        worker = null
+        if (t != null && t !== Thread.currentThread()) {
+            runCatching { t.join(700) }
+        }
+    }
+
+    private fun runLoop() {
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
+        try {
+            while (running && surface.isValid) {
+                val frame = pollNextVideoFrame(30u)
+                if (!running || !surface.isValid) break
+
+                if (frame == null) {
+                    drainOutput(timeoutUs = 0)
+                    maybeReportStats()
+                    continue
+                }
+
+                val cfg = StreamConfig(
+                    codec = frame.codec,
+                    width = frame.width.toInt().coerceAtLeast(16),
+                    height = frame.height.toInt().coerceAtLeast(16),
+                    streamGen = frame.streamGen,
+                )
+
+                if (activeKey != cfg || activeCodec == null) {
+                    reconfigure(cfg)
+                }
+
+                if (awaitingKeyframe && !frame.isKeyframe) {
+                    val nowMs = System.currentTimeMillis()
+                    if (nowMs - lastKfReqMs >= 500L) {
+                        lastKfReqMs = nowMs
+                        requestKeyframe()
+                    }
+                    continue
+                }
+                if (frame.isKeyframe) {
+                    awaitingKeyframe = false
+                }
+
+                val codec = activeCodec ?: continue
+                feedFrame(codec, frame)
+                drainOutput(timeoutUs = 2_000)
+                maybeReportStats()
+            }
+        } catch (t: Throwable) {
+            logInfo("Android MediaCodec loop error: ${t.message ?: t}")
+        } finally {
+            releaseCodec()
+            reportDecodeStats(0u, 0.0, 0.0, "")
+        }
+    }
+
+    private fun mimeForCodec(codec: String): String = when (codec.lowercase()) {
+        "av1" -> "video/av01"
+        "hevc", "h265" -> MediaFormat.MIMETYPE_VIDEO_HEVC
+        else -> MediaFormat.MIMETYPE_VIDEO_AVC
+    }
+
+    private fun selectDecoder(mime: String): MediaCodec {
+        val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+        var bestHwLowLat: MediaCodecInfo? = null
+        var bestHw: MediaCodecInfo? = null
+
+        for (info in infos) {
+            if (info.isEncoder) continue
+            if (!info.supportedTypes.any { it.equals(mime, ignoreCase = true) }) continue
+            val isHw = !info.isSoftwareOnly
+            val caps = runCatching { info.getCapabilitiesForType(mime) }.getOrNull()
+            val hasLowLatFeature = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && caps != null) {
+                caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)
+            } else {
+                false
+            }
+            if (isHw && hasLowLatFeature) {
+                bestHwLowLat = info
+                break
+            }
+            if (isHw && bestHw == null) {
+                bestHw = info
+            }
+        }
+
+        val chosen = bestHwLowLat ?: bestHw
+        return if (chosen != null) {
+            MediaCodec.createByCodecName(chosen.name)
+        } else {
+            MediaCodec.createDecoderByType(mime)
+        }
+    }
+
+    private fun buildFormat(mime: String, width: Int, height: Int, includeVendorKeys: Boolean): MediaFormat {
+        return MediaFormat.createVideoFormat(mime, width, height).apply {
+            setInteger(MediaFormat.KEY_PRIORITY, 0)
+            setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            }
+            if (includeVendorKeys) {
+                setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
+                setInteger("vendor.qti-ext-dec-picture-order.enable", 1)
+                setInteger("vendor.mtk.vdec.low.latency.enable", 1)
+                setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
+                setInteger("vendor.low-latency.enable", 1)
+                setInteger("low-latency", 1)
+            }
+        }
+    }
+
+    private fun reconfigure(cfg: StreamConfig) {
+        releaseCodec()
+        awaitingKeyframe = true
+        submitNsByPts.clear()
+
+        if (!surface.isValid) return
+        val mime = mimeForCodec(cfg.codec)
+        val codec = selectDecoder(mime)
+        val name = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            codec.canonicalName
+        } else {
+            codec.name
+        }
+
+        var vendorKeysApplied = true
+        try {
+            codec.configure(buildFormat(mime, cfg.width, cfg.height, includeVendorKeys = true), surface, null, 0)
+        } catch (_: Throwable) {
+            vendorKeysApplied = false
+            codec.reset()
+            codec.configure(buildFormat(mime, cfg.width, cfg.height, includeVendorKeys = false), surface, null, 0)
+        }
+        codec.start()
+
+        activeCodec = codec
+        activeCodecName = name
+        activeKey = cfg
+        logInfo(
+            "Android MediaCodec started: $name ($mime ${cfg.width}x${cfg.height}, vendorLowLat=$vendorKeysApplied)",
+        )
+        reportDecodeStats(0u, 0.0, 0.0, name)
+    }
+
+    private fun releaseCodec() {
+        val c = activeCodec
+        activeCodec = null
+        activeKey = null
+        if (c != null) {
+            runCatching { c.stop() }
+            runCatching { c.release() }
+        }
+    }
+
+    private fun feedFrame(codec: MediaCodec, frame: EncodedVideoFrame) {
+        val inIdx = try {
+            codec.dequeueInputBuffer(10_000)
+        } catch (t: Throwable) {
+            logInfo("MediaCodec dequeueInputBuffer failed: ${t.message}")
+            releaseCodec()
+            return
+        }
+        if (inIdx < 0) return
+
+        val buf = codec.getInputBuffer(inIdx) ?: return
+        buf.clear()
+        val payload = frame.data
+        if (payload.size > buf.remaining()) {
+            // Reconfigure / drop oversized packet safely instead of BufferOverflowException.
+            codec.queueInputBuffer(inIdx, 0, 0, 0L, 0)
+            return
+        }
+        buf.put(payload)
+
+        val ptsUs = frame.captureTsUs.toLong()
+        if (submitNsByPts.size > 64) {
+            submitNsByPts.clear()
+        }
+        submitNsByPts[ptsUs] = System.nanoTime()
+
+        val flags = if (frame.isKeyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+        try {
+            codec.queueInputBuffer(inIdx, 0, payload.size, ptsUs, flags)
+        } catch (t: Throwable) {
+            logInfo("MediaCodec queueInputBuffer failed: ${t.message}")
+            releaseCodec()
+        }
+    }
+
+    private fun drainOutput(timeoutUs: Long) {
+        val codec = activeCodec ?: return
+        var wait = timeoutUs
+        while (running) {
+            val outIdx = try {
+                codec.dequeueOutputBuffer(bufInfo, wait)
+            } catch (t: Throwable) {
+                logInfo("MediaCodec dequeueOutputBuffer failed: ${t.message}")
+                releaseCodec()
+                return
+            }
+            wait = 0
+            when {
+                outIdx >= 0 -> {
+                    val render = bufInfo.size > 0
+                    val doneNs = System.nanoTime()
+                    codec.releaseOutputBuffer(outIdx, render)
+                    if (render) {
+                        renderedInWindow += 1u
+                        val subNs = submitNsByPts.remove(bufInfo.presentationTimeUs)
+                        if (subNs != null && doneNs >= subNs) {
+                            val ms = (doneNs - subNs) / 1_000_000.0
+                            if (latencyWindow.size >= 120) {
+                                latencyWindow.removeFirst()
+                            }
+                            latencyWindow.addLast(ms)
+                        }
+                    }
+                }
+                outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                    val fmt = runCatching { codec.outputFormat }.getOrNull()
+                    logInfo("Android MediaCodec output format changed: $fmt")
+                }
+                else -> break
+            }
+        }
+    }
+
+    private fun maybeReportStats() {
+        val now = System.nanoTime()
+        val elapsedNs = now - lastStatsReportNs
+        if (elapsedNs < 500_000_000L) return
+
+        val elapsedSec = elapsedNs / 1_000_000_000.0
+        val fps = if (elapsedSec > 0.0) {
+            ((renderedInWindow.toDouble() / elapsedSec) + 0.5).toInt().coerceAtLeast(0).toUInt()
+        } else {
+            0u
+        }
+        renderedInWindow = 0u
+        lastStatsReportNs = now
+
+        val (p50, p99) = if (latencyWindow.isEmpty()) {
+            0.0 to 0.0
+        } else {
+            val sorted = latencyWindow.sorted()
+            val idx50 = ((sorted.size - 1) * 50) / 100
+            val idx99 = ((sorted.size - 1) * 99) / 100
+            sorted[idx50] to sorted[idx99]
+        }
+        reportDecodeStats(fps, p50, p99, activeCodecName)
+    }
+}

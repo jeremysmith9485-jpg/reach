@@ -1,9 +1,13 @@
 //! Android shared Rust core exposed to Kotlin/Compose via UniFFI 0.33.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+mod aaudio;
+mod sps_rewrite;
 
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, TransportAddr};
@@ -115,6 +119,18 @@ pub struct AndroidDisplayTarget {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct EncodedVideoFrame {
+    pub codec: String,
+    pub width: u32,
+    pub height: u32,
+    pub stream_gen: u32,
+    pub frame_id: u32,
+    pub capture_ts_us: u64,
+    pub is_keyframe: bool,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct SessionSnapshot {
     pub state: String,
     pub host_name: String,
@@ -135,6 +151,15 @@ pub struct SessionSnapshot {
     pub rx_fps: u32,
     pub fec_recovered: u64,
     pub fec_lost: u64,
+    pub decoder_name: String,
+    pub decode_fps: u32,
+    pub decode_p50_ms: f64,
+    pub decode_p99_ms: f64,
+    pub audio_active: bool,
+    pub audio_muted: bool,
+    pub audio_mode: String,
+    pub audio_buffer_ms: f64,
+    pub audio_underruns: u64,
 }
 
 impl Default for SessionSnapshot {
@@ -159,6 +184,15 @@ impl Default for SessionSnapshot {
             rx_fps: 0,
             fec_recovered: 0,
             fec_lost: 0,
+            decoder_name: String::new(),
+            decode_fps: 0,
+            decode_p50_ms: 0.0,
+            decode_p99_ms: 0.0,
+            audio_active: false,
+            audio_muted: false,
+            audio_mode: "Off".into(),
+            audio_buffer_ms: 0.0,
+            audio_underruns: 0,
         }
     }
 }
@@ -169,12 +203,98 @@ struct CoreState {
     secret_key: SecretKey,
 }
 
+struct VideoQueueInner {
+    frames: VecDeque<EncodedVideoFrame>,
+    last_gen: Option<u32>,
+    closed: bool,
+}
+
+struct VideoFrameQueue {
+    inner: Mutex<VideoQueueInner>,
+    cv: Condvar,
+}
+
+impl VideoFrameQueue {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(VideoQueueInner {
+                frames: VecDeque::with_capacity(4),
+                last_gen: None,
+                closed: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn push(&self, frame: EncodedVideoFrame) {
+        let Ok(mut g) = self.inner.lock() else {
+            return;
+        };
+        if g.closed {
+            return;
+        }
+        let gen_changed = g.last_gen.is_some_and(|prev| prev != frame.stream_gen);
+        g.last_gen = Some(frame.stream_gen);
+        if frame.is_keyframe || gen_changed {
+            g.frames.clear();
+        } else {
+            while g.frames.len() >= 2 {
+                if let Some(pos) = g.frames.iter().position(|f| !f.is_keyframe) {
+                    g.frames.remove(pos);
+                } else {
+                    break;
+                }
+            }
+            if g.frames.len() >= 2 {
+                let _ = g.frames.pop_front();
+            }
+        }
+        g.frames.push_back(frame);
+        self.cv.notify_one();
+    }
+
+    fn poll(&self, timeout_ms: u32) -> Option<EncodedVideoFrame> {
+        let mut g = self.inner.lock().ok()?;
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(1, 2000) as u64);
+        loop {
+            if let Some(frame) = g.frames.pop_front() {
+                return Some(frame);
+            }
+            if g.closed {
+                return None;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let (guard, wait_res) = self.cv.wait_timeout(g, deadline - now).ok()?;
+            g = guard;
+            if let Some(frame) = g.frames.pop_front() {
+                return Some(frame);
+            }
+            if g.closed || wait_res.timed_out() {
+                return None;
+            }
+        }
+    }
+
+    fn close(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.closed = true;
+            g.frames.clear();
+            self.cv.notify_all();
+        }
+    }
+}
+
 struct ActiveSession {
     ctrl_tx: tokio::sync::mpsc::UnboundedSender<ClientMsg>,
     stop: Arc<AtomicBool>,
     snapshot: Arc<Mutex<SessionSnapshot>>,
     live_resize: bool,
     last_resize: Arc<Mutex<Option<DisplayRequest>>>,
+    video_queue: Arc<VideoFrameQueue>,
+    audio_muted: Arc<AtomicBool>,
 }
 
 static CORE_STATE: OnceLock<Mutex<CoreState>> = OnceLock::new();
@@ -829,6 +949,8 @@ pub fn start_session(
     let snapshot = Arc::new(Mutex::new(initial_snap.clone()));
     let stop = Arc::new(AtomicBool::new(false));
     let last_resize = Arc::new(Mutex::new(Some(init_display)));
+    let video_queue = Arc::new(VideoFrameQueue::new());
+    let audio_muted = Arc::new(AtomicBool::new(false));
     let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<ClientMsg>();
 
     {
@@ -841,6 +963,8 @@ pub fn start_session(
             snapshot: snapshot.clone(),
             live_resize: settings.live_resize,
             last_resize: last_resize.clone(),
+            video_queue: video_queue.clone(),
+            audio_muted: audio_muted.clone(),
         });
     }
 
@@ -848,6 +972,8 @@ pub fn start_session(
     let snap_bg = snapshot.clone();
     let stop_bg = stop.clone();
     let ctrl_bg = ctrl_tx.clone();
+    let vq_bg = video_queue.clone();
+    let am_bg = audio_muted.clone();
     rt.spawn(async move {
         if let Err(e) = run_android_session(
             data_dir,
@@ -861,6 +987,8 @@ pub fn start_session(
             stop_bg.clone(),
             ctrl_bg,
             &mut ctrl_rx,
+            vq_bg,
+            am_bg,
         )
         .await
         {
@@ -890,6 +1018,8 @@ async fn run_android_session(
     stop: Arc<AtomicBool>,
     ctrl_tx: tokio::sync::mpsc::UnboundedSender<ClientMsg>,
     ctrl_rx: &mut tokio::sync::mpsc::UnboundedReceiver<ClientMsg>,
+    video_queue: Arc<VideoFrameQueue>,
+    audio_muted: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
     let ep = Endpoint::builder(presets::N0)
         .relay_mode(relay_mode)
@@ -904,6 +1034,7 @@ async fn run_android_session(
         .await??;
     let (mut send_stream, mut recv_stream) = conn.open_bi().await?;
 
+    let mut current_codec = codecs.first().copied().unwrap_or(Codec::H264);
     let mut wire = Vec::new();
     encode_frame(
         &ClientMsg::Hello {
@@ -935,6 +1066,9 @@ async fn run_android_session(
     let mut reasm = Reassembler::new();
     let mut last_lost = 0u64;
     let mut rx_frames_window = 0u32;
+    let mut current_width = init_display.width;
+    let mut current_height = init_display.height;
+    let mut audio_out = aaudio::AAudioOutput::new(settings.audio_enabled, audio_muted);
 
     let mut ping_tick = tokio::time::interval(Duration::from_secs(1));
     let mut stats_tick = tokio::time::interval(Duration::from_secs(1));
@@ -947,6 +1081,8 @@ async fn run_android_session(
                 });
             }
             _ = stats_tick.tick() => {
+                audio_out.check_restart();
+                let a_stats = audio_out.stats();
                 let (path_badge, path_label, path_rtt) = summarize_conn_path(&conn);
                 let stats = reasm.stats();
                 let measured_rtt = if rtt_us > 0 { rtt_us as f64 / 1e3 } else { path_rtt };
@@ -957,10 +1093,15 @@ async fn run_android_session(
                     g.rx_fps = rx_frames_window;
                     g.fec_recovered = stats.frames_recovered;
                     g.fec_lost = stats.frames_lost;
+                    g.audio_active = a_stats.active;
+                    g.audio_muted = a_stats.muted;
+                    g.audio_mode = a_stats.mode.clone();
+                    g.audio_buffer_ms = a_stats.buffer_ms;
+                    g.audio_underruns = a_stats.underruns;
                     reach_log::set_section(
                         "Android Active Session",
                         format!(
-                            "Host: {} | State: {} | Path: {} ({}) | Stream: {} {}x{}@{}Hz | Req: {}x{}@{}% | RxFPS: {} | RTT: {:.1}ms | FEC rec={} lost={}",
+                            "Host: {} | State: {} | Path: {} ({}) | Stream: {} {}x{}@{}Hz | Req: {}x{}@{}% | RxFPS: {} DecFPS: {} ({:.2}/{:.2}ms {}) | Audio: {} buf={:.1}ms xrun={} muted={} | RTT: {:.1}ms | FEC rec={} lost={}",
                             g.host_name,
                             g.state,
                             path_badge,
@@ -973,6 +1114,14 @@ async fn run_android_session(
                             g.requested_height,
                             g.requested_scale_permille / 10,
                             rx_frames_window,
+                            g.decode_fps,
+                            g.decode_p50_ms,
+                            g.decode_p99_ms,
+                            if g.decoder_name.is_empty() { "--" } else { &g.decoder_name },
+                            a_stats.mode,
+                            a_stats.buffer_ms,
+                            a_stats.underruns,
+                            a_stats.muted,
                             measured_rtt,
                             stats.frames_recovered,
                             stats.frames_lost,
@@ -1009,6 +1158,9 @@ async fn run_android_session(
                                     }
                                 }
                                 HostMsg::StreamStart { codec, width, height, refresh_mhz, .. } => {
+                                    current_codec = codec;
+                                    current_width = width;
+                                    current_height = height;
                                     let c_label = match codec {
                                         Codec::Av1 => "AV1",
                                         Codec::Hevc => "HEVC",
@@ -1071,15 +1223,47 @@ async fn run_android_session(
             d = conn.read_datagram() => {
                 match d {
                     Ok(bytes) => {
-                        if datagram::kind_of(&bytes) == Ok(DatagramKind::Video) {
-                            if reasm.push(&bytes).is_some() {
-                                rx_frames_window = rx_frames_window.saturating_add(1);
+                        match datagram::kind_of(&bytes) {
+                            Ok(DatagramKind::Video) => {
+                                if let Some(frame) = reasm.push(&bytes) {
+                                    rx_frames_window = rx_frames_window.saturating_add(1);
+                                    let is_keyframe = frame.flags.keyframe();
+                                    let payload = if is_keyframe {
+                                        sps_rewrite::rewrite_annex_b_low_latency(
+                                            current_codec,
+                                            &frame.data,
+                                        )
+                                    } else {
+                                        frame.data
+                                    };
+                                    let codec_key = match current_codec {
+                                        Codec::Av1 => "av1",
+                                        Codec::Hevc => "hevc",
+                                        Codec::H264 => "h264",
+                                    };
+                                    video_queue.push(EncodedVideoFrame {
+                                        codec: codec_key.into(),
+                                        width: current_width,
+                                        height: current_height,
+                                        stream_gen: frame.stream_gen as u32,
+                                        frame_id: frame.frame_id,
+                                        capture_ts_us: frame.capture_ts_us,
+                                        is_keyframe,
+                                        data: payload,
+                                    });
+                                }
+                                let stats = reasm.stats();
+                                if stats.frames_lost > last_lost {
+                                    last_lost = stats.frames_lost;
+                                    let _ = ctrl_tx.send(ClientMsg::RequestKeyframe);
+                                }
                             }
-                            let stats = reasm.stats();
-                            if stats.frames_lost > last_lost {
-                                last_lost = stats.frames_lost;
-                                let _ = ctrl_tx.send(ClientMsg::RequestKeyframe);
+                            Ok(DatagramKind::Audio) if settings.audio_enabled => {
+                                if let Ok((hdr, opus_payload)) = datagram::AudioHeader::decode(&bytes) {
+                                    audio_out.push_opus(hdr.seq, opus_payload);
+                                }
                             }
+                            _ => {}
                         }
                     }
                     Err(e) => {
@@ -1098,8 +1282,68 @@ async fn run_android_session(
         }
     }
 
+    video_queue.close();
+    drop(audio_out);
     ep.close().await;
     Ok(())
+}
+
+#[uniffi::export]
+pub fn poll_next_video_frame(timeout_ms: u32) -> Option<EncodedVideoFrame> {
+    let queue = {
+        let Ok(slot) = session_slot().lock() else {
+            return None;
+        };
+        let Some(active) = slot.as_ref() else {
+            return None;
+        };
+        active.video_queue.clone()
+    };
+    queue.poll(timeout_ms)
+}
+
+#[uniffi::export]
+pub fn request_keyframe() {
+    if let Ok(slot) = session_slot().lock() {
+        if let Some(active) = slot.as_ref() {
+            let _ = active.ctrl_tx.send(ClientMsg::RequestKeyframe);
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn set_audio_muted(muted: bool) -> bool {
+    if let Ok(slot) = session_slot().lock() {
+        if let Some(active) = slot.as_ref() {
+            active.audio_muted.store(muted, Ordering::Release);
+            if let Ok(mut snap) = active.snapshot.lock() {
+                snap.audio_muted = muted;
+            }
+            return muted;
+        }
+    }
+    false
+}
+
+#[uniffi::export]
+pub fn report_decode_stats(
+    decode_fps: u32,
+    decode_p50_ms: f64,
+    decode_p99_ms: f64,
+    decoder_name: String,
+) {
+    if let Ok(slot) = session_slot().lock() {
+        if let Some(active) = slot.as_ref() {
+            if let Ok(mut snap) = active.snapshot.lock() {
+                snap.decode_fps = decode_fps;
+                snap.decode_p50_ms = decode_p50_ms;
+                snap.decode_p99_ms = decode_p99_ms;
+                if !decoder_name.is_empty() {
+                    snap.decoder_name = decoder_name;
+                }
+            }
+        }
+    }
 }
 
 #[uniffi::export]
@@ -1178,6 +1422,7 @@ pub fn stop_session() {
             let _ = active.ctrl_tx.send(ClientMsg::ReleaseAll);
             let _ = active.ctrl_tx.send(ClientMsg::Goodbye);
             active.stop.store(true, Ordering::Relaxed);
+            active.video_queue.close();
             if let Ok(mut snap) = active.snapshot.lock() {
                 snap.state = "closed".into();
                 snap.status_message = "Disconnected".into();

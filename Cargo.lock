@@ -3968,6 +3968,7 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "iroh",
+ "opus-pure",
  "reach-log",
  "reach-net",
  "reach-proto",
