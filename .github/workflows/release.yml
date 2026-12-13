@@ -141,9 +141,47 @@ jobs:
           name: Reach-Windows-x64.zip
           path: Reach-Windows-x64.zip
 
+  android-apk:
+    name: Android arm64 APK
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+
+      - uses: taiki-e/install-action@cargo-ndk
+
+      - name: Build Rust Android core & UniFFI bindings
+        run: |
+          chmod +x android/build-rust.sh android/gradlew
+          ./android/build-rust.sh
+
+      - name: Build Reach-arm64.apk
+        run: |
+          cd android
+          ./gradlew assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk ../Reach-arm64.apk
+          ls -lh ../Reach-arm64.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Reach-arm64.apk
+          path: Reach-arm64.apk
+
   release:
     name: Publish GitHub Release
-    needs: [linux-appimage, windows]
+    needs: [linux-appimage, windows, android-apk]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     steps:
@@ -156,4 +194,5 @@ jobs:
           files: |
             Reach-x86_64.AppImage
             Reach-Windows-x64.zip
+            Reach-arm64.apk
           generate_release_notes: true

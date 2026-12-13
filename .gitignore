@@ -9,6 +9,12 @@
 .vscode/
 *.swp
 # Android
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/app/src/main/jniLibs/
+android/app/src/main/java/uniffi/
 clients/android/.gradle/
 clients/android/build/
 clients/android/app/build/

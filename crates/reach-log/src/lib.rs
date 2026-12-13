@@ -108,8 +108,13 @@ static INIT_ONCE: OnceLock<()> = OnceLock::new();
 /// Initialize global logging, session log file, panic hook, and environment diagnostic section.
 /// Safe to call multiple times; subsequent calls are no-ops.
 pub fn init(app_name: &str) {
+    init_in_dir(app_name, session_log_dir());
+}
+
+/// Initialize global logging with an explicit writable directory for session log files.
+/// Safe to call multiple times; subsequent calls are no-ops.
+pub fn init_in_dir(app_name: &str, log_dir: PathBuf) {
     INIT_ONCE.get_or_init(|| {
-        let log_dir = session_log_dir();
         let mut session_path = None;
         let mut session_file = None;
         if fs::create_dir_all(&log_dir).is_ok() {
@@ -226,6 +231,11 @@ fn is_windows_elevated() -> bool {
     // Check via `net session`? Avoid spawning subprocesses at startup. Use Advapi32 CheckTokenMembership or simple fallback.
     // Using a quick standard Win32 check via std? We keep reach-log dependency-free from windows-rs; report in Windows diag section instead.
     std::env::var_os("REACH_ELEVATED").is_some()
+}
+
+/// Return the embedded Git short SHA stamped at build time.
+pub fn git_sha() -> &'static str {
+    env!("REACH_GIT_SHA")
 }
 
 /// Update or insert a named diagnostic section that appears at the top of exported reports.

@@ -1,0 +1,34 @@
+[package]
+name = "reach-android"
+description = "Android shared Rust core compiled via cargo-ndk + UniFFI for Jetpack Compose UI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "reach_android"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi_bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+default = []
+bindgen = ["uniffi/cli"]
+
+[dependencies]
+anyhow = "1"
+iroh = "1.7"
+reach-log = { path = "../reach-log" }
+reach-net = { path = "../reach-net" }
+reach-proto = { path = "../reach-proto" }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "io-util"] }
+tracing = "0.1"
+uniffi = "0.33"
+
+[lints]
+workspace = true
