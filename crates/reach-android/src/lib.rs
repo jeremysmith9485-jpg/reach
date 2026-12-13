@@ -7,6 +7,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 mod aaudio;
+mod input;
 mod sps_rewrite;
 
 use iroh::endpoint::presets;
@@ -18,7 +19,8 @@ use reach_net::relay::RelaySettingsStore;
 use reach_net::ticket::ConnectionTicket;
 use reach_net::trust::{short_id, PairingSession, PairingTicket, TrustedPeerStore};
 use reach_proto::control::{
-    encode_frame, ClientCaps, ClientMsg, Codec, DisplayRequest, FrameDecoder, HostMsg,
+    encode_frame, ClientCaps, ClientMsg, Codec, DisplayRequest, FrameDecoder, HostMsg, MouseButton,
+    MouseMode, MouseModePolicy,
 };
 use reach_proto::datagram::{self, DatagramKind};
 use reach_proto::PROTOCOL_VERSION;
@@ -160,6 +162,8 @@ pub struct SessionSnapshot {
     pub audio_mode: String,
     pub audio_buffer_ms: f64,
     pub audio_underruns: u64,
+    pub host_mouse_mode: String,
+    pub mouse_mode_policy: String,
 }
 
 impl Default for SessionSnapshot {
@@ -193,6 +197,8 @@ impl Default for SessionSnapshot {
             audio_mode: "Off".into(),
             audio_buffer_ms: 0.0,
             audio_underruns: 0,
+            host_mouse_mode: "absolute".into(),
+            mouse_mode_policy: "auto".into(),
         }
     }
 }
@@ -295,6 +301,8 @@ struct ActiveSession {
     last_resize: Arc<Mutex<Option<DisplayRequest>>>,
     video_queue: Arc<VideoFrameQueue>,
     audio_muted: Arc<AtomicBool>,
+    conn: Arc<Mutex<Option<iroh::endpoint::Connection>>>,
+    input: Arc<Mutex<input::AndroidInputState>>,
 }
 
 static CORE_STATE: OnceLock<Mutex<CoreState>> = OnceLock::new();
@@ -951,6 +959,8 @@ pub fn start_session(
     let last_resize = Arc::new(Mutex::new(Some(init_display)));
     let video_queue = Arc::new(VideoFrameQueue::new());
     let audio_muted = Arc::new(AtomicBool::new(false));
+    let conn_slot = Arc::new(Mutex::new(None));
+    let input_state = Arc::new(Mutex::new(input::AndroidInputState::new()));
     let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<ClientMsg>();
 
     {
@@ -965,6 +975,8 @@ pub fn start_session(
             last_resize: last_resize.clone(),
             video_queue: video_queue.clone(),
             audio_muted: audio_muted.clone(),
+            conn: conn_slot.clone(),
+            input: input_state,
         });
     }
 
@@ -974,6 +986,7 @@ pub fn start_session(
     let ctrl_bg = ctrl_tx.clone();
     let vq_bg = video_queue.clone();
     let am_bg = audio_muted.clone();
+    let conn_bg = conn_slot;
     rt.spawn(async move {
         if let Err(e) = run_android_session(
             data_dir,
@@ -989,6 +1002,7 @@ pub fn start_session(
             &mut ctrl_rx,
             vq_bg,
             am_bg,
+            conn_bg,
         )
         .await
         {
@@ -1020,6 +1034,7 @@ async fn run_android_session(
     ctrl_rx: &mut tokio::sync::mpsc::UnboundedReceiver<ClientMsg>,
     video_queue: Arc<VideoFrameQueue>,
     audio_muted: Arc<AtomicBool>,
+    conn_slot: Arc<Mutex<Option<iroh::endpoint::Connection>>>,
 ) -> anyhow::Result<()> {
     let ep = Endpoint::builder(presets::N0)
         .relay_mode(relay_mode)
@@ -1032,6 +1047,9 @@ async fn run_android_session(
     let target = endpoint_addr_from_ticket(&ticket)?;
     let conn = tokio::time::timeout(Duration::from_secs(12), ep.connect(target, reach_proto::ALPN))
         .await??;
+    if let Ok(mut g) = conn_slot.lock() {
+        *g = Some(conn.clone());
+    }
     let (mut send_stream, mut recv_stream) = conn.open_bi().await?;
 
     let mut current_codec = codecs.first().copied().unwrap_or(Codec::H264);
@@ -1044,7 +1062,7 @@ async fn run_android_session(
                 max_width: 7680,
                 max_height: 4320,
                 cursor_forwarding: false,
-                relative_mouse: false,
+                relative_mouse: true,
             },
             display: init_display,
         },
@@ -1101,7 +1119,7 @@ async fn run_android_session(
                     reach_log::set_section(
                         "Android Active Session",
                         format!(
-                            "Host: {} | State: {} | Path: {} ({}) | Stream: {} {}x{}@{}Hz | Req: {}x{}@{}% | RxFPS: {} DecFPS: {} ({:.2}/{:.2}ms {}) | Audio: {} buf={:.1}ms xrun={} muted={} | RTT: {:.1}ms | FEC rec={} lost={}",
+                            "Host: {} | State: {} | Path: {} ({}) | Stream: {} {}x{}@{}Hz | Req: {}x{}@{}% | RxFPS: {} DecFPS: {} ({:.2}/{:.2}ms {}) | Audio: {} buf={:.1}ms xrun={} muted={} | Mouse: {} ({}) | RTT: {:.1}ms | FEC rec={} lost={}",
                             g.host_name,
                             g.state,
                             path_badge,
@@ -1122,6 +1140,8 @@ async fn run_android_session(
                             a_stats.buffer_ms,
                             a_stats.underruns,
                             a_stats.muted,
+                            g.host_mouse_mode,
+                            g.mouse_mode_policy,
                             measured_rtt,
                             stats.frames_recovered,
                             stats.frames_lost,
@@ -1177,6 +1197,15 @@ async fn run_android_session(
                                 HostMsg::ResizeFrozen(frozen) => {
                                     if let Ok(mut g) = snapshot.lock() {
                                         g.resize_frozen = frozen;
+                                    }
+                                }
+                                HostMsg::MouseMode(mode) => {
+                                    let label = match mode {
+                                        MouseMode::Absolute => "absolute",
+                                        MouseMode::Relative => "relative",
+                                    };
+                                    if let Ok(mut g) = snapshot.lock() {
+                                        g.host_mouse_mode = label.into();
                                     }
                                 }
                                 HostMsg::Pong { client_ts_us, .. } => {
@@ -1282,10 +1311,175 @@ async fn run_android_session(
         }
     }
 
+    if let Ok(mut g) = conn_slot.lock() {
+        *g = None;
+    }
     video_queue.close();
     drop(audio_out);
     ep.close().await;
     Ok(())
+}
+
+#[uniffi::export]
+pub fn send_mouse_abs(x_norm: f32, y_norm: f32) {
+    let pair = {
+        let Ok(slot) = session_slot().lock() else {
+            return;
+        };
+        let Some(active) = slot.as_ref() else {
+            return;
+        };
+        active
+            .conn
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .map(|c| (c, active.input.clone()))
+    };
+    if let Some((conn, input)) = pair {
+        if let Ok(mut inp) = input.lock() {
+            let pkt = inp.encode_abs(x_norm, y_norm);
+            let _ = conn.send_datagram(pkt.into());
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn send_mouse_rel(dx: i32, dy: i32) {
+    let pair = {
+        let Ok(slot) = session_slot().lock() else {
+            return;
+        };
+        let Some(active) = slot.as_ref() else {
+            return;
+        };
+        active
+            .conn
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .map(|c| (c, active.input.clone()))
+    };
+    if let Some((conn, input)) = pair {
+        if let Ok(mut inp) = input.lock() {
+            if let Some(pkt) = inp.encode_rel(dx, dy) {
+                let _ = conn.send_datagram(pkt.into());
+            }
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn send_mouse_button(button: u32, down: bool) {
+    let btn = match button {
+        0 => MouseButton::Left,
+        1 => MouseButton::Right,
+        2 => MouseButton::Middle,
+        3 => MouseButton::Back,
+        4 => MouseButton::Forward,
+        _ => return,
+    };
+    if let Ok(slot) = session_slot().lock() {
+        if let Some(active) = slot.as_ref() {
+            let _ = active.ctrl_tx.send(ClientMsg::Button { button: btn, down });
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn send_mouse_scroll(dx: i32, dy: i32) {
+    if dx == 0 && dy == 0 {
+        return;
+    }
+    if let Ok(slot) = session_slot().lock() {
+        if let Some(active) = slot.as_ref() {
+            let _ = active.ctrl_tx.send(ClientMsg::Scroll { dx, dy });
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn send_key_hid(hid_usage: u32, down: bool) {
+    if let Ok(usage) = u16::try_from(hid_usage) {
+        if let Ok(slot) = session_slot().lock() {
+            if let Some(active) = slot.as_ref() {
+                let _ = active.ctrl_tx.send(ClientMsg::Key { usage, down });
+            }
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn send_android_key(android_keycode: u32, down: bool) -> bool {
+    let Some(usage) = input::android_keycode_to_hid(android_keycode) else {
+        return false;
+    };
+    if let Ok(slot) = session_slot().lock() {
+        if let Some(active) = slot.as_ref() {
+            return active.ctrl_tx.send(ClientMsg::Key { usage, down }).is_ok();
+        }
+    }
+    false
+}
+
+#[uniffi::export]
+pub fn send_ascii_key_tap(ch: String) -> bool {
+    let mut chars = ch.chars();
+    let Some(c) = chars.next() else {
+        return false;
+    };
+    if chars.next().is_some() {
+        return false;
+    }
+    let Some(usage) = input::ascii_char_to_hid(c) else {
+        return false;
+    };
+    if let Ok(slot) = session_slot().lock() {
+        if let Some(active) = slot.as_ref() {
+            let ok1 = active.ctrl_tx.send(ClientMsg::Key { usage, down: true }).is_ok();
+            let ok2 = active.ctrl_tx.send(ClientMsg::Key { usage, down: false }).is_ok();
+            return ok1 && ok2;
+        }
+    }
+    false
+}
+
+#[uniffi::export]
+pub fn send_text_input(text: String) {
+    if text.is_empty() {
+        return;
+    }
+    if let Ok(slot) = session_slot().lock() {
+        if let Some(active) = slot.as_ref() {
+            let _ = active.ctrl_tx.send(ClientMsg::Text(text));
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn send_release_all() {
+    if let Ok(slot) = session_slot().lock() {
+        if let Some(active) = slot.as_ref() {
+            let _ = active.ctrl_tx.send(ClientMsg::ReleaseAll);
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn set_mouse_mode_policy(policy: String) {
+    let (pol, label) = match policy.trim().to_ascii_lowercase().as_str() {
+        "force_absolute" | "abs" => (MouseModePolicy::ForceAbsolute, "force_absolute"),
+        "force_relative" | "rel" => (MouseModePolicy::ForceRelative, "force_relative"),
+        _ => (MouseModePolicy::Auto, "auto"),
+    };
+    if let Ok(slot) = session_slot().lock() {
+        if let Some(active) = slot.as_ref() {
+            let _ = active.ctrl_tx.send(ClientMsg::SetMouseModePolicy(pol));
+            if let Ok(mut snap) = active.snapshot.lock() {
+                snap.mouse_mode_policy = label.into();
+            }
+        }
+    }
 }
 
 #[uniffi::export]

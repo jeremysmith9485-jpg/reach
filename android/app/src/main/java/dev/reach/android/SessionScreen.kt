@@ -7,6 +7,7 @@ import android.media.AudioManager
 import android.os.Build
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -15,9 +16,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.rememberScrollState
@@ -34,6 +38,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -43,10 +48,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -58,7 +65,10 @@ import uniffi.reach_android.computeAndroidDisplayTarget
 import uniffi.reach_android.forceDisplayResize
 import uniffi.reach_android.getSessionSnapshot
 import uniffi.reach_android.requestDisplayResize
+import uniffi.reach_android.sendKeyHid
+import uniffi.reach_android.sendReleaseAll
 import uniffi.reach_android.setAudioMuted
+import uniffi.reach_android.setMouseModePolicy
 import uniffi.reach_android.startSession
 import uniffi.reach_android.stopSession
 
@@ -67,6 +77,41 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
     is ContextWrapper -> baseContext.findActivity()
     else -> null
 }
+
+private data class QuickKeySpec(val label: String, val hidUsage: UInt)
+
+private val MODIFIER_KEYS = listOf(
+    QuickKeySpec("Ctrl", 0xE0u),
+    QuickKeySpec("Alt", 0xE2u),
+    QuickKeySpec("Shift", 0xE1u),
+    QuickKeySpec("Win", 0xE3u),
+)
+
+private val QUICK_KEYS = listOf(
+    QuickKeySpec("Esc", 0x29u),
+    QuickKeySpec("Tab", 0x2Bu),
+    QuickKeySpec("Del", 0x4Cu),
+    QuickKeySpec("↑", 0x52u),
+    QuickKeySpec("↓", 0x51u),
+    QuickKeySpec("←", 0x50u),
+    QuickKeySpec("→", 0x4Fu),
+    QuickKeySpec("Home", 0x4Au),
+    QuickKeySpec("End", 0x4Du),
+    QuickKeySpec("PgUp", 0x4Bu),
+    QuickKeySpec("PgDn", 0x4Eu),
+    QuickKeySpec("F1", 0x3Au),
+    QuickKeySpec("F2", 0x3Bu),
+    QuickKeySpec("F3", 0x3Cu),
+    QuickKeySpec("F4", 0x3Du),
+    QuickKeySpec("F5", 0x3Eu),
+    QuickKeySpec("F6", 0x3Fu),
+    QuickKeySpec("F7", 0x40u),
+    QuickKeySpec("F8", 0x41u),
+    QuickKeySpec("F9", 0x42u),
+    QuickKeySpec("F10", 0x43u),
+    QuickKeySpec("F11", 0x44u),
+    QuickKeySpec("F12", 0x45u),
+)
 
 @Suppress("DEPRECATION")
 @Composable
@@ -96,10 +141,29 @@ fun SessionScreen(
     var snapshot by remember { mutableStateOf<SessionSnapshot?>(null) }
     var started by remember { mutableStateOf(false) }
     var startError by remember { mutableStateOf<String?>(null) }
+
     var showHud by remember { mutableStateOf(true) }
     var audioMuted by remember { mutableStateOf(false) }
+    var touchMode by remember { mutableStateOf(TouchInputMode.TRACKPAD) }
+    var mousePolicy by remember { mutableStateOf("auto") }
+    var showKeysBar by remember { mutableStateOf(false) }
+    var pointerCaptured by remember { mutableStateOf(false) }
+    var inputViewRef by remember { mutableStateOf<ReachInputOverlayView?>(null) }
+
+    val latchedMods = remember { mutableStateMapOf<UInt, Boolean>() }
+
+    fun releaseLatchedModifiers() {
+        val active = latchedMods.filterValues { it }.keys.toList()
+        for (usage in active) {
+            latchedMods[usage] = false
+            sendKeyHid(usage, false)
+        }
+    }
+
+    val imeOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
 
     BackHandler {
+        releaseLatchedModifiers()
         stopSession()
         onDisconnect()
     }
@@ -109,14 +173,16 @@ fun SessionScreen(
         activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         activity?.volumeControlStream = AudioManager.STREAM_MUSIC
         onDispose {
+            releaseLatchedModifiers()
+            sendReleaseAll()
             activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             activity?.volumeControlStream = prevVolumeStream
             stopSession()
         }
     }
 
-    // Start session once the viewport is measured so initial Hello matches exact tablet dimensions.
-    LaunchedEffect(ticketCode, viewportW, viewportH) {
+    // Start session once the viewport is measured; suppress host display resize while soft IME is open.
+    LaunchedEffect(ticketCode, viewportW, viewportH, imeOpen) {
         if (viewportW <= 0 || viewportH <= 0) return@LaunchedEffect
         if (!started) {
             started = true
@@ -134,7 +200,7 @@ fun SessionScreen(
             }
             res.onSuccess { snapshot = it }
                 .onFailure { startError = it.message ?: it.toString() }
-        } else {
+        } else if (!imeOpen) {
             // Debounce rotation / split-screen / freeform window resize (300 ms).
             delay(300)
             withContext(Dispatchers.IO) {
@@ -171,9 +237,10 @@ fun SessionScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
-            .systemBarsPadding(),
+            .systemBarsPadding()
+            .imePadding(),
     ) {
-        // Slim top bar with session controls
+        // Slim top bar with session & input controls
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -202,12 +269,49 @@ fun SessionScreen(
                 )
             }
 
-            val btnPad = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+            val btnPad = PaddingValues(horizontal = 9.dp, vertical = 4.dp)
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                OutlinedButton(
+                    contentPadding = btnPad,
+                    onClick = {
+                        touchMode = if (touchMode == TouchInputMode.TRACKPAD) {
+                            TouchInputMode.DIRECT
+                        } else {
+                            TouchInputMode.TRACKPAD
+                        }
+                    },
+                ) {
+                    Text(if (touchMode == TouchInputMode.TRACKPAD) "Trackpad" else "Touch", fontSize = 12.sp)
+                }
+                OutlinedButton(
+                    contentPadding = btnPad,
+                    onClick = {
+                        val next = when (mousePolicy) {
+                            "auto" -> "force_absolute"
+                            "force_absolute" -> "force_relative"
+                            else -> "auto"
+                        }
+                        mousePolicy = next
+                        scope.launch(Dispatchers.IO) { setMouseModePolicy(next) }
+                    },
+                ) {
+                    val polLabel = when (mousePolicy) {
+                        "force_absolute" -> "Mouse:Abs"
+                        "force_relative" -> "Mouse:Rel"
+                        else -> "Mouse:Auto"
+                    }
+                    Text(polLabel, fontSize = 12.sp)
+                }
+                OutlinedButton(
+                    contentPadding = btnPad,
+                    onClick = { showKeysBar = !showKeysBar },
+                ) {
+                    Text(if (showKeysBar) "Hide Keys" else "Keys", fontSize = 12.sp)
+                }
                 OutlinedButton(
                     contentPadding = btnPad,
                     onClick = { showHud = !showHud },
@@ -247,6 +351,7 @@ fun SessionScreen(
                 Button(
                     contentPadding = btnPad,
                     onClick = {
+                        releaseLatchedModifiers()
                         stopSession()
                         onDisconnect()
                     },
@@ -256,7 +361,7 @@ fun SessionScreen(
             }
         }
 
-        // Full-bleed hardware SurfaceView viewport + toggleable HUD overlay + connecting/auth state card
+        // Full-bleed hardware SurfaceView viewport + transparent input overlay + HUD + connecting state card
         val snap = snapshot
         Box(
             modifier = Modifier
@@ -272,6 +377,30 @@ fun SessionScreen(
                 streamWidth = snap?.streamWidth?.toInt() ?: 0,
                 streamHeight = snap?.streamHeight?.toInt() ?: 0,
                 resizeFrozen = snap?.resizeFrozen ?: false,
+            )
+
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { ctx ->
+                    ReachInputOverlayView(ctx).also { v ->
+                        inputViewRef = v
+                        v.onPointerCaptureChangedCallback = { cap -> pointerCaptured = cap }
+                        v.hasLatchedModifiers = { latchedMods.values.any { it } }
+                        v.onConsumeLatchedModifiers = { releaseLatchedModifiers() }
+                    }
+                },
+                update = { v ->
+                    inputViewRef = v
+                    v.touchMode = touchMode
+                    v.hostMouseMode = snap?.hostMouseMode ?: "absolute"
+                    v.mousePolicy = mousePolicy
+                    v.streamWidth = snap?.streamWidth?.toInt() ?: 0
+                    v.streamHeight = snap?.streamHeight?.toInt() ?: 0
+                    v.resizeFrozen = snap?.resizeFrozen ?: false
+                    v.onPointerCaptureChangedCallback = { cap -> pointerCaptured = cap }
+                    v.hasLatchedModifiers = { latchedMods.values.any { it } }
+                    v.onConsumeLatchedModifiers = { releaseLatchedModifiers() }
+                },
             )
 
             val showConnectingCard = snap == null ||
@@ -350,12 +479,15 @@ fun SessionScreen(
                     ) {
                         val decShort = snap.decoderName.ifEmpty { "pending" }
                         val muteTag = if (snap.audioMuted) " [MUTED]" else ""
+                        val touchLabel = if (touchMode == TouchInputMode.TRACKPAD) "Trackpad" else "Touch"
+                        val capLabel = if (pointerCaptured) "captured" else "free"
                         Text(
                             text = buildString {
                                 appendLine("${snap.pathBadge} %.1f ms | ${snap.streamCodec} ${snap.streamWidth}x${snap.streamHeight}@${snap.streamRefreshHz}Hz".format(snap.rttMs))
                                 appendLine("Dec: ${snap.decodeFps} fps (rx ${snap.rxFps}) | p50 %.2fms p99 %.2fms".format(snap.decodeP50Ms, snap.decodeP99Ms))
                                 appendLine("HW: $decShort")
                                 appendLine("Audio: ${snap.audioMode}$muteTag | buf %.1fms xrun=${snap.audioUnderruns}".format(snap.audioBufferMs))
+                                appendLine("Input: $touchLabel | Mouse: ${snap.hostMouseMode} (pol=$mousePolicy, ptr=$capLabel)")
                                 append("FEC rec=${snap.fecRecovered} lost=${snap.fecLost}${if (snap.resizeFrozen) " | FROZEN" else ""}")
                             },
                             fontFamily = FontFamily.Monospace,
@@ -367,5 +499,104 @@ fun SessionScreen(
                 }
             }
         }
+
+        // Docked Modifier & Quick-Keys Bar (toggled by "Keys")
+        if (showKeysBar) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF141923))
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                KeyChip(
+                    label = if (imeOpen) "Hide KB" else "Soft KB",
+                    active = imeOpen,
+                    onClick = {
+                        if (imeOpen) {
+                            inputViewRef?.hideSoftKeyboard()
+                        } else {
+                            inputViewRef?.showSoftKeyboard()
+                        }
+                    },
+                )
+
+                for (modKey in MODIFIER_KEYS) {
+                    val active = latchedMods[modKey.hidUsage] == true
+                    KeyChip(
+                        label = modKey.label,
+                        active = active,
+                        onClick = {
+                            val next = !active
+                            latchedMods[modKey.hidUsage] = next
+                            sendKeyHid(modKey.hidUsage, next)
+                        },
+                    )
+                }
+
+                KeyChip(
+                    label = "Alt+Tab",
+                    active = false,
+                    onClick = {
+                        sendKeyHid(0xE2u, true)
+                        sendKeyHid(0x2Bu, true)
+                        sendKeyHid(0x2Bu, false)
+                        sendKeyHid(0xE2u, false)
+                        releaseLatchedModifiers()
+                    },
+                )
+
+                KeyChip(
+                    label = "Win+D",
+                    active = false,
+                    onClick = {
+                        sendKeyHid(0xE3u, true)
+                        sendKeyHid(0x07u, true)
+                        sendKeyHid(0x07u, false)
+                        sendKeyHid(0xE3u, false)
+                        releaseLatchedModifiers()
+                    },
+                )
+
+                for (qk in QUICK_KEYS) {
+                    KeyChip(
+                        label = qk.label,
+                        active = false,
+                        onClick = {
+                            sendKeyHid(qk.hidUsage, true)
+                            sendKeyHid(qk.hidUsage, false)
+                            releaseLatchedModifiers()
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun KeyChip(
+    label: String,
+    active: Boolean,
+    onClick: () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(6.dp),
+        color = if (active) MaterialTheme.colorScheme.primary else Color(0xFF212A39),
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (active) MaterialTheme.colorScheme.primary else Color(0xFF39465D),
+        ),
+    ) {
+        Text(
+            text = label,
+            color = Color.White,
+            fontSize = 12.sp,
+            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+        )
     }
 }

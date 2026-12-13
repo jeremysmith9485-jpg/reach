@@ -1,0 +1,211 @@
+//! Pure-Rust Android pointer encoding (MouseAbs / redundant MouseRel) and Android
+//! `KeyEvent` keycode -> USB HID Page 0x07 usage translation.
+
+use std::collections::VecDeque;
+
+use reach_proto::datagram::{MouseAbs, MouseRel};
+
+pub struct AndroidInputState {
+    abs_seq: u32,
+    rel_seq: u32,
+    rel_history: VecDeque<(i16, i16)>,
+}
+
+impl Default for AndroidInputState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AndroidInputState {
+    pub fn new() -> Self {
+        Self {
+            abs_seq: 0,
+            rel_seq: 0,
+            rel_history: VecDeque::with_capacity(MouseRel::MAX_DELTAS),
+        }
+    }
+
+    pub fn encode_abs(&mut self, x_norm: f32, y_norm: f32) -> Vec<u8> {
+        self.abs_seq = self.abs_seq.wrapping_add(1);
+        let nx = (x_norm.clamp(0.0, 1.0) * (u16::MAX as f32)).round() as u16;
+        let ny = (y_norm.clamp(0.0, 1.0) * (u16::MAX as f32)).round() as u16;
+        let msg = MouseAbs { seq: self.abs_seq, x: nx, y: ny };
+        let mut out = Vec::with_capacity(MouseAbs::LEN);
+        msg.encode(&mut out);
+        out
+    }
+
+    pub fn encode_rel(&mut self, dx: i32, dy: i32) -> Option<Vec<u8>> {
+        if dx == 0 && dy == 0 {
+            return None;
+        }
+        let cdx = dx.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        let cdy = dy.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        self.rel_seq = self.rel_seq.wrapping_add(1);
+        self.rel_history.push_front((cdx, cdy));
+        while self.rel_history.len() > MouseRel::MAX_DELTAS {
+            self.rel_history.pop_back();
+        }
+        let deltas: Vec<(i16, i16)> = self.rel_history.iter().copied().collect();
+        let msg = MouseRel { newest_seq: self.rel_seq, deltas };
+        let mut out = Vec::with_capacity(8 + msg.deltas.len() * 4);
+        msg.encode(&mut out);
+        Some(out)
+    }
+}
+
+/// Map an Android `android.view.KeyEvent` `KEYCODE_*` constant to a USB HID Keyboard/Keypad
+/// Page (0x07) usage ID.
+pub fn android_keycode_to_hid(keycode: u32) -> Option<u16> {
+    match keycode {
+        // Letters KEYCODE_A (29) .. KEYCODE_Z (54) -> HID 0x04 .. 0x1D
+        29..=54 => Some(0x04 + (keycode - 29) as u16),
+        // KEYCODE_0 (7) -> HID 0x27, KEYCODE_1 (8) .. KEYCODE_9 (16) -> HID 0x1E .. 0x26
+        7 => Some(0x27),
+        8..=16 => Some(0x1E + (keycode - 8) as u16),
+        // KEYCODE_F1 (131) .. KEYCODE_F12 (142) -> HID 0x3A .. 0x45
+        131..=142 => Some(0x3A + (keycode - 131) as u16),
+        // Modifiers
+        59 => Some(0xE1),  // KEYCODE_SHIFT_LEFT
+        60 => Some(0xE5),  // KEYCODE_SHIFT_RIGHT
+        113 => Some(0xE0), // KEYCODE_CTRL_LEFT
+        114 => Some(0xE4), // KEYCODE_CTRL_RIGHT
+        57 => Some(0xE2),  // KEYCODE_ALT_LEFT
+        58 => Some(0xE6),  // KEYCODE_ALT_RIGHT
+        117 => Some(0xE3), // KEYCODE_META_LEFT
+        118 => Some(0xE7), // KEYCODE_META_RIGHT
+        // Editing & Navigation
+        66 => Some(0x28),  // KEYCODE_ENTER
+        67 => Some(0x2A),  // KEYCODE_DEL (Backspace)
+        112 => Some(0x4C), // KEYCODE_FORWARD_DEL (Delete)
+        61 => Some(0x2B),  // KEYCODE_TAB
+        62 => Some(0x2C),  // KEYCODE_SPACE
+        111 => Some(0x29), // KEYCODE_ESCAPE
+        115 => Some(0x39), // KEYCODE_CAPS_LOCK
+        124 => Some(0x49), // KEYCODE_INSERT
+        122 => Some(0x4A), // KEYCODE_MOVE_HOME
+        123 => Some(0x4D), // KEYCODE_MOVE_END
+        92 => Some(0x4B),  // KEYCODE_PAGE_UP
+        93 => Some(0x4E),  // KEYCODE_PAGE_DOWN
+        120 => Some(0x46), // KEYCODE_SYSRQ (PrintScreen)
+        116 => Some(0x47), // KEYCODE_SCROLL_LOCK
+        121 => Some(0x48), // KEYCODE_BREAK (Pause)
+        19 => Some(0x52),  // KEYCODE_DPAD_UP
+        20 => Some(0x51),  // KEYCODE_DPAD_DOWN
+        21 => Some(0x50),  // KEYCODE_DPAD_LEFT
+        22 => Some(0x4F),  // KEYCODE_DPAD_RIGHT
+        82 => Some(0x65),  // KEYCODE_MENU (Application)
+        // Punctuation
+        68 => Some(0x35), // KEYCODE_GRAVE
+        69 => Some(0x2D), // KEYCODE_MINUS
+        70 => Some(0x2E), // KEYCODE_EQUALS
+        71 => Some(0x2F), // KEYCODE_LEFT_BRACKET
+        72 => Some(0x30), // KEYCODE_RIGHT_BRACKET
+        73 => Some(0x31), // KEYCODE_BACKSLASH
+        74 => Some(0x33), // KEYCODE_SEMICOLON
+        75 => Some(0x34), // KEYCODE_APOSTROPHE
+        55 => Some(0x36), // KEYCODE_COMMA
+        56 => Some(0x37), // KEYCODE_PERIOD
+        76 => Some(0x38), // KEYCODE_SLASH
+        // Numpad
+        143 => Some(0x53),       // KEYCODE_NUM_LOCK
+        144 => Some(0x62),       // KEYCODE_NUMPAD_0
+        145..=153 => Some(0x59 + (keycode - 145) as u16), // KEYCODE_NUMPAD_1..9
+        154 => Some(0x54),       // KEYCODE_NUMPAD_DIVIDE
+        155 => Some(0x55),       // KEYCODE_NUMPAD_MULTIPLY
+        156 => Some(0x56),       // KEYCODE_NUMPAD_SUBTRACT
+        157 => Some(0x57),       // KEYCODE_NUMPAD_ADD
+        158 => Some(0x63),       // KEYCODE_NUMPAD_DOT
+        160 => Some(0x58),       // KEYCODE_NUMPAD_ENTER
+        _ => None,
+    }
+}
+
+/// Map a printable ASCII character (from Android IME when modifier keys are latched) to HID 0x07.
+pub fn ascii_char_to_hid(c: char) -> Option<u16> {
+    match c {
+        'a'..='z' => Some(0x04 + (c as u8 - b'a') as u16),
+        'A'..='Z' => Some(0x04 + (c as u8 - b'A') as u16),
+        '1'..='9' => Some(0x1E + (c as u8 - b'1') as u16),
+        '0' => Some(0x27),
+        ' ' => Some(0x2C),
+        '\n' | '\r' => Some(0x28),
+        '\t' => Some(0x2B),
+        '`' | '~' => Some(0x35),
+        '-' | '_' => Some(0x2D),
+        '=' | '+' => Some(0x2E),
+        '[' | '{' => Some(0x2F),
+        ']' | '}' => Some(0x30),
+        '\\' | '|' => Some(0x31),
+        ';' | ':' => Some(0x33),
+        '\'' | '"' => Some(0x34),
+        ',' | '<' => Some(0x36),
+        '.' | '>' => Some(0x37),
+        '/' | '?' => Some(0x38),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn android_keycode_mapping_covers_wasd_modifiers_and_navigation() {
+        // W A S D
+        assert_eq!(android_keycode_to_hid(51), Some(0x1A)); // KEYCODE_W
+        assert_eq!(android_keycode_to_hid(29), Some(0x04)); // KEYCODE_A
+        assert_eq!(android_keycode_to_hid(47), Some(0x16)); // KEYCODE_S
+        assert_eq!(android_keycode_to_hid(32), Some(0x07)); // KEYCODE_D
+        // Modifiers
+        assert_eq!(android_keycode_to_hid(113), Some(0xE0)); // LCtrl
+        assert_eq!(android_keycode_to_hid(59), Some(0xE1)); // LShift
+        assert_eq!(android_keycode_to_hid(57), Some(0xE2)); // LAlt
+        assert_eq!(android_keycode_to_hid(117), Some(0xE3)); // LMeta
+        // Navigation + F-keys
+        assert_eq!(android_keycode_to_hid(111), Some(0x29)); // Esc
+        assert_eq!(android_keycode_to_hid(19), Some(0x52)); // Up
+        assert_eq!(android_keycode_to_hid(131), Some(0x3A)); // F1
+        assert_eq!(android_keycode_to_hid(142), Some(0x45)); // F12
+        // ASCII helper for soft-keyboard modifier combos
+        assert_eq!(ascii_char_to_hid('c'), Some(0x06));
+        assert_eq!(ascii_char_to_hid('V'), Some(0x19));
+    }
+
+    #[test]
+    fn mouse_rel_sender_packs_redundancy_history_and_decodes() {
+        let mut st = AndroidInputState::new();
+        assert!(st.encode_rel(0, 0).is_none());
+
+        let _ = st.encode_rel(3, -1).unwrap();
+        let d2 = st.encode_rel(5, 2).unwrap();
+        let decoded = MouseRel::decode(&d2).unwrap();
+        assert_eq!(decoded.newest_seq, 2);
+        assert_eq!(decoded.deltas, vec![(5, 2), (3, -1)]);
+
+        // Exceed MAX_DELTAS (16) and verify bounded history.
+        let mut latest = Vec::new();
+        for i in 1..=20 {
+            latest = st.encode_rel(i, -i).unwrap();
+        }
+        let d_latest = MouseRel::decode(&latest).unwrap();
+        assert_eq!(d_latest.newest_seq, 22);
+        assert_eq!(d_latest.deltas.len(), MouseRel::MAX_DELTAS);
+        assert_eq!(d_latest.deltas[0], (20, -20));
+    }
+
+    #[test]
+    fn mouse_abs_tracker_clamps_and_increments_seq() {
+        let mut st = AndroidInputState::new();
+        let p1 = st.encode_abs(-0.5, 2.0);
+        let m1 = MouseAbs::decode(&p1).unwrap();
+        assert_eq!((m1.seq, m1.x, m1.y), (1, 0, u16::MAX));
+
+        let p2 = st.encode_abs(0.5, 0.5);
+        let m2 = MouseAbs::decode(&p2).unwrap();
+        assert_eq!(m2.seq, 2);
+        assert!((32767..=32768).contains(&m2.x));
+        assert!((32767..=32768).contains(&m2.y));
+    }
+}

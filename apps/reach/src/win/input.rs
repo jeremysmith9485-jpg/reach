@@ -211,6 +211,61 @@ impl InputInjector {
         }
     }
 
+    pub fn inject_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let mut inputs = Vec::with_capacity(text.len() * 2);
+        for c in text.chars() {
+            match c {
+                '\n' | '\r' => {
+                    if !inputs.is_empty() {
+                        unsafe {
+                            SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+                        }
+                        inputs.clear();
+                    }
+                    self.inject_key(0x28, true);
+                    self.inject_key(0x28, false);
+                }
+                '\t' => {
+                    if !inputs.is_empty() {
+                        unsafe {
+                            SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+                        }
+                        inputs.clear();
+                    }
+                    self.inject_key(0x2B, true);
+                    self.inject_key(0x2B, false);
+                }
+                _ => {
+                    let mut u16_buf = [0u16; 2];
+                    for &mut unit in c.encode_utf16(&mut u16_buf) {
+                        for flags in [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP] {
+                            inputs.push(INPUT {
+                                r#type: INPUT_KEYBOARD,
+                                Anonymous: INPUT_0 {
+                                    ki: KEYBDINPUT {
+                                        wVk: VIRTUAL_KEY(0),
+                                        wScan: unit,
+                                        dwFlags: flags,
+                                        time: 0,
+                                        dwExtraInfo: 0,
+                                    },
+                                },
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if !inputs.is_empty() {
+            unsafe {
+                SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+            }
+        }
+    }
+
     pub fn release_all(&mut self) {
         let keys: Vec<u16> = self.held_hid_keys.drain().collect();
         for k in keys {

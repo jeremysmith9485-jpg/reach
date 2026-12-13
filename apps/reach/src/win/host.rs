@@ -976,7 +976,9 @@ async fn handle_session(
                         ClientMsg::Scroll { dx, dy } => {
                             injector.lock().unwrap().inject_scroll(dx, dy);
                         }
-                        ClientMsg::Text(_) => {}
+                        ClientMsg::Text(text) => {
+                            injector.lock().unwrap().inject_text(&text);
+                        }
                         ClientMsg::ReleaseAll => {
                             injector.lock().unwrap().release_all();
                         }
