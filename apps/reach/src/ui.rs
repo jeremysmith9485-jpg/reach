@@ -26,6 +26,10 @@ pub struct ReachApp {
     show_logs: bool,
     #[cfg(windows)]
     host_ctrl: Option<crate::win::host::HostController>,
+    #[cfg(windows)]
+    viewer_ctrl: Option<crate::win::viewer::WinViewerController>,
+    #[cfg(windows)]
+    open_loopback_when_ready: bool,
 }
 
 impl ReachApp {
@@ -45,6 +49,66 @@ impl ReachApp {
             show_logs: true,
             #[cfg(windows)]
             host_ctrl: None,
+            #[cfg(windows)]
+            viewer_ctrl: None,
+            #[cfg(windows)]
+            open_loopback_when_ready: false,
+        }
+    }
+
+    #[cfg(windows)]
+    fn start_local_loopback_test(&mut self, ctx: &egui::Context) {
+        if let Some(v) = &self.viewer_ctrl {
+            if !v.is_closed() {
+                self.clipboard_note = Some("Local Test Stream Window is already open.".into());
+                return;
+            }
+        }
+        let ticket_opt = {
+            let mut g = self.shared.lock().unwrap();
+            // Never turn off physical screens when launching single-PC loopback test!
+            g.host_settings.solo_virtual_display = false;
+            if let Some(virt) = g.monitors.iter().find(|m| m.is_virtual) {
+                g.host_settings.target_device = virt.device_name.clone();
+            }
+            g.host_ticket.clone()
+        };
+
+        if let Some(code) = ticket_opt {
+            self.open_loopback_when_ready = false;
+            self.launch_win_viewer_code(&code, true, ctx);
+        } else {
+            if !self.shared.lock().unwrap().hosting {
+                let settings = self.shared.lock().unwrap().host_settings.clone();
+                self.host_ctrl = Some(crate::win::host::HostController::start(
+                    self.shared.clone(),
+                    settings,
+                    ctx.clone(),
+                ));
+            }
+            self.open_loopback_when_ready = true;
+            self.clipboard_note =
+                Some("Starting host... Local Test Stream Window will open automatically.".into());
+        }
+    }
+
+    #[cfg(windows)]
+    fn launch_win_viewer_code(&mut self, code: &str, is_local_loopback: bool, ctx: &egui::Context) {
+        match ConnectionTicket::decode(code) {
+            Ok(ticket) => {
+                if let Some(mut old) = self.viewer_ctrl.take() {
+                    old.stop();
+                }
+                let target_dev = self.shared.lock().unwrap().host_settings.target_device.clone();
+                self.viewer_ctrl = Some(crate::win::viewer::WinViewerController::start(
+                    ticket,
+                    is_local_loopback,
+                    target_dev,
+                    self.shared.clone(),
+                    ctx.clone(),
+                ));
+            }
+            Err(e) => self.clipboard_note = Some(format!("Invalid connection code: {e:#}")),
         }
     }
 
@@ -81,6 +145,25 @@ impl eframe::App for ReachApp {
         let ctx = ui.ctx().clone();
         // Keep stats/logs fresh while hosting, streaming, or scanning LAN.
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
+
+        #[cfg(windows)]
+        {
+            if self.open_loopback_when_ready {
+                let ready = self.shared.lock().unwrap().host_ticket.clone();
+                if let Some(code) = ready {
+                    self.open_loopback_when_ready = false;
+                    self.launch_win_viewer_code(&code, true, &ctx);
+                }
+            }
+            if let Some(v) = &mut self.viewer_ctrl {
+                if v.is_closed() {
+                    let mut old = self.viewer_ctrl.take().unwrap();
+                    old.stop();
+                } else {
+                    v.show_viewport(&ctx, &self.shared);
+                }
+            }
+        }
 
         let snap = self.shared.lock().unwrap().clone();
 
@@ -198,7 +281,7 @@ impl ReachApp {
             ui.label("Start hosting here, then pick this PC on your Linux desktop (or paste the Connection Code).");
             ui.add_space(8.0);
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if !snap.hosting {
                     let btn = egui::Button::new("  Start Hosting  ")
                         .fill(egui::Color32::from_rgb(45, 145, 80));
@@ -211,10 +294,23 @@ impl ReachApp {
                     let btn = egui::Button::new("  Stop Hosting  ")
                         .fill(egui::Color32::from_rgb(175, 55, 55));
                     if ui.add(btn).clicked() {
+                        self.open_loopback_when_ready = false;
+                        if let Some(mut v) = self.viewer_ctrl.take() {
+                            v.stop();
+                        }
                         if let Some(mut c) = self.host_ctrl.take() {
                             c.stop();
                         }
                     }
+                }
+
+                let lb_label = if snap.hosting {
+                    "  Open Local Test Stream Window  "
+                } else {
+                    "  Start & Open Local Test Stream Window  "
+                };
+                if ui.add(egui::Button::new(lb_label).fill(egui::Color32::from_rgb(45, 110, 200))).clicked() {
+                    self.start_local_loopback_test(&ctx);
                 }
 
                 if ui.button("Refresh Displays").clicked() {
@@ -239,6 +335,16 @@ impl ReachApp {
                     });
                     if !snap.host_stats_line.is_empty() {
                         ui.monospace(&snap.host_stats_line);
+                    }
+                    if !snap.host_audio_stats.is_empty() {
+                        ui.monospace(&snap.host_audio_stats);
+                    }
+                    if snap.host_resize_frozen {
+                        let app_name = snap.host_fullscreen_app.as_deref().unwrap_or("Fullscreen App");
+                        ui.colored_label(
+                            egui::Color32::from_rgb(245, 175, 55),
+                            format!("❄ Virtual display resize FROZEN while '{app_name}' is fullscreen"),
+                        );
                     }
                 });
             }
@@ -280,7 +386,9 @@ impl ReachApp {
 
                 ui.add(egui::Slider::new(&mut s.bitrate_mbps, 5..=80).text("Mbps bitrate"));
                 ui.checkbox(&mut s.gpu_priority, "Raise GPU Scheduling Priority (recommended for games)");
+                ui.checkbox(&mut s.enable_audio, "Stream system audio (WASAPI Loopback -> Opus 5ms)");
                 ui.checkbox(&mut s.live_resize_virtual, "Live-resize Virtual Display to match client window");
+                ui.checkbox(&mut s.freeze_on_fullscreen, "Freeze Virtual Display resolution while a fullscreen game is active");
                 ui.checkbox(&mut s.solo_virtual_display, "Solo Virtual Display while streaming (turns off physical screens)");
             });
         }
@@ -324,9 +432,12 @@ impl ReachApp {
                         }
                         #[cfg(windows)]
                         {
-                            let _ = ctx;
-                            if ui.button("Copy Code").clicked() {
-                                if let Ok(code) = h.ticket.encode() {
+                            if let Ok(code) = h.ticket.encode() {
+                                let btn = ui.add_enabled(!snap.streaming_client, egui::Button::new("Connect"));
+                                if btn.clicked() {
+                                    self.launch_win_viewer_code(&code, false, &ctx);
+                                }
+                                if ui.button("Copy Code").clicked() {
                                     self.copy_text(&code, "host code");
                                 }
                             }
@@ -368,17 +479,10 @@ impl ReachApp {
                 }
                 #[cfg(windows)]
                 {
-                    if ui.button("Validate Code").clicked() {
-                        match ConnectionTicket::decode(&self.manual_code) {
-                            Ok(t) => {
-                                self.clipboard_note = Some(format!(
-                                    "Valid code for '{}' ({} addr(s)) — Windows client viewer arrives in Phase 7.",
-                                    t.host_name,
-                                    t.addrs.len()
-                                ));
-                            }
-                            Err(e) => self.clipboard_note = Some(format!("Invalid code: {e:#}")),
-                        }
+                    let can_connect = !snap.streaming_client && !self.manual_code.trim().is_empty();
+                    if ui.add_enabled(can_connect, egui::Button::new("Connect")).clicked() {
+                        let code = self.manual_code.clone();
+                        self.launch_win_viewer_code(&code, false, &ctx);
                     }
                 }
             });
@@ -441,6 +545,14 @@ impl ReachApp {
                             s.target_device,
                             codec,
                         );
+                    }
+
+                    if ui.add_enabled(!busy, egui::Button::new("5. Test Windows Audio & Opus 5ms (3s)")).clicked() {
+                        crate::win::diag::spawn_audio_test(self.shared.clone(), ctx.clone());
+                    }
+
+                    if ui.button("6. Open Local Loopback Stream Viewer").clicked() {
+                        self.start_local_loopback_test(&ctx);
                     }
                 });
             });

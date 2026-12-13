@@ -21,6 +21,7 @@ iroh = "1.7"
 postcard = { version = "1", features = ["alloc"] }
 reach-input = { path = "../../crates/reach-input" }
 reach-log = { path = "../../crates/reach-log" }
+reach-media = { path = "../../crates/reach-media" }
 reach-net = { path = "../../crates/reach-net" }
 reach-proto = { path = "../../crates/reach-proto" }
 tokio = { version = "1", features = ["full"] }
@@ -40,12 +41,15 @@ windows = { version = "0.101.0", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
     "Win32_Security",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_Console",
     "Win32_System_LibraryLoader",
     "Win32_System_Performance",
     "Win32_System_Threading",
+    "Win32_System_Variant",
     "Win32_System_WinRT",
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
@@ -57,7 +61,6 @@ windows = { version = "0.101.0", features = [
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ash = "0.38"
-reach-media = { path = "../../crates/reach-media" }
 rustix = { version = "1", features = ["event"] }
 smithay-client-toolkit = { version = "0.21.1", default-features = false }
 wayland-client = "0.31.15"

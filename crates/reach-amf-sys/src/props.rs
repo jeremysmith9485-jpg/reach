@@ -119,6 +119,16 @@ wide! {
     AV1_OUTPUT_FRAME_TYPE = "Av1OutputFrameType";
 }
 
+// Hardware video decoders (UVD / VCN)
+wide! {
+    VIDEO_DECODER_H264 = "AMFVideoDecoderUVD_H264_AVC";
+    VIDEO_DECODER_HEVC = "AMFVideoDecoderHW_H265_HEVC";
+    VIDEO_DECODER_AV1 = "AMFVideoDecoderHW_AV1";
+    DECODER_REORDER_MODE = "ReorderMode";
+    DECODER_LOW_LATENCY = "LowLatencyDecode";
+    DECODER_SURFACE_COPY = "SurfaceCopy";
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

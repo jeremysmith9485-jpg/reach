@@ -19,7 +19,7 @@ Background research: [research.md](file:///C:/Users/Jerem/.gemini/antigravity/br
 | 7 | Network | Full internet support with hole-punching + relay |
 | 8 | Connectivity stack | **iroh** (QUIC/quinn) with a self-hosted `iroh-relay` on a VPS. n0's public relays during development |
 | 9 | Auth | Per-device keypair (iroh NodeId). Pair once with a PIN/QR code, after that connections need no password. No accounts or cloud |
-| 10 | Hardware | Host: Ryzen 7 **iGPU → AMD AMF** (HEVC; AV1 on 780M/890M). Linux client: **NVIDIA**. Android: **Snapdragon 8 Gen 1+** |
+| 10 | Hardware | Host: **Ryzen 5 7640HS / Radeon 760M iGPU → AMD AMF** (both **AV1** and **HEVC** verified). Linux client: **NVIDIA**. Android: **Snapdragon 8 Gen 1+** |
 | 11 | Quality | 60fps baseline, SDR, HEVC default, AV1 where available, adaptive bitrate. Higher fps later. No HDR in v1 |
 | 12 | Audio | Host → client Opus (5–10 ms frames) in v1. Client mic → host later |
 | 13 | Gamepads | Mid-phase. ViGEmBus 1.22 on Windows (swap later), uinput on Linux |
@@ -28,11 +28,11 @@ Background research: [research.md](file:///C:/Users/Jerem/.gemini/antigravity/br
 | 16 | DPI | Stream at the window's **physical** pixel size. Set Windows scaling to the client's scale factor |
 | 17 | Concurrency | One controller per host. A new connection **takes over** the session and the display resizes to the new device |
 | 18 | Host lifecycle | **SYSTEM service** from boot: works on the login screen, lock screen and UAC prompts. Wake-on-LAN optional |
-| 19 | Authorship | The agent writes most of the code. You review and test, and you know Rust |
-| 20 | Dev setup | Everything builds from this Windows machine: native Windows, **WSL2** cross-compile for Linux, **Android NDK** here |
+| 19 | Authorship & Testing | The agent writes the code and ships ready-to-run builds (`Reach.exe`, `Reach-x86_64.AppImage`, `Reach-arm64.apk`) with built-in diagnostics and **Export Logs to Downloads**. No coding/CLI required to test |
+| 20 | Build & Release Pipeline | Native Windows builds staged locally in `dist/` (plus signed `Install-Or-Update-Driver.bat`); GitHub Actions CI compiles Linux `.AppImage`, Windows `.zip`, and (in Phase 4) Android `.apk` into GitHub Releases |
 | 21 | Linux client stack | Native Wayland via **smithay-client-toolkit + Vulkan (ash)**, Vulkan Video/NVDEC zero-copy decode. No X11 |
 | 22 | Launch UX | A single launcher app with a host list |
-| 23 | Delivery order | Win→Linux core → Android client → file sharing → gamepad/mic → Windows client → Linux host → Android host |
+| 23 | Delivery order | Windows host diagnostics + single-PC Windows loopback viewer → Win→Linux core (when at Linux PC) → Android client → file sharing → gamepad/mic → full Windows client → Linux host → Android host |
 | 24 | Presentation | Lowest latency: show each frame the moment it's decoded (tearing/mailbox), drop late frames. Optional "smooth" mode |
 | 25 | Resize vs games | **Host resolution freezes** while a fullscreen app is in the foreground (the stream is scaled meanwhile). Live resize resumes on the desktop. Hotkey to force a resize |
 | 26 | License | Open source from day one, MIT/Apache-2.0. **No GPL code copied** (Sunshine/Moonlight are reference only) |
@@ -233,8 +233,10 @@ Win32 window + D3D11 present (flip model, tearing allowed), D3D11VA decode, Raw 
 | Anti-cheat rejecting injected input | Known limitation for every streaming tool. Document it |
 | Android host input limits | Accessibility by default, Shizuku for full control |
 
-## 6. Open items to confirm before Phase 0
+## 6. Testing & Release Workflow (Click-to-Test + Log Export)
 
-1. Is **this PC** the Ryzen host? If not, we need SSH or a remote build/test loop to the host.
-2. Exact iGPU model (680M / 780M / 890M). It decides whether AV1 encode is available.
-3. Project/repo name: keep **Reach**? Should it live on GitHub under your account from day one?
+Because development takes place primarily on the Windows PC without constant physical access to the CachyOS/Hyprland machine, the workflow separates **Windows-Now** progress from **Linux Test Batches**:
+
+1. **Windows (Local `dist\`):** Every Windows milestone builds a fresh double-clickable `dist\Reach.exe` (and updates `dist\Install-Or-Update-Driver.bat` only when ReachVDD changes). A lightweight local loopback viewer inside `Reach.exe` allows testing virtual-display live resize, fullscreen freeze, capture under game load, and latency overlays on the Windows PC alone.
+2. **Linux & Android (GitHub Releases):** Pushing a release tag builds `Reach-x86_64.AppImage` (and later `Reach-arm64.apk`) via GitHub Actions so you can download, click to run, and batch-test whenever you are at those devices.
+3. **Diagnostic Loop:** Every milestone adds GUI diagnostic buttons and writes structured findings plus panic/runtime logs into **Export Logs to Downloads** (`reach-diagnostic-*.txt`) so you can pass a single text file back into chat without running terminal commands.

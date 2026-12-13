@@ -1,10 +1,14 @@
 pub mod amf;
+pub mod audio;
 pub mod capture;
 pub mod diag;
+pub mod fullscreen;
 pub mod gpu_priority;
 pub mod host;
 pub mod input;
+pub mod test_card;
 pub mod vdd;
+pub mod viewer;
 
 use crate::state::SharedHandle;
 
@@ -30,4 +34,5 @@ pub fn run_self_check(shared: &SharedHandle) {
             reach_log::set_section("Windows AMF Encoder Probe", caps.join("\n"));
         }
     }
+    reach_log::set_section("Windows AMF Decoder Probe", reach_media::amf_dec::probe());
 }

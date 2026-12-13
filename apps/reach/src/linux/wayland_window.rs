@@ -63,6 +63,7 @@ use crate::state::SharedHandle;
 // Linux evdev keycodes (linux/input-event-codes.h)
 const KEY_ESC: u32 = 1;
 const KEY_Q: u32 = 16;
+const KEY_R: u32 = 19;
 const KEY_C: u32 = 46;
 const KEY_G: u32 = 34;
 const KEY_K: u32 = 37;
@@ -501,7 +502,7 @@ async fn run_net_client(
 
     // Video decode pipeline on dedicated thread fed by datagrams.
     let (frame_tx, frame_rx) = mpsc::channel::<(Vec<u8>, u64)>();
-    let (codec_tx, codec_rx) = mpsc::channel::<Codec>();
+    let (codec_tx, codec_rx) = mpsc::channel::<(Codec, u32, u32)>();
     let dec_stop = stop.clone();
     let to_wl_dec = to_wl.clone();
     let shared_dec = shared.clone();
@@ -516,11 +517,11 @@ async fn run_net_client(
             let mut fps = 0u64;
             let mut last_rep = Instant::now();
             while !dec_stop.load(Ordering::Relaxed) {
-                while let Ok(new_c) = codec_rx.try_recv() {
+                while let Ok((new_c, w, h)) = codec_rx.try_recv() {
                     if decoder.as_ref().map(|d| d.codec()) != Some(new_c) {
-                        match create_decoder(new_c) {
+                        match reach_media::create_decoder_with_size(new_c, w, h) {
                             Ok(d) => {
-                                tracing::info!("decoder active: {} ({new_c:?})", d.name());
+                                tracing::info!("decoder active: {} ({new_c:?} {w}x{h})", d.name());
                                 decoder = Some(d);
                             }
                             Err(e) => {
@@ -584,8 +585,8 @@ async fn run_net_client(
                         dec_ctrl.push(&ctrl_buf[..n]);
                         while let Ok(Some(msg)) = dec_ctrl.next::<HostMsg>() {
                             match &msg {
-                                HostMsg::StreamStart { codec, .. } => {
-                                    let _ = codec_tx.send(*codec);
+                                HostMsg::StreamStart { codec, width, height, .. } => {
+                                    let _ = codec_tx.send((*codec, *width, *height));
                                 }
                                 HostMsg::Pong { client_ts_us, .. } => {
                                     let now_us = epoch.elapsed().as_micros() as u64;
@@ -747,6 +748,9 @@ impl App {
                     MouseModePolicy::ForceRelative => true,
                 };
                 self.set_pointer_lock(want, qh);
+            }
+            HostMsg::ResizeFrozen(frozen) => {
+                tracing::info!("host resize_frozen={frozen}");
             }
             _ => {}
         }
@@ -1165,6 +1169,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                         KEY_K => {
                             app.forward_super = !app.forward_super;
                             tracing::info!("Ctrl+Alt+K: forward_super={}", app.forward_super);
+                            return;
+                        }
+                        KEY_R => {
+                            app.send_ctrl(ClientMsg::ForceResize);
+                            tracing::info!("Ctrl+Alt+R: requested ForceResize");
                             return;
                         }
                         _ => {}

@@ -1,0 +1,385 @@
+//! AMD AMF hardware video decoder (H.264 / HEVC / AV1 via `amfrt64.dll`) for Windows.
+
+#![allow(unsafe_op_in_unsafe_fn)]
+
+use std::ffi::c_void;
+use std::ptr::{null_mut, NonNull};
+use std::time::Duration;
+
+use anyhow::{bail, Context as _, Result};
+use reach_amf_sys::*;
+use reach_proto::control::Codec;
+use windows::core::{Interface, PCSTR, PCWSTR};
+use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_1;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+use crate::{nv12_to_bgra, BgraFrame, VideoDecoder};
+
+macro_rules! vcall {
+    ($obj:expr, $method:ident $(, $arg:expr)*) => {{
+        let o = $obj;
+        ((*(*o).pVtbl).$method.expect(stringify!($method)))(o $(, $arg)*)
+    }};
+}
+
+fn check(r: AMF_RESULT, what: &str) -> Result<()> {
+    if r == AMF_RESULT::AMF_OK {
+        Ok(())
+    } else {
+        bail!("{what} failed: AMF_RESULT {}", r.0)
+    }
+}
+
+unsafe fn release<T>(obj: *mut T) {
+    let i: *mut AMFInterface = obj.cast();
+    vcall!(i, Release);
+}
+
+fn v_i64(v: i64) -> AMFVariantStruct {
+    AMFVariantStruct {
+        type_: AMF_VARIANT_TYPE::AMF_VARIANT_INT64,
+        __bindgen_anon_1: AMFVariantStruct__bindgen_ty_1 { int64Value: v },
+    }
+}
+
+fn v_bool(v: bool) -> AMFVariantStruct {
+    AMFVariantStruct {
+        type_: AMF_VARIANT_TYPE::AMF_VARIANT_BOOL,
+        __bindgen_anon_1: AMFVariantStruct__bindgen_ty_1 { boolValue: v as amf_bool },
+    }
+}
+
+struct OwnedContext(NonNull<AMFContext>);
+impl Drop for OwnedContext {
+    fn drop(&mut self) {
+        unsafe {
+            vcall!(self.0.as_ptr(), Terminate);
+            release(self.0.as_ptr());
+        }
+    }
+}
+
+struct OwnedComponent(NonNull<AMFComponent>);
+impl Drop for OwnedComponent {
+    fn drop(&mut self) {
+        unsafe {
+            vcall!(self.0.as_ptr(), Terminate);
+            release(self.0.as_ptr());
+        }
+    }
+}
+
+struct OwnedData(NonNull<AMFData>);
+impl Drop for OwnedData {
+    fn drop(&mut self) {
+        unsafe { release(self.0.as_ptr()) }
+    }
+}
+
+struct OwnedSurface(NonNull<AMFSurface>);
+impl Drop for OwnedSurface {
+    fn drop(&mut self) {
+        unsafe { release(self.0.as_ptr()) }
+    }
+}
+
+struct OwnedBuffer(NonNull<AMFBuffer>);
+impl Drop for OwnedBuffer {
+    fn drop(&mut self) {
+        unsafe { release(self.0.as_ptr()) }
+    }
+}
+
+fn create_d3d11_device() -> Result<ID3D11Device> {
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().context("CreateDXGIFactory1")?;
+        let mut best_adapter = None;
+        let mut i = 0;
+        while let Ok(adapter) = factory.EnumAdapters1(i) {
+            let desc = adapter.GetDesc1()?;
+            // Prefer AMD hardware adapter if present, otherwise first non-software adapter.
+            if (desc.Flags & 2) == 0 {
+                if best_adapter.is_none() || desc.VendorId == 0x1002 {
+                    best_adapter = Some(adapter);
+                    if desc.VendorId == 0x1002 {
+                        break;
+                    }
+                }
+            }
+            i += 1;
+        }
+        let adapter = best_adapter.context("no hardware DXGI adapter for AMF decode")?;
+        let mut device = None;
+        D3D11CreateDevice(
+            &adapter,
+            D3D_DRIVER_TYPE_UNKNOWN,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            Some(&[D3D_FEATURE_LEVEL_11_1]),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            None,
+        )
+        .context("D3D11CreateDevice for AMF decoder")?;
+        let device = device.context("null D3D11Device")?;
+        if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+            let _ = mt.SetMultithreadProtected(true);
+        }
+        Ok(device)
+    }
+}
+
+fn load_amf_factory() -> Result<NonNull<AMFFactory>> {
+    unsafe {
+        let name: Vec<u16> = AMF_DLL_NAME.encode_utf16().chain(Some(0)).collect();
+        let lib = LoadLibraryW(PCWSTR(name.as_ptr())).context("LoadLibrary amfrt64.dll")?;
+        let init = GetProcAddress(lib, PCSTR(AMF_INIT_FUNCTION_NAME.as_ptr()))
+            .context("AMFInit missing")?;
+        let init: unsafe extern "C" fn(u64, *mut *mut AMFFactory) -> AMF_RESULT =
+            std::mem::transmute(init);
+        let mut factory = null_mut();
+        check(init(AMF_FULL_VERSION, &mut factory), "AMFInit")?;
+        NonNull::new(factory).context("AMFInit returned null factory")
+    }
+}
+
+fn decoder_id(codec: Codec) -> &'static [u16] {
+    match codec {
+        Codec::Av1 => props::VIDEO_DECODER_AV1,
+        Codec::Hevc => props::VIDEO_DECODER_HEVC,
+        Codec::H264 => props::VIDEO_DECODER_H264,
+    }
+}
+
+pub struct AmfDecoder {
+    codec: Codec,
+    width: u32,
+    height: u32,
+    comp: OwnedComponent,
+    ctx: OwnedContext,
+    _d3d11: ID3D11Device,
+}
+
+unsafe impl Send for AmfDecoder {}
+
+impl AmfDecoder {
+    pub fn new(codec: Codec, width: u32, height: u32) -> Result<Self> {
+        let w = (width & !1).max(64);
+        let h = (height & !1).max(64);
+        let d3d11 = create_d3d11_device()?;
+        let factory = load_amf_factory()?;
+
+        unsafe {
+            let mut ctx_ptr = null_mut();
+            check(vcall!(factory.as_ptr(), CreateContext, &mut ctx_ptr), "CreateContext")?;
+            let ctx = OwnedContext(NonNull::new(ctx_ptr).context("null AMFContext")?);
+            check(
+                vcall!(ctx.0.as_ptr(), InitDX11, d3d11.as_raw(), AMF_DX_VERSION::AMF_DX11_1),
+                "AMFContext::InitDX11",
+            )?;
+
+            let mut comp_ptr = null_mut();
+            check(
+                vcall!(
+                    factory.as_ptr(),
+                    CreateComponent,
+                    ctx.0.as_ptr(),
+                    decoder_id(codec).as_ptr(),
+                    &mut comp_ptr
+                ),
+                "CreateComponent(decoder)",
+            )?;
+            let comp = OwnedComponent(NonNull::new(comp_ptr).context("null decoder component")?);
+
+            let ps: *mut AMFPropertyStorage = comp.0.as_ptr().cast();
+            // AMF_VIDEO_DECODER_MODE_LOW_LATENCY = 2
+            let _ = vcall!(ps, SetProperty, props::DECODER_REORDER_MODE.as_ptr(), v_i64(2));
+            let _ = vcall!(ps, SetProperty, props::DECODER_LOW_LATENCY.as_ptr(), v_bool(true));
+            let _ = vcall!(ps, SetProperty, props::DECODER_SURFACE_COPY.as_ptr(), v_bool(true));
+
+            check(
+                vcall!(comp.0.as_ptr(), Init, AMF_SURFACE_FORMAT::AMF_SURFACE_NV12, w as i32, h as i32),
+                "Decoder Init",
+            )?;
+
+            tracing::info!("AMF hardware decoder initialized ({codec:?} {w}x{h})");
+            Ok(Self { codec, width: w, height: h, comp, ctx, _d3d11: d3d11 })
+        }
+    }
+
+    fn try_query_frame(&mut self) -> Result<Option<BgraFrame>> {
+        unsafe {
+            let mut data_ptr = null_mut();
+            let r = vcall!(self.comp.0.as_ptr(), QueryOutput, &mut data_ptr);
+            if r == AMF_RESULT::AMF_NEED_MORE_INPUT || r == AMF_RESULT::AMF_EOF {
+                return Ok(None);
+            }
+            if r == AMF_RESULT::AMF_REPEAT {
+                if let Some(nn) = NonNull::new(data_ptr) {
+                    let _drop_data = OwnedData(nn);
+                }
+                return Ok(None);
+            }
+            if r != AMF_RESULT::AMF_OK {
+                bail!("AMF decoder QueryOutput failed: AMF_RESULT {}", r.0);
+            }
+            let Some(nn_data) = NonNull::new(data_ptr) else {
+                return Ok(None);
+            };
+            let data = OwnedData(nn_data);
+            let conv = vcall!(data.0.as_ptr(), Convert, AMF_MEMORY_TYPE::AMF_MEMORY_HOST);
+            if conv != AMF_RESULT::AMF_OK {
+                bail!("AMFSurface Convert(HOST) failed: AMF_RESULT {}", conv.0);
+            }
+
+            let mut surf_ptr: *mut c_void = null_mut();
+            let iface: *mut AMFInterface = data.0.as_ptr().cast();
+            check(vcall!(iface, QueryInterface, &iid::AMF_SURFACE, &mut surf_ptr), "QI AMFSurface")?;
+            let surf = OwnedSurface(NonNull::new(surf_ptr.cast()).context("null AMFSurface")?);
+
+            if vcall!(surf.0.as_ptr(), GetPlanesCount) < 2 {
+                bail!("AMF decoder output has < 2 planes");
+            }
+            let p_y = vcall!(surf.0.as_ptr(), GetPlaneAt, 0);
+            let p_uv = vcall!(surf.0.as_ptr(), GetPlaneAt, 1);
+            if p_y.is_null() || p_uv.is_null() {
+                bail!("AMF decoder returned null NV12 plane");
+            }
+
+            let y_w = vcall!(p_y, GetWidth).max(0) as u32;
+            let y_h = vcall!(p_y, GetHeight).max(0) as u32;
+            let y_pitch = vcall!(p_y, GetHPitch).max(0) as usize;
+            let y_off_x = vcall!(p_y, GetOffsetX).max(0) as usize;
+            let y_off_y = vcall!(p_y, GetOffsetY).max(0) as usize;
+            let y_nat = vcall!(p_y, GetNative) as *const u8;
+
+            let uv_h = vcall!(p_uv, GetHeight).max(0) as u32;
+            let uv_pitch = vcall!(p_uv, GetHPitch).max(0) as usize;
+            let uv_off_x = vcall!(p_uv, GetOffsetX).max(0) as usize;
+            let uv_off_y = vcall!(p_uv, GetOffsetY).max(0) as usize;
+            let uv_nat = vcall!(p_uv, GetNative) as *const u8;
+
+            if y_nat.is_null() || uv_nat.is_null() || y_pitch == 0 || uv_pitch == 0 {
+                bail!("AMF decoder returned unmapped NV12 plane");
+            }
+
+            let w = (y_w & !1).max(2);
+            let h = (y_h.min(uv_h.saturating_mul(2)) & !1).max(2);
+
+            let y_ptr = y_nat.add(y_off_y * y_pitch + y_off_x);
+            let uv_ptr = uv_nat.add(uv_off_y * uv_pitch + uv_off_x);
+            let y_slice = std::slice::from_raw_parts(y_ptr, y_pitch * h as usize);
+            let uv_slice = std::slice::from_raw_parts(uv_ptr, uv_pitch * (h as usize / 2));
+
+            let bgra = nv12_to_bgra(y_slice, y_pitch as u32, uv_slice, uv_pitch as u32, w, h)?;
+            Ok(Some(bgra))
+        }
+    }
+}
+
+impl VideoDecoder for AmfDecoder {
+    fn name(&self) -> &'static str {
+        "AMD AMF (GPU)"
+    }
+
+    fn codec(&self) -> Codec {
+        self.codec
+    }
+
+    fn decode(&mut self, packet: &[u8], pts_us: u64) -> Result<Option<BgraFrame>> {
+        if packet.is_empty() {
+            return Ok(None);
+        }
+        unsafe {
+            let mut buf_ptr: *mut AMFBuffer = null_mut();
+            check(
+                vcall!(
+                    self.ctx.0.as_ptr(),
+                    AllocBuffer,
+                    AMF_MEMORY_TYPE::AMF_MEMORY_HOST,
+                    packet.len(),
+                    &mut buf_ptr
+                ),
+                "AMFContext::AllocBuffer",
+            )?;
+            let buf = OwnedBuffer(NonNull::new(buf_ptr).context("null AMFBuffer")?);
+            let dst = vcall!(buf.0.as_ptr(), GetNative) as *mut u8;
+            if dst.is_null() {
+                bail!("AMFBuffer GetNative null");
+            }
+            std::ptr::copy_nonoverlapping(packet.as_ptr(), dst, packet.len());
+            vcall!(buf.0.as_ptr(), SetPts, pts_us as i64);
+
+            let mut latest: Option<BgraFrame> = None;
+            let data_ptr: *mut AMFData = buf.0.as_ptr().cast();
+            for attempt in 0..40 {
+                let r = vcall!(self.comp.0.as_ptr(), SubmitInput, data_ptr);
+                if r == AMF_RESULT::AMF_OK {
+                    break;
+                } else if r == AMF_RESULT::AMF_INPUT_FULL
+                    || r == AMF_RESULT::AMF_DECODER_NO_FREE_SURFACES
+                {
+                    if let Ok(Some(f)) = self.try_query_frame() {
+                        latest = Some(f);
+                    }
+                    std::thread::sleep(Duration::from_micros(250));
+                    if attempt == 39 {
+                        bail!("AMF decoder SubmitInput stalled: AMF_RESULT {}", r.0);
+                    }
+                } else if r == AMF_RESULT::AMF_RESOLUTION_CHANGED
+                    || r == AMF_RESULT::AMF_RESOLUTION_UPDATED
+                {
+                    check(
+                        vcall!(self.comp.0.as_ptr(), ReInit, self.width as i32, self.height as i32),
+                        "AMF decoder ReInit",
+                    )?;
+                } else {
+                    bail!("AMF decoder SubmitInput failed: AMF_RESULT {}", r.0);
+                }
+            }
+
+            // Poll briefly for zero-delay output frames.
+            for _ in 0..80 {
+                match self.try_query_frame()? {
+                    Some(f) => latest = Some(f),
+                    None => {
+                        if latest.is_some() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_micros(250));
+                    }
+                }
+            }
+
+            Ok(latest)
+        }
+    }
+}
+
+/// Returns which codecs can initialize a 1080p AMF hardware decoder on this GPU.
+pub fn supported_codecs() -> Vec<Codec> {
+    let mut out = Vec::new();
+    for codec in [Codec::Av1, Codec::Hevc, Codec::H264] {
+        if AmfDecoder::new(codec, 1920, 1080).is_ok() {
+            out.push(codec);
+        }
+    }
+    out
+}
+
+/// Human-readable AMF hardware decode capability summary for logs and `--self-check`.
+pub fn probe() -> String {
+    let mut lines = Vec::new();
+    for codec in [Codec::Av1, Codec::Hevc, Codec::H264] {
+        match AmfDecoder::new(codec, 1920, 1080) {
+            Ok(_) => lines.push(format!("AMF Decoder {codec:?} 1080p: OK")),
+            Err(e) => lines.push(format!("AMF Decoder {codec:?} 1080p: unavailable ({e:#})")),
+        }
+    }
+    lines.join("\n")
+}

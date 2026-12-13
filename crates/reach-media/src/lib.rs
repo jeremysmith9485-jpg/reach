@@ -1,5 +1,8 @@
 //! Video decoders for Reach (hardware NVDEC via runtime `dlopen`, plus software OpenH264 fallback).
 
+#[cfg(windows)]
+pub mod amf_dec;
+pub mod audio;
 pub mod h264_sw;
 pub mod nvdec;
 
@@ -17,6 +20,25 @@ pub struct BgraFrame {
     pub data: Vec<u8>,
 }
 
+impl BgraFrame {
+    /// Convert little-endian BGRA8 into tightly-packed RGBA8 (alpha forced opaque).
+    pub fn to_rgba_bytes(&self, out: &mut Vec<u8>) {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        out.resize(w * h * 4, 255);
+        for y in 0..h {
+            let src_row = &self.data[y * self.stride..y * self.stride + w * 4];
+            let dst_row = &mut out[y * w * 4..(y + 1) * w * 4];
+            for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = 255;
+            }
+        }
+    }
+}
+
 pub trait VideoDecoder: Send {
     fn name(&self) -> &'static str;
     fn codec(&self) -> Codec;
@@ -24,20 +46,58 @@ pub trait VideoDecoder: Send {
     fn decode(&mut self, packet: &[u8], pts_us: u64) -> Result<Option<BgraFrame>>;
 }
 
-/// Create the best available decoder for `codec` (NVDEC hardware first, OpenH264 fallback for H.264).
-pub fn create_decoder(codec: Codec) -> Result<Box<dyn VideoDecoder>> {
+/// Create the best available decoder for `codec`, hinting stream dimensions for AMF.
+pub fn create_decoder_with_size(
+    codec: Codec,
+    width: u32,
+    height: u32,
+) -> Result<Box<dyn VideoDecoder>> {
     match nvdec::NvdecDecoder::new(codec) {
         Ok(dec) => return Ok(Box::new(dec)),
         Err(e) => {
-            tracing::warn!("NVDEC unavailable for {codec:?}: {e:#}");
+            tracing::debug!("NVDEC unavailable for {codec:?}: {e:#}");
         }
     }
+    #[cfg(windows)]
+    match amf_dec::AmfDecoder::new(codec, width, height) {
+        Ok(dec) => return Ok(Box::new(dec)),
+        Err(e) => {
+            tracing::warn!("AMF decoder unavailable for {codec:?}: {e:#}");
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (width, height);
+
     if codec == Codec::H264 {
         let dec = h264_sw::OpenH264Decoder::new()?;
         tracing::info!("using software OpenH264 fallback decoder");
         return Ok(Box::new(dec));
     }
-    anyhow::bail!("no decoder available for {codec:?} (NVDEC failed and software fallback only supports H264)")
+    anyhow::bail!(
+        "no hardware or software decoder available for {codec:?} (fallback only supports H264)"
+    )
+}
+
+/// Create the best available decoder for `codec` (NVDEC -> AMF -> OpenH264 fallback).
+pub fn create_decoder(codec: Codec) -> Result<Box<dyn VideoDecoder>> {
+    create_decoder_with_size(codec, 1920, 1080)
+}
+
+/// Probe locally decodable codecs in preference order `[Av1, Hevc, H264]`.
+pub fn supported_client_codecs() -> Vec<Codec> {
+    let nv = nvdec::probe();
+    #[cfg(windows)]
+    let amf = amf_dec::supported_codecs();
+    #[cfg(not(windows))]
+    let amf: Vec<Codec> = Vec::new();
+
+    let mut codecs = Vec::new();
+    for c in [Codec::Av1, Codec::Hevc, Codec::H264] {
+        if nv.supports(c) || amf.contains(&c) || c == Codec::H264 {
+            codecs.push(c);
+        }
+    }
+    codecs
 }
 
 /// Convert an NV12 image (BT.709 limited range) into `BgraFrame`.

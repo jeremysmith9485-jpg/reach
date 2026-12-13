@@ -10,10 +10,22 @@ rust-version.workspace = true
 anyhow = "1"
 libloading = "0.9"
 openh264 = "0.9.10"
+opus-pure = "0.2.6"
 reach-nvdec-sys = { path = "../reach-nvdec-sys" }
 reach-proto = { path = "../reach-proto" }
 tracing = "0.1"
 yuv = "0.8.22"
+
+[target.'cfg(windows)'.dependencies]
+reach-amf-sys = { path = "../reach-amf-sys" }
+windows = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_System_LibraryLoader",
+] }
 
 [lints]
 workspace = true

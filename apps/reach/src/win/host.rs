@@ -357,6 +357,7 @@ async fn handle_session(
     let epoch = Instant::now();
     let injector = Arc::new(Mutex::new(InputInjector::default()));
     let force_keyframe = Arc::new(AtomicBool::new(true));
+    let force_resize_now = Arc::new(AtomicBool::new(false));
     let mouse_policy = Arc::new(Mutex::new(MouseModePolicy::Auto));
     let pending_resize: Arc<Mutex<Option<(DisplayRequest, Instant)>>> = Arc::new(Mutex::new(None));
 
@@ -397,6 +398,7 @@ async fn handle_session(
     let ctrl_task = {
         let injector = injector.clone();
         let force_keyframe = force_keyframe.clone();
+        let force_resize_now = force_resize_now.clone();
         let mouse_policy = mouse_policy.clone();
         let pending_resize = pending_resize.clone();
         let msg_tx = msg_tx.clone();
@@ -417,6 +419,7 @@ async fn handle_session(
                             *pending_resize.lock().unwrap() = Some((req, Instant::now()));
                         }
                         ClientMsg::ForceResize => {
+                            force_resize_now.store(true, Ordering::Relaxed);
                             if let Ok(mut g) = pending_resize.lock() {
                                 if let Some((_, ts)) = g.as_mut() {
                                     *ts = Instant::now() - Duration::from_secs(1);
@@ -459,6 +462,20 @@ async fn handle_session(
         })
     };
 
+    // Optional WASAPI Loopback -> Opus 5ms audio stream.
+    let audio_thread = if settings.enable_audio {
+        Some(crate::win::audio::spawn_host_audio_thread(
+            conn.clone(),
+            shared.clone(),
+            epoch,
+            sess_stop.clone(),
+            master_stop.clone(),
+            egui_ctx.clone(),
+        ))
+    } else {
+        None
+    };
+
     // Capture + Encode thread.
     let enc_thread = {
         let conn = conn.clone();
@@ -484,6 +501,7 @@ async fn handle_session(
                     master_stop,
                     msg_tx,
                     force_keyframe,
+                    force_resize_now,
                     mouse_policy,
                     pending_resize,
                     egui_ctx,
@@ -503,11 +521,22 @@ async fn handle_session(
 
     sess_stop.store(true, Ordering::Relaxed);
     injector.lock().unwrap().release_all();
-    let _ = tokio::task::spawn_blocking(move || enc_thread.join()).await;
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = enc_thread.join();
+        if let Some(a) = audio_thread {
+            let _ = a.join();
+        }
+    })
+    .await;
     dgram_task.abort();
     ctrl_task.abort();
     writer_task.abort();
     conn.close(0u32.into(), b"session ended");
+    if let Ok(mut g) = shared.lock() {
+        g.host_resize_frozen = false;
+        g.host_fullscreen_app = None;
+        g.host_audio_stats.clear();
+    }
     tracing::info!("session with {peer} closed");
     Ok(())
 }
@@ -525,6 +554,7 @@ fn capture_encode_loop(
     master_stop: Arc<AtomicBool>,
     msg_tx: mpsc::UnboundedSender<HostMsg>,
     force_keyframe: Arc<AtomicBool>,
+    force_resize_now: Arc<AtomicBool>,
     mouse_policy: Arc<Mutex<MouseModePolicy>>,
     pending_resize: Arc<Mutex<Option<(DisplayRequest, Instant)>>>,
     egui_ctx: egui::Context,
@@ -572,14 +602,42 @@ fn capture_encode_loop(
     let mut sent_bytes = 0u64;
     let mut last_report = Instant::now();
     let mut last_rect = monitor_rect_for_device(&target_device);
+    let mut last_fs_poll = Instant::now() - Duration::from_secs(1);
+    let mut resize_frozen = false;
+    let mut deferred_resize: Option<DisplayRequest> = None;
 
     while !sess_stop.load(Ordering::Relaxed) && !master_stop.load(Ordering::Relaxed) {
-        // Check debounced live resize request.
+        // Poll fullscreen app freeze state & apply debounced live resize requests.
         if is_virtual && settings.live_resize_virtual {
+            if settings.freeze_on_fullscreen && last_fs_poll.elapsed() >= Duration::from_millis(250) {
+                last_fs_poll = Instant::now();
+                let fs_app = crate::win::fullscreen::detect_fullscreen_on_monitor(last_rect);
+                let now_frozen = fs_app.is_some();
+                if now_frozen != resize_frozen {
+                    resize_frozen = now_frozen;
+                    let _ = msg_tx.send(HostMsg::ResizeFrozen(resize_frozen));
+                    tracing::info!(
+                        "virtual display resize_frozen={resize_frozen} (app={fs_app:?})"
+                    );
+                    if let Ok(mut g) = shared.lock() {
+                        g.host_resize_frozen = resize_frozen;
+                        g.host_fullscreen_app = fs_app;
+                    }
+                    egui_ctx.request_repaint();
+                } else if resize_frozen {
+                    if let Ok(mut g) = shared.lock() {
+                        if g.host_fullscreen_app != fs_app {
+                            g.host_fullscreen_app = fs_app;
+                        }
+                    }
+                }
+            }
+
+            let forced = force_resize_now.swap(false, Ordering::Relaxed);
             let due = {
                 let mut g = pending_resize.lock().unwrap();
                 if let Some((req, at)) = *g {
-                    if at.elapsed() >= Duration::from_millis(250) {
+                    if at.elapsed() >= Duration::from_millis(250) || forced {
                         *g = None;
                         Some(req)
                     } else {
@@ -590,13 +648,30 @@ fn capture_encode_loop(
                 }
             };
             if let Some(req) = due {
-                let rw = (req.width & !1).clamp(640, 7680);
-                let rh = (req.height & !1).clamp(480, 4320);
-                if (rw, rh) != (cur_w & !1, cur_h & !1) {
-                    if let Err(e) = vdd::set_mode(rw, rh, 60) {
-                        tracing::warn!("live resize to {rw}x{rh} failed: {e:#}");
-                    } else {
-                        last_rect = monitor_rect_for_device(&target_device);
+                if resize_frozen && !forced {
+                    deferred_resize = Some(req);
+                } else {
+                    deferred_resize = None;
+                    let rw = (req.width & !1).clamp(640, 7680);
+                    let rh = (req.height & !1).clamp(480, 4320);
+                    if (rw, rh) != (cur_w & !1, cur_h & !1) {
+                        if let Err(e) = vdd::set_mode(rw, rh, 60) {
+                            tracing::warn!("live resize to {rw}x{rh} failed: {e:#}");
+                        } else {
+                            last_rect = monitor_rect_for_device(&target_device);
+                        }
+                    }
+                }
+            } else if (!resize_frozen || forced) && deferred_resize.is_some() {
+                if let Some(req) = deferred_resize.take() {
+                    let rw = (req.width & !1).clamp(640, 7680);
+                    let rh = (req.height & !1).clamp(480, 4320);
+                    if (rw, rh) != (cur_w & !1, cur_h & !1) {
+                        if let Err(e) = vdd::set_mode(rw, rh, 60) {
+                            tracing::warn!("deferred resize to {rw}x{rh} failed: {e:#}");
+                        } else {
+                            last_rect = monitor_rect_for_device(&target_device);
+                        }
                     }
                 }
             }

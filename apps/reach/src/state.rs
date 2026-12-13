@@ -79,6 +79,8 @@ pub struct HostSettings {
     pub gpu_priority: bool,
     pub solo_virtual_display: bool,
     pub live_resize_virtual: bool,
+    pub freeze_on_fullscreen: bool,
+    pub enable_audio: bool,
 }
 
 impl Default for HostSettings {
@@ -91,6 +93,8 @@ impl Default for HostSettings {
             gpu_priority: true,
             solo_virtual_display: false,
             live_resize_virtual: true,
+            freeze_on_fullscreen: true,
+            enable_audio: true,
         }
     }
 }
@@ -102,8 +106,12 @@ pub struct SharedState {
     pub host_ticket: Option<String>,
     pub host_peer: Option<String>,
     pub host_stats_line: String,
+    pub host_audio_stats: String,
+    pub host_resize_frozen: bool,
+    pub host_fullscreen_app: Option<String>,
 
     pub streaming_client: bool,
+    pub viewer_open: bool,
     pub client_status_line: String,
 
     pub busy_task: Option<String>,

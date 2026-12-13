@@ -17,6 +17,7 @@ pub fn refresh_system_sections(shared: &SharedHandle) {
     let vdd_present = vdd::is_vdd_device_present();
     let pipe_ok = vdd::pipe_command("PING").map(|r| r.contains("PONG")).unwrap_or(false);
     let amf_ok = Runtime::load().is_ok();
+    reach_log::set_section("Windows Audio (WASAPI)", crate::win::audio::probe_endpoint());
 
     let mut lines = vec![
         format!("Process Elevated (Admin): {elevated}"),
@@ -128,6 +129,12 @@ pub fn spawn_capture_benchmark(
         let full = report.join("\n");
         reach_log::set_section("Capture & Encode Benchmark", &full);
         Ok(full)
+    });
+}
+
+pub fn spawn_audio_test(shared: SharedHandle, ctx: egui::Context) {
+    spawn_diag_task(shared, ctx, "Audio Capture & Opus 5ms Test (3s)", move || {
+        crate::win::audio::run_audio_diagnostic(Duration::from_secs(3))
     });
 }
 
