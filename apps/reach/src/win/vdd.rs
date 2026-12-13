@@ -162,6 +162,39 @@ pub fn find_virtual_display() -> Option<MonitorHandleInfo> {
     list_monitors().into_iter().find(|m| m.entry.is_virtual)
 }
 
+/// Ensure the installed Reach Virtual Display is attached/active in the Windows desktop topology.
+/// If it is currently detached (e.g. "PC screen only"), switches topology to Extend.
+pub fn ensure_virtual_display_active() -> Result<MonitorHandleInfo> {
+    if let Some(m) = find_virtual_display() {
+        return Ok(m);
+    }
+    if !is_vdd_device_present() {
+        bail!("Reach Virtual Display driver is not installed. Run step 1 (Install / Update Driver) first.");
+    }
+    tracing::info!("Reach Virtual Display is installed but detached; extending Windows desktop...");
+    let r = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND) };
+    if r != 0 {
+        bail!("SetDisplayConfig(SDC_TOPOLOGY_EXTEND) failed with Win32 error {r}");
+    }
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(1500) {
+        if let Some(m) = find_virtual_display() {
+            tracing::info!(
+                "Reach Virtual Display activated at {} ({}x{}@{}Hz)",
+                m.entry.device_name,
+                m.entry.width,
+                m.entry.height,
+                m.entry.refresh_hz
+            );
+            return Ok(m);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    bail!(
+        "Reach Virtual Display did not become active after extending desktop. Open Windows Display Settings and set Multiple displays -> Extend."
+    )
+}
+
 pub fn is_vdd_device_present() -> bool {
     for i in 0.. {
         let mut dd =

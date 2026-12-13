@@ -64,6 +64,13 @@ impl ReachApp {
                 return;
             }
         }
+        let has_virt = self.shared.lock().unwrap().monitors.iter().any(|m| m.is_virtual);
+        if !has_virt && self.shared.lock().unwrap().vdd_installed {
+            match crate::win::vdd::ensure_virtual_display_active() {
+                Ok(_) => crate::win::diag::refresh_system_sections(&self.shared),
+                Err(e) => tracing::warn!("could not auto-enable virtual display: {e:#}"),
+            }
+        }
         let ticket_opt = {
             let mut g = self.shared.lock().unwrap();
             // Never turn off physical screens when launching single-PC loopback test!
@@ -316,7 +323,20 @@ impl ReachApp {
                 if ui.button("Refresh Displays").clicked() {
                     crate::win::diag::refresh_system_sections(&self.shared);
                 }
+
+                if snap.vdd_installed && !snap.monitors.iter().any(|m| m.is_virtual) {
+                    if ui.button("Enable Virtual Display (Extend)").clicked() {
+                        crate::win::diag::spawn_enable_virtual_display(self.shared.clone(), ctx.clone());
+                    }
+                }
             });
+
+            if snap.vdd_installed && !snap.monitors.iter().any(|m| m.is_virtual) {
+                ui.colored_label(
+                    egui::Color32::from_rgb(245, 195, 75),
+                    "Reach Virtual Display is installed but currently disabled in Windows Display Settings. Click 'Enable Virtual Display (Extend)' or 'Start & Open Local Test Stream Window' to activate it.",
+                );
+            }
 
             if let Some(ticket) = &snap.host_ticket {
                 ui.add_space(8.0);
@@ -506,8 +526,9 @@ impl ReachApp {
 
             ui.group(|ui| {
                 ui.label(format!(
-                    "ReachVDD Driver: {} | Pipe: {} | Admin: {}",
+                    "ReachVDD Driver: {} | Monitor Active: {} | Pipe: {} | Admin: {}",
                     if snap.vdd_installed { "Installed" } else { "Not Installed" },
+                    if snap.monitors.iter().any(|m| m.is_virtual) { "Yes" } else { "No (Detached)" },
                     if snap.vdd_pipe_ok { "Ready" } else { "Not Responding" },
                     if snap.is_elevated { "Yes" } else { "No (normal user)" }
                 ));
@@ -525,6 +546,10 @@ impl ReachApp {
                             }
                             Err(e) => self.clipboard_note = Some(format!("Driver launch error: {e:#}")),
                         }
+                    }
+
+                    if ui.add_enabled(!busy, egui::Button::new("1b. Enable Virtual Display (Extend Desktop)")).clicked() {
+                        crate::win::diag::spawn_enable_virtual_display(self.shared.clone(), ctx.clone());
                     }
 
                     if ui.add_enabled(!busy, egui::Button::new("2. Test Virtual Display Resize Sweep")).clicked() {

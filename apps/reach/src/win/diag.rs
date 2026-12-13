@@ -51,8 +51,23 @@ pub fn refresh_system_sections(shared: &SharedHandle) {
     }
 }
 
+pub fn spawn_enable_virtual_display(shared: SharedHandle, ctx: egui::Context) {
+    spawn_diag_task(shared.clone(), ctx, "Enable Reach Virtual Display", move || {
+        let vd = vdd::ensure_virtual_display_active()?;
+        refresh_system_sections(&shared);
+        if let Ok(mut g) = shared.lock() {
+            g.host_settings.target_device = vd.entry.device_name.clone();
+        }
+        Ok(format!(
+            "Reach Virtual Display enabled: {} ({}x{}@{}Hz)",
+            vd.entry.device_name, vd.entry.width, vd.entry.height, vd.entry.refresh_hz
+        ))
+    });
+}
+
 pub fn spawn_resize_sweep(shared: SharedHandle, ctx: egui::Context) {
     spawn_diag_task(shared.clone(), ctx, "Virtual Display Resize Sweep", move || {
+        let _ = vdd::ensure_virtual_display_active()?;
         let sizes = [
             (1920, 1080),
             (1718, 1398),
@@ -87,6 +102,7 @@ pub fn spawn_resize_sweep(shared: SharedHandle, ctx: egui::Context) {
 
 pub fn spawn_solo_test(shared: SharedHandle, ctx: egui::Context) {
     spawn_diag_task(shared.clone(), ctx, "Solo Virtual Display Test (8s)", move || {
+        let _ = vdd::ensure_virtual_display_active()?;
         let t0 = Instant::now();
         let mut guard = SoloGuard::enter_virtual_only()?;
         let enter_ms = t0.elapsed().as_secs_f64() * 1e3;

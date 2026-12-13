@@ -14,5 +14,13 @@ fn main() {
     println!("cargo:rustc-env=REACH_GIT_SHA={sha}");
     if std::path::Path::new("../../.git/HEAD").exists() {
         println!("cargo:rerun-if-changed=../../.git/HEAD");
+        if let Ok(head) = std::fs::read_to_string("../../.git/HEAD") {
+            if let Some(rel) = head.trim().strip_prefix("ref: ") {
+                let ref_path = format!("../../.git/{}", rel.trim());
+                if std::path::Path::new(&ref_path).exists() {
+                    println!("cargo:rerun-if-changed={ref_path}");
+                }
+            }
+        }
     }
 }

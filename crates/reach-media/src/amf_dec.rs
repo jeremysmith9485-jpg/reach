@@ -4,7 +4,7 @@
 
 use std::ffi::c_void;
 use std::ptr::{null_mut, NonNull};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context as _, Result};
 use reach_amf_sys::*;
@@ -317,7 +317,8 @@ impl VideoDecoder for AmfDecoder {
 
             let mut latest: Option<BgraFrame> = None;
             let data_ptr: *mut AMFData = buf.0.as_ptr().cast();
-            for attempt in 0..40 {
+            let submit_deadline = Instant::now() + Duration::from_millis(20);
+            loop {
                 let r = vcall!(self.comp.0.as_ptr(), SubmitInput, data_ptr);
                 if r == AMF_RESULT::AMF_OK {
                     break;
@@ -327,10 +328,10 @@ impl VideoDecoder for AmfDecoder {
                     if let Ok(Some(f)) = self.try_query_frame() {
                         latest = Some(f);
                     }
-                    std::thread::sleep(Duration::from_micros(250));
-                    if attempt == 39 {
+                    if Instant::now() >= submit_deadline {
                         bail!("AMF decoder SubmitInput stalled: AMF_RESULT {}", r.0);
                     }
+                    std::thread::yield_now();
                 } else if r == AMF_RESULT::AMF_RESOLUTION_CHANGED
                     || r == AMF_RESULT::AMF_RESOLUTION_UPDATED
                 {
@@ -343,15 +344,22 @@ impl VideoDecoder for AmfDecoder {
                 }
             }
 
-            // Poll briefly for zero-delay output frames.
-            for _ in 0..80 {
+            // Poll for zero-delay output without tripping Windows' 15.6ms default sleep timer.
+            let query_start = Instant::now();
+            let spin_end = query_start + Duration::from_millis(5);
+            let query_deadline = query_start + Duration::from_millis(20);
+            loop {
                 match self.try_query_frame()? {
                     Some(f) => latest = Some(f),
                     None => {
-                        if latest.is_some() {
+                        if latest.is_some() || Instant::now() >= query_deadline {
                             break;
                         }
-                        std::thread::sleep(Duration::from_micros(250));
+                        if Instant::now() < spin_end {
+                            std::thread::yield_now();
+                        } else {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
                     }
                 }
             }
