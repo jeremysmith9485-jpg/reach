@@ -192,6 +192,11 @@ pub struct SharedState {
     pub auth_prompt: Option<AuthPromptState>,
     pub pairing_feedback: Option<(bool, String)>,
 
+    pub custom_relay_url: String,
+    pub relay_mode_label: String,
+    pub host_path: crate::net_cfg::PathSummary,
+    pub client_path: crate::net_cfg::PathSummary,
+
     pub streaming_client: bool,
     pub viewer_open: bool,
     pub client_status_line: String,
@@ -237,6 +242,7 @@ pub fn new_shared() -> SharedHandle {
             sh.paired = true;
         }
     }
+    let (_mode, relay_mode_label, custom_relay_url) = crate::net_cfg::configured_relay_mode(false);
 
     Arc::new(Mutex::new(SharedState {
         status_badge: "Idle".to_string(),
@@ -245,6 +251,8 @@ pub fn new_shared() -> SharedHandle {
         trusted_peers,
         trusted_hosts,
         saved_hosts,
+        custom_relay_url,
+        relay_mode_label,
         ..Default::default()
     }))
 }

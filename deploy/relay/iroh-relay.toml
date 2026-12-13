@@ -1,0 +1,27 @@
+# Self-hosted iroh-relay configuration (iroh 1.7.x / QUIC address discovery)
+# Edit `hostname` and `contact` below, then deploy via `docker compose up -d`.
+
+enable_relay = true
+enable_quic_addr_discovery = true
+http_bind_addr = "[::]:80"
+
+enable_metrics = true
+metrics_bind_addr = "127.0.0.1:9090"
+
+# Recommended: restrict relay access to your own Reach devices once you copy their NodeIds
+# from Reach's "This PC / This Device" header, OR set a shared bearer token:
+access = "everyone"
+# access.allowlist = [
+#   "<paste-windows-node-id-here>",
+#   "<paste-linux-node-id-here>",
+# ]
+# access.shared_token = ["<long-random-secret-token>"]
+
+[tls]
+cert_mode = "LetsEncrypt"
+hostname = ["relay.example.com"]
+contact = "you@example.com"
+https_bind_addr = "[::]:443"
+quic_bind_addr = "[::]:7842"
+cert_dir = "/var/lib/iroh-relay/certs"
+prod_tls = true

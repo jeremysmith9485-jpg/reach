@@ -3,9 +3,11 @@ use std::path::PathBuf;
 use eframe::egui;
 use reach_net::discovery::LanScanner;
 use reach_net::hosts::{CodecPref, PerHostSettings, PresentationMode, SavedHostStore};
+use reach_net::relay::RelaySettingsStore;
 use reach_net::ticket::ConnectionTicket;
 use reach_net::trust::{short_id, PairingTicket, TrustedPeerStore};
 
+use crate::net_cfg::PathKind;
 use crate::state::HostOnlineState;
 
 #[cfg(windows)]
@@ -25,6 +27,7 @@ pub struct ReachApp {
     scanner: LanScanner,
     active_tab: Tab,
     manual_code: String,
+    relay_url_input: String,
     clipboard_note: Option<String>,
     exported_path: Option<PathBuf>,
     show_logs: bool,
@@ -43,12 +46,14 @@ impl ReachApp {
         let default_tab = Tab::Host;
         #[cfg(not(windows))]
         let default_tab = Tab::Connect;
+        let initial_relay = shared.lock().unwrap().custom_relay_url.clone();
 
         Self {
             shared,
             scanner: LanScanner::start(),
             active_tab: default_tab,
             manual_code: String::new(),
+            relay_url_input: initial_relay,
             clipboard_note: None,
             exported_path: None,
             show_logs: true,
@@ -457,6 +462,17 @@ impl ReachApp {
                     if !snap.host_stats_line.is_empty() {
                         ui.monospace(&snap.host_stats_line);
                     }
+                    if snap.host_peer.is_some() && snap.host_path.is_known() {
+                        let (col, kind_lbl) = match snap.host_path.kind {
+                            PathKind::Direct => (egui::Color32::from_rgb(70, 210, 115), "Direct"),
+                            PathKind::Relay => (egui::Color32::from_rgb(245, 180, 65), "Relay"),
+                            PathKind::Unknown => (egui::Color32::LIGHT_GRAY, "Path"),
+                        };
+                        ui.colored_label(
+                            col,
+                            format!("● Connection Path ({kind_lbl}): {}", snap.host_path.label),
+                        );
+                    }
                     if !snap.host_audio_stats.is_empty() {
                         ui.monospace(&snap.host_audio_stats);
                     }
@@ -624,7 +640,73 @@ impl ReachApp {
                 ui.checkbox(&mut s.freeze_on_fullscreen, "Freeze Virtual Display resolution while a fullscreen game is active");
                 ui.checkbox(&mut s.solo_virtual_display, "Solo Virtual Display while streaming (turns off physical screens)");
             });
+
+            ui.add_space(8.0);
+            self.ui_relay_config_box(ui, snap);
         }
+    }
+
+    fn ui_relay_config_box(&mut self, ui: &mut egui::Ui, snap: &crate::state::SharedState) {
+        ui.group(|ui| {
+            ui.strong("Internet Relay (n0 Default or Self-Hosted VPS)");
+            ui.label(format!("Active Relay Mode: {}", snap.relay_mode_label));
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.relay_url_input)
+                        .hint_text("https://relay.yourdomain.com/ (leave blank for n0 public relays)")
+                        .desired_width(380.0),
+                );
+                if ui.button("Save Relay URL").clicked() {
+                    let raw = self.relay_url_input.trim().to_string();
+                    let arg = if raw.is_empty() { None } else { Some(raw.as_str()) };
+                    match RelaySettingsStore::load(crate::identity::relay_config_path(false))
+                        .and_then(|mut s| s.set_custom_url(arg))
+                    {
+                        Ok(_saved) => {
+                            #[cfg(windows)]
+                            if let Ok(mut svc_store) =
+                                RelaySettingsStore::load(crate::identity::relay_config_path(true))
+                            {
+                                let _ = svc_store.set_custom_url(_saved.as_deref());
+                            }
+                            let (_m, label, url_str) = crate::net_cfg::configured_relay_mode(false);
+                            self.relay_url_input = url_str.clone();
+                            if let Ok(mut g) = self.shared.lock() {
+                                g.relay_mode_label = label.clone();
+                                g.custom_relay_url = url_str;
+                            }
+                            self.clipboard_note = Some(format!(
+                                "Saved relay mode: {label} (restart hosting if currently active)."
+                            ));
+                        }
+                        Err(e) => {
+                            self.clipboard_note = Some(format!("Invalid relay URL: {e:#}"));
+                        }
+                    }
+                }
+                if ui.button("Reset to n0 Default").clicked() {
+                    if let Ok(mut s) =
+                        RelaySettingsStore::load(crate::identity::relay_config_path(false))
+                    {
+                        let _ = s.set_custom_url(None);
+                    }
+                    #[cfg(windows)]
+                    if let Ok(mut svc_store) =
+                        RelaySettingsStore::load(crate::identity::relay_config_path(true))
+                    {
+                        let _ = svc_store.set_custom_url(None);
+                    }
+                    let (_m, label, url_str) = crate::net_cfg::configured_relay_mode(false);
+                    self.relay_url_input.clear();
+                    if let Ok(mut g) = self.shared.lock() {
+                        g.relay_mode_label = label.clone();
+                        g.custom_relay_url = url_str;
+                    }
+                    self.clipboard_note = Some("Reset to n0 Public Relays (Auto).".into());
+                }
+            });
+            ui.weak("Self-host bundle: deploy/relay/ (iroh-relay Docker Compose + systemd + TLS).");
+        });
     }
 
     fn ui_connect(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, snap: &crate::state::SharedState) {
@@ -636,6 +718,17 @@ impl ReachApp {
         ));
         if !snap.client_status_line.is_empty() {
             ui.monospace(&snap.client_status_line);
+        }
+        if snap.streaming_client && snap.client_path.is_known() {
+            let (col, kind_lbl) = match snap.client_path.kind {
+                PathKind::Direct => (egui::Color32::from_rgb(70, 210, 115), "Direct"),
+                PathKind::Relay => (egui::Color32::from_rgb(245, 180, 65), "Relay"),
+                PathKind::Unknown => (egui::Color32::LIGHT_GRAY, "Path"),
+            };
+            ui.colored_label(
+                col,
+                format!("● Stream Path ({kind_lbl}): {}", snap.client_path.label),
+            );
         }
         if let Some((ok, msg)) = &snap.pairing_feedback {
             let col = if *ok {
@@ -1033,6 +1126,9 @@ impl ReachApp {
             });
         });
 
+        ui.add_space(8.0);
+        self.ui_relay_config_box(ui, &snap);
+
         #[cfg(target_os = "linux")]
         {
             ui.add_space(6.0);
@@ -1115,6 +1211,10 @@ impl ReachApp {
 
                     if ui.add_enabled(!busy, egui::Button::new("9. Test Session Takeover & Status Probe (5s)")).clicked() {
                         crate::win::diag::spawn_takeover_test(self.shared.clone(), ctx.clone());
+                    }
+
+                    if ui.add_enabled(!busy, egui::Button::new("10. Test Internet Relay & Direct Path Upgrade (8s)")).clicked() {
+                        crate::win::diag::spawn_relay_nat_test(self.shared.clone(), ctx.clone());
                     }
                 });
             });

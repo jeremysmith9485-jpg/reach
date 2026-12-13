@@ -38,10 +38,11 @@ pub fn refresh_system_sections(shared: &SharedHandle) {
         reach_net::hosts::SavedHostStore::load(crate::identity::saved_hosts_path())
             .map(|s| s.hosts().to_vec())
             .unwrap_or_default();
+    let (_rmode, relay_label, custom_relay) = crate::net_cfg::configured_relay_mode(false);
     reach_log::set_section(
         "Device Identity & Trust",
         format!(
-            "Device: {dev_name} ({})\nTrusted Clients: {} | Paired Hosts: {} | Saved Launcher Hosts: {}",
+            "Device: {dev_name} ({})\nTrusted Clients: {} | Paired Hosts: {} | Saved Launcher Hosts: {}\nRelay Mode: {relay_label}",
             reach_net::trust::short_id(&dev_id),
             trusted_peers.len(),
             trusted_hosts.len(),
@@ -79,6 +80,8 @@ pub fn refresh_system_sections(shared: &SharedHandle) {
         g.trusted_peers = trusted_peers;
         g.trusted_hosts = trusted_hosts;
         g.saved_hosts = saved_hosts;
+        g.relay_mode_label = relay_label;
+        g.custom_relay_url = custom_relay;
         let first_dev = monitors
             .iter()
             .find(|m| m.entry.is_virtual)
@@ -854,6 +857,153 @@ fn run_bench_phase(
         h_enc.value_at_quantile(0.95) as f64 / 1e3,
         h_enc.value_at_quantile(0.99) as f64 / 1e3,
         h_enc.max() as f64 / 1e3,
+    ))
+}
+
+pub fn spawn_relay_nat_test(shared: SharedHandle, ctx: egui::Context) {
+    spawn_diag_task(shared, ctx, "Internet Relay & Direct Path Upgrade Test", move || {
+        let rt = tokio::runtime::Runtime::new()?;
+        let summary = rt.block_on(run_relay_nat_end_to_end())?;
+        reach_log::set_section("Internet Relay & Path Test", &summary);
+        Ok(summary)
+    });
+}
+
+async fn run_relay_nat_end_to_end() -> Result<String> {
+    use anyhow::Context;
+    use iroh::{EndpointAddr, SecretKey, TransportAddr};
+    use reach_proto::control::{encode_frame, ClientMsg, FrameDecoder, HostMsg};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let (b_host, relay_label) = crate::net_cfg::endpoint_builder(false);
+    let (b_client, _) = crate::net_cfg::endpoint_builder(false);
+
+    let ep_host = b_host
+        .secret_key(SecretKey::generate())
+        .alpns(vec![reach_proto::ALPN.to_vec()])
+        .bind()
+        .await
+        .context("bind relay test host endpoint")?;
+    let ep_client = b_client
+        .secret_key(SecretKey::generate())
+        .alpns(vec![reach_proto::ALPN.to_vec()])
+        .bind()
+        .await
+        .context("bind relay test client endpoint")?;
+
+    let _ = tokio::time::timeout(Duration::from_secs(5), ep_host.online()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), ep_client.online()).await;
+
+    let host_addr = ep_host.addr();
+    let Some(relay_url) = host_addr.relay_urls().next().cloned() else {
+        ep_client.close().await;
+        ep_host.close().await;
+        anyhow::bail!(
+            "Host endpoint did not obtain a relay URL within 5s (Relay Mode: {relay_label}). Check internet access or custom relay URL."
+        );
+    };
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = stop.clone();
+    let ep_host_srv = ep_host.clone();
+    let srv_task = tokio::spawn(async move {
+        while !stop_srv.load(Ordering::Relaxed) {
+            let inc = tokio::select! {
+                r = ep_host_srv.accept() => r,
+                _ = tokio::time::sleep(Duration::from_millis(50)) => continue,
+            };
+            let Some(inc) = inc else { break };
+            let Ok(mut acc) = inc.accept() else { continue };
+            let _ = acc.alpn().await;
+            let Ok(conn) = acc.await else { continue };
+            tokio::spawn(async move {
+                if let Ok((mut tx, mut rx)) = conn.accept_bi().await {
+                    let mut dec = FrameDecoder::new();
+                    let mut buf = [0u8; 1024];
+                    if let Ok(Some(n)) = rx.read(&mut buf).await {
+                        dec.push(&buf[..n]);
+                        let _ = dec.next::<ClientMsg>();
+                    }
+                    let mut wire = Vec::new();
+                    let _ = encode_frame(
+                        &HostMsg::StatusReply {
+                            host_name: "RelayDiagHost".into(),
+                            busy_with_peer: false,
+                            paired: true,
+                        },
+                        &mut wire,
+                    );
+                    let _ = tx.write_all(&wire).await;
+                    let _ = tx.finish();
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            });
+        }
+    });
+
+    async fn probe_via_addr(
+        client: &iroh::Endpoint,
+        target: EndpointAddr,
+        label: &str,
+    ) -> Result<crate::net_cfg::PathSummary> {
+        let conn = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.connect(target, reach_proto::ALPN),
+        )
+        .await
+        .with_context(|| format!("{label} connect timed out"))?
+        .with_context(|| format!("{label} connect failed"))?;
+
+        let (mut tx, mut rx) = conn.open_bi().await?;
+        let mut wire = Vec::new();
+        encode_frame(&ClientMsg::StatusProbe, &mut wire)?;
+        tx.write_all(&wire).await?;
+        let _ = tx.finish();
+
+        let mut dec = FrameDecoder::new();
+        let mut buf = [0u8; 1024];
+        let reply = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let n = rx.read(&mut buf).await?.context("closed before reply")?;
+                dec.push(&buf[..n]);
+                if let Some(m) = dec.next::<HostMsg>()? {
+                    return anyhow::Ok(m);
+                }
+            }
+        })
+        .await
+        .with_context(|| format!("{label} reply timed out"))??;
+
+        anyhow::ensure!(
+            matches!(reply, HostMsg::StatusReply { .. }),
+            "{label}: unexpected reply {reply:?}"
+        );
+        let summary = crate::net_cfg::describe_connection_path(&conn);
+        conn.close(0u32.into(), b"diag done");
+        Ok(summary)
+    }
+
+    // 1. Forced relay-only fallback (no direct IP addresses shared — simulates CGNAT/blocked UDP)
+    let relay_only_target =
+        EndpointAddr::from_parts(ep_host.id(), [TransportAddr::Relay(relay_url.clone())]);
+    let relay_path = probe_via_addr(&ep_client, relay_only_target, "Forced Relay-Only").await?;
+
+    // 2. Full address dial (direct LAN/UDP path)
+    let direct_path = probe_via_addr(&ep_client, host_addr, "Direct/Hole-Punch").await?;
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv_task.await;
+    ep_client.close().await;
+    ep_host.close().await;
+
+    Ok(format!(
+        "2/2 relay & path checks PASSED ({relay_label}):\n\
+         Relay Server: {relay_url}\n\
+         1. Forced Relay-Only (CGNAT simulation) -> {}\n\
+         2. Direct / Hole-Punch Upgrade -> {}",
+        relay_path.label,
+        direct_path.label,
     ))
 }
 

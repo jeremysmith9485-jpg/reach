@@ -10,8 +10,7 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use eframe::egui;
 use hdrhistogram::Histogram;
-use iroh::endpoint::presets;
-use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, TransportAddr};
+use iroh::{EndpointAddr, EndpointId, RelayUrl, TransportAddr};
 use reach_input::{evdev_to_hid, HID_LEFT_META, HID_RIGHT_META};
 use reach_media::{nvdec, BgraFrame, VideoDecoder};
 use reach_net::fec::Reassembler;
@@ -420,7 +419,9 @@ async fn run_net_client(
     tracing::info!("Linux client advertising codecs: {codecs:?} ({})", prefs.presentation.short_tag());
 
     let client_key = crate::identity::client_secret_key_for_target(&ticket.endpoint_id, false);
-    let ep = Endpoint::builder(presets::N0)
+    let (builder, relay_label) = crate::net_cfg::endpoint_builder(false);
+    tracing::info!("Linux client relay mode: {relay_label}");
+    let ep = builder
         .secret_key(client_key)
         .alpns(vec![reach_proto::ALPN.to_vec()])
         .bind()
@@ -543,6 +544,7 @@ async fn run_net_client(
     let ctx_dec = egui_ctx.clone();
     let rtt_dec = rtt_ms.clone();
     let ctrl_kf = ctrl_tx.clone();
+    let conn_dec = conn.clone();
     let mut wake_dec = wake.try_clone()?;
     std::thread::Builder::new()
         .name("reach-client-decode".into())
@@ -600,11 +602,14 @@ async fn run_net_client(
                     let p50 = hist.value_at_quantile(0.5) as f64 / 1e3;
                     let p99 = hist.value_at_quantile(0.99) as f64 / 1e3;
                     let rtt = rtt_dec.load(Ordering::Relaxed) as f64 / 1e3;
+                    let path = crate::net_cfg::describe_connection_path(&conn_dec);
                     let line = format!(
-                        "{dec_name} | {fps} fps | dec p50 {p50:.2}ms p99 {p99:.2}ms | rtt {rtt:.1}ms"
+                        "[{}] {dec_name} | {fps} fps | dec p50 {p50:.2}ms p99 {p99:.2}ms | rtt {rtt:.1}ms",
+                        path.label
                     );
                     reach_log::set_section("Live Client Stream", &line);
                     if let Ok(mut g) = shared_dec.lock() {
+                        g.client_path = path;
                         g.client_status_line = line;
                     }
                     ctx_dec.request_repaint();
@@ -696,6 +701,9 @@ async fn run_net_client(
         }
     }
 
+    if let Ok(mut g) = shared.lock() {
+        g.client_path = Default::default();
+    }
     ep.close().await;
     Ok(())
 }

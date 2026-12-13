@@ -6,8 +6,7 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use eframe::egui;
 use hdrhistogram::Histogram;
-use iroh::endpoint::{presets, Connection, QuicTransportConfig, RecvStream, SendStream};
-use iroh::Endpoint;
+use iroh::endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream};
 use reach_net::abr::{AbrConfig, AbrController, NetImpairment};
 use reach_net::discovery::LanBroadcaster;
 use reach_net::fec::{FrameMeta, Packetizer, PacketizerConfig};
@@ -255,7 +254,8 @@ async fn run_host(
     is_service: bool,
 ) -> Result<()> {
     let secret = identity::device_secret_key(is_service);
-    let ep = Endpoint::builder(presets::N0)
+    let (builder, relay_label) = crate::net_cfg::endpoint_builder(is_service);
+    let ep = builder
         .secret_key(secret)
         .alpns(vec![reach_proto::ALPN.to_vec()])
         .transport_config(transport_config())
@@ -272,7 +272,12 @@ async fn run_host(
         host_name: host_computer_name(),
     };
     let ticket_str = ticket.encode()?;
-    tracing::info!("hosting started; endpoint_id={}, addrs={:?}", ticket.endpoint_id, ticket.addrs);
+    tracing::info!(
+        "hosting started ({relay_label}); endpoint_id={}, addrs={:?}, relay={:?}",
+        ticket.endpoint_id,
+        ticket.addrs,
+        ticket.relay_url
+    );
 
     if let Ok(mut a) = auth.lock() {
         a.host_ticket = Some(ticket.clone());
@@ -1080,6 +1085,7 @@ async fn handle_session(
         g.host_resize_frozen = false;
         g.host_fullscreen_app = None;
         g.host_audio_stats.clear();
+        g.host_path = Default::default();
     }
     tracing::info!("session with {peer} closed");
     Ok(())
@@ -1389,19 +1395,22 @@ fn capture_encode_loop(
             let mbps = sent_bytes as f64 * 8.0 / 1e6 / secs;
             let p50 = h_enc.value_at_quantile(0.5) as f64 / 1e3;
             let p99 = h_enc.value_at_quantile(0.99) as f64 / 1e3;
+            let path = crate::net_cfg::describe_connection_path(&conn);
             let sim_tag = net_sim
                 .as_ref()
                 .map(|s| format!(" | sim-drop {}/{}", s.dropped_loss, s.dropped_cap))
                 .unwrap_or_default();
             let line = format!(
-                "{codec:?} {cur_w}x{cur_h} ({}) | {sent_frames} fps {mbps:.1} Mbps (target {:.1}M fec {:.0}%) | enc p50 {p50:.2}ms p99 {p99:.2}ms | bp-drops {dropped_bp}{sim_tag}",
+                "[{path_badge}] {codec:?} {cur_w}x{cur_h} ({}) | {sent_frames} fps {mbps:.1} Mbps (target {:.1}M fec {:.0}%) | enc p50 {p50:.2}ms p99 {p99:.2}ms | bp-drops {dropped_bp}{sim_tag}",
                 if enc.bgra_direct { "BGRA" } else { "NV12" },
                 abr.current_bps() as f64 / 1e6,
                 parity_permille as f64 / 10.0,
+                path_badge = path.label,
             );
             reach_log::set_section("Live Host Stream", &line);
             if let Ok(mut g) = shared.lock() {
                 g.host_stats_line = line;
+                g.host_path = path;
             }
             request_repaint(egui_ctx.as_ref());
             sent_frames = 0;

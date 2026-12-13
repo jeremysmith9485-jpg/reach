@@ -7,11 +7,13 @@
 
 //! * [`abr`] – adaptive bitrate + FEC parity scaling + built-in network impairment simulator.
 //! * [`hosts`] – persistent saved hosts list and per-host stream preferences.
+//! * [`relay`] – custom self-hosted `iroh-relay` URL validation and persistent settings.
 //! * [`trust`] – persistent trusted device store, one-time PIN pairing sessions, and `reachpair1:` QR tickets.
 
 pub mod abr;
 pub mod discovery;
 pub mod fec;
 pub mod hosts;
+pub mod relay;
 pub mod ticket;
 pub mod trust;

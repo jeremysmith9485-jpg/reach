@@ -117,10 +117,11 @@ pub fn run_all_probes(shared: &SharedHandle) {
         reach_net::hosts::SavedHostStore::load(crate::identity::saved_hosts_path())
             .map(|s| s.hosts().to_vec())
             .unwrap_or_default();
+    let (_rmode, relay_label, custom_relay) = crate::net_cfg::configured_relay_mode(false);
     reach_log::set_section(
         "Device Identity & Trust",
         format!(
-            "Device: {dev_name} ({}) | Paired Hosts: {} | Saved Launcher Hosts: {}",
+            "Device: {dev_name} ({}) | Paired Hosts: {} | Saved Launcher Hosts: {} | Relay: {relay_label}",
             reach_net::trust::short_id(&dev_id),
             trusted_hosts.len(),
             saved_hosts.len()
@@ -143,6 +144,8 @@ pub fn run_all_probes(shared: &SharedHandle) {
         g.device_name = dev_name;
         g.trusted_hosts = trusted_hosts;
         g.saved_hosts = saved_hosts;
+        g.relay_mode_label = relay_label;
+        g.custom_relay_url = custom_relay;
         g.linux_diag_summary = combined;
     }
 }

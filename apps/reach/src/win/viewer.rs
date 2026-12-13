@@ -9,8 +9,7 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use eframe::egui;
 use hdrhistogram::Histogram;
-use iroh::endpoint::presets;
-use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, TransportAddr};
+use iroh::{EndpointAddr, EndpointId, RelayUrl, TransportAddr};
 use reach_media::audio::{peak_dbfs, AudioOpusDecoder};
 use reach_media::{create_decoder_with_size, supported_client_codecs, BgraFrame};
 use reach_net::fec::Reassembler;
@@ -56,6 +55,7 @@ struct ViewerShared {
     audio_peak_dbfs: f32,
     latest_seq: u64,
     latest_image: Option<egui::ColorImage>,
+    path: crate::net_cfg::PathSummary,
     stats_line: String,
 }
 
@@ -80,6 +80,7 @@ impl Default for ViewerShared {
             audio_peak_dbfs: -120.0,
             latest_seq: 0,
             latest_image: None,
+            path: Default::default(),
             stats_line: "Connecting...".into(),
         }
     }
@@ -338,6 +339,23 @@ impl WinViewerController {
                     } else {
                         ui.monospace(&snap.stats_line);
                     }
+                    if snap.path.is_known() {
+                        ui.separator();
+                        let (pcol, ptext) = match snap.path.kind {
+                            crate::net_cfg::PathKind::Direct => (
+                                egui::Color32::from_rgb(70, 210, 115),
+                                format!("● {}", snap.path.short_badge),
+                            ),
+                            crate::net_cfg::PathKind::Relay => (
+                                egui::Color32::from_rgb(245, 180, 65),
+                                format!("● {}", snap.path.short_badge),
+                            ),
+                            crate::net_cfg::PathKind::Unknown => {
+                                (egui::Color32::LIGHT_GRAY, snap.path.short_badge.clone())
+                            }
+                        };
+                        ui.colored_label(pcol, ptext);
+                    }
                     ui.separator();
 
                     // Live Audio VU Meter (-60 dBFS .. 0 dBFS)
@@ -463,8 +481,13 @@ impl WinViewerController {
                     };
 
                     if u.show_overlay {
+                        let path_str = if snap.path.is_known() {
+                            &snap.path.label
+                        } else {
+                            "Negotiating"
+                        };
                         let overlay = format!(
-                            "{} | {:?} {}x{} | {} fps | dec p50 {:.2}ms p99 {:.2}ms\nRTT {:.1}ms | FEC rec {} lost {} | audio {} pkt/s ({:.1} dBFS){}",
+                            "{} | {:?} {}x{} | {} fps | dec p50 {:.2}ms p99 {:.2}ms\nPath: {} | RTT {:.1}ms | FEC rec {} lost {} | audio {} pkt/s ({:.1} dBFS){}",
                             snap.decoder_name,
                             snap.codec.unwrap_or(Codec::Hevc),
                             snap.stream_size.0,
@@ -472,6 +495,7 @@ impl WinViewerController {
                             snap.fps,
                             snap.decode_p50_ms,
                             snap.decode_p99_ms,
+                            path_str,
                             snap.rtt_ms,
                             snap.fec_recovered,
                             snap.frames_lost,
@@ -613,7 +637,9 @@ async fn run_viewer_client(
 
     let client_key =
         crate::identity::client_secret_key_for_target(&ticket.endpoint_id, is_local_loopback);
-    let ep = Endpoint::builder(presets::N0)
+    let (builder, relay_label) = crate::net_cfg::endpoint_builder(false);
+    tracing::info!("Windows viewer relay mode: {relay_label}");
+    let ep = builder
         .secret_key(client_key)
         .alpns(vec![reach_proto::ALPN.to_vec()])
         .bind()
@@ -634,11 +660,14 @@ async fn run_viewer_client(
     };
 
     let conn = ep.connect(target, reach_proto::ALPN).await.context("connect to host")?;
+    let initial_path = crate::net_cfg::describe_connection_path(&conn);
     if let Ok(mut g) = vs.lock() {
         g.connected = true;
-        g.stats_line = format!("Connected to {} — waiting for stream...", ticket.host_name);
+        g.path = initial_path.clone();
+        g.stats_line = format!("Connected to {} ({}) — waiting for stream...", ticket.host_name, initial_path.label);
     }
     if let Ok(mut sg) = shared.lock() {
+        sg.client_path = initial_path;
         sg.client_status_line = format!("Viewer connected to {}", ticket.host_name);
     }
 
@@ -749,6 +778,7 @@ async fn run_viewer_client(
     let apkt_c = audio_pkts_atomic.clone();
     let apeak_c = audio_peak_bits.clone();
     let ctrl_kf = ctrl_tx.clone();
+    let conn_vdec = conn.clone();
 
     let vdec_thread = std::thread::Builder::new()
         .name("reach-viewer-vdec".into())
@@ -824,10 +854,14 @@ async fn run_viewer_client(
                     let fec_l = fec_lost_c.load(Ordering::Relaxed);
                     let apkts = apkt_c.swap(0, Ordering::Relaxed);
                     let apeak = f32::from_bits(apeak_c.swap((-120.0f32).to_bits(), Ordering::Relaxed));
+                    let path = crate::net_cfg::describe_connection_path(&conn_vdec);
 
                     let line = format!(
-                        "{dec_name} {}x{} | {fps} fps | dec {p50:.2}/{p99:.2}ms | rtt {rtt:.1}ms | audio {apkts} pkt/s ({apeak:.1} dBFS) | {}",
-                        cur_dim.0, cur_dim.1, prefs.presentation.short_tag()
+                        "[{p_lbl}] {dec_name} {}x{} | {fps} fps | dec {p50:.2}/{p99:.2}ms | rtt {rtt:.1}ms | audio {apkts} pkt/s ({apeak:.1} dBFS) | {}",
+                        cur_dim.0,
+                        cur_dim.1,
+                        prefs.presentation.short_tag(),
+                        p_lbl = path.label,
                     );
                     reach_log::set_section("Windows Stream Viewer", &line);
                     if let Ok(mut g) = vs_vdec.lock() {
@@ -839,9 +873,11 @@ async fn run_viewer_client(
                         g.frames_lost = fec_l;
                         g.audio_pkts_s = apkts;
                         g.audio_peak_dbfs = apeak;
+                        g.path = path.clone();
                         g.stats_line = line.clone();
                     }
                     if let Ok(mut sg) = shared_vdec.lock() {
+                        sg.client_path = path;
                         sg.client_status_line = line;
                     }
                     ctx_vdec.request_repaint();
@@ -997,6 +1033,9 @@ async fn run_viewer_client(
         let _ = adec_thread.join();
     })
     .await;
+    if let Ok(mut sg) = shared.lock() {
+        sg.client_path = Default::default();
+    }
     ep.close().await;
     Ok(())
 }

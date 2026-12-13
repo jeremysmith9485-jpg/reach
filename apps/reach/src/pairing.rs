@@ -2,7 +2,6 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use eframe::egui;
-use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, TransportAddr};
 use reach_net::hosts::{SavedHost, SavedHostStore};
 use reach_net::ticket::ConnectionTicket;
@@ -42,7 +41,8 @@ pub fn endpoint_addr_from_ticket(ticket: &ConnectionTicket) -> Result<EndpointAd
 
 pub async fn send_pair_request(ticket: ConnectionTicket, pin: String) -> Result<PairOutcome> {
     let client_key = identity::client_secret_key_for_target(&ticket.endpoint_id, false);
-    let ep = Endpoint::builder(presets::N0)
+    let (builder, _) = crate::net_cfg::endpoint_builder(false);
+    let ep = builder
         .secret_key(client_key)
         .alpns(vec![reach_proto::ALPN.to_vec()])
         .bind()
@@ -272,7 +272,8 @@ pub async fn probe_host_status_with_endpoint(
 
 pub async fn probe_host_status(ticket: ConnectionTicket) -> HostProbeResult {
     let client_key = identity::client_secret_key_for_target(&ticket.endpoint_id, false);
-    let Ok(ep) = Endpoint::builder(presets::N0)
+    let (builder, _) = crate::net_cfg::endpoint_builder(false);
+    let Ok(ep) = builder
         .secret_key(client_key)
         .alpns(vec![reach_proto::ALPN.to_vec()])
         .bind()

@@ -3,6 +3,7 @@
 mod identity;
 #[cfg(target_os = "linux")]
 mod linux;
+mod net_cfg;
 mod pairing;
 mod state;
 mod ui;
