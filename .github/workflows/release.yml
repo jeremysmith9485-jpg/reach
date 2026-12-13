@@ -160,7 +160,8 @@ jobs:
         with:
           key: android
 
-      - uses: taiki-e/install-action@cargo-ndk
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
 
       - name: Build Rust Android core & UniFFI bindings
         run: |
