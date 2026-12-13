@@ -1,0 +1,143 @@
+package dev.reach.android
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import uniffi.reach_android.SavedHostInfo
+import kotlin.math.roundToInt
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun HostSettingsDialog(
+    host: SavedHostInfo,
+    onSave: (codec: String, bitrateMbps: Int, presentationMode: String, audio: Boolean, liveResize: Boolean) -> Unit,
+    onForget: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var codec by remember(host) { mutableStateOf(host.codecPref) }
+    var bitrate by remember(host) { mutableFloatStateOf(host.maxBitrateMbps.toFloat().coerceIn(5f, 100f)) }
+    var presentation by remember(host) { mutableStateOf(host.presentationMode) }
+    var audio by remember(host) { mutableStateOf(host.audioEnabled) }
+    var liveResize by remember(host) { mutableStateOf(host.liveResize) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Column {
+                Text("Stream Settings — ${host.name}", fontWeight = FontWeight.Bold)
+                Text(
+                    host.shortId,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Preferred Codec", style = MaterialTheme.typography.labelLarge)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(
+                        "auto" to "Auto",
+                        "av1" to "AV1",
+                        "hevc" to "HEVC",
+                        "h264" to "H.264",
+                    ).forEach { (id, label) ->
+                        FilterChip(
+                            selected = codec == id,
+                            onClick = { codec = id },
+                            label = { Text(label) },
+                        )
+                    }
+                }
+
+                Text("Max Bitrate Cap: ${bitrate.roundToInt()} Mbps", style = MaterialTheme.typography.labelLarge)
+                Slider(
+                    value = bitrate,
+                    onValueChange = { bitrate = it },
+                    valueRange = 5f..100f,
+                )
+
+                Text("Presentation Mode", style = MaterialTheme.typography.labelLarge)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = presentation == "low_lat",
+                        onClick = { presentation = "low_lat" },
+                        label = { Text("Lowest Latency") },
+                    )
+                    FilterChip(
+                        selected = presentation == "smooth",
+                        onClick = { presentation = "smooth" },
+                        label = { Text("Smooth") },
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Forward Audio")
+                    Switch(checked = audio, onCheckedChange = { audio = it })
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Live Virtual Display Resize")
+                    Switch(checked = liveResize, onCheckedChange = { liveResize = it })
+                }
+
+                Spacer(Modifier.height(4.dp))
+                OutlinedButton(
+                    onClick = onForget,
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFFF7A7A)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Forget Host & Revoke Trust")
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    onSave(codec, bitrate.roundToInt(), presentation, audio, liveResize)
+                },
+            ) {
+                Text("Save")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        },
+    )
+}

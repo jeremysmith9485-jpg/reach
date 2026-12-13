@@ -1,17 +1,22 @@
 //! Android shared Rust core exposed to Kotlin/Compose via UniFFI 0.33.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, TransportAddr};
 use reach_net::discovery::LanScanner;
-use reach_net::hosts::SavedHostStore;
+use reach_net::fec::Reassembler;
+use reach_net::hosts::{CodecPref, PerHostSettings, PresentationMode, SavedHost, SavedHostStore};
 use reach_net::relay::RelaySettingsStore;
 use reach_net::ticket::ConnectionTicket;
-use reach_net::trust::{short_id, PairingTicket, TrustedPeerStore};
-use reach_proto::control::{encode_frame, ClientMsg, FrameDecoder, HostMsg};
+use reach_net::trust::{short_id, PairingSession, PairingTicket, TrustedPeerStore};
+use reach_proto::control::{
+    encode_frame, ClientCaps, ClientMsg, Codec, DisplayRequest, FrameDecoder, HostMsg,
+};
+use reach_proto::datagram::{self, DatagramKind};
 use reach_proto::PROTOCOL_VERSION;
 
 uniffi::setup_scaffolding!();
@@ -78,14 +83,107 @@ pub struct HostProbeInfo {
     pub relay_mode_label: String,
 }
 
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SavedHostInfo {
+    pub endpoint_id: String,
+    pub short_id: String,
+    pub name: String,
+    pub ticket_code: String,
+    pub paired: bool,
+    pub last_connected_unix: u64,
+    pub codec_pref: String,
+    pub max_bitrate_mbps: u32,
+    pub presentation_mode: String,
+    pub audio_enabled: bool,
+    pub live_resize: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct PairOutcomeInfo {
+    pub accepted: bool,
+    pub host_name: String,
+    pub endpoint_id: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct AndroidDisplayTarget {
+    pub width: u32,
+    pub height: u32,
+    pub scale_permille: u32,
+    pub refresh_mhz: u32,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SessionSnapshot {
+    pub state: String,
+    pub host_name: String,
+    pub endpoint_id: String,
+    pub status_message: String,
+    pub pairing_open: bool,
+    pub path_badge: String,
+    pub path_label: String,
+    pub rtt_ms: f64,
+    pub stream_codec: String,
+    pub stream_width: u32,
+    pub stream_height: u32,
+    pub stream_refresh_hz: u32,
+    pub requested_width: u32,
+    pub requested_height: u32,
+    pub requested_scale_permille: u32,
+    pub resize_frozen: bool,
+    pub rx_fps: u32,
+    pub fec_recovered: u64,
+    pub fec_lost: u64,
+}
+
+impl Default for SessionSnapshot {
+    fn default() -> Self {
+        Self {
+            state: "idle".into(),
+            host_name: String::new(),
+            endpoint_id: String::new(),
+            status_message: "Idle".into(),
+            pairing_open: false,
+            path_badge: "OFFLINE".into(),
+            path_label: String::new(),
+            rtt_ms: 0.0,
+            stream_codec: "--".into(),
+            stream_width: 0,
+            stream_height: 0,
+            stream_refresh_hz: 0,
+            requested_width: 0,
+            requested_height: 0,
+            requested_scale_permille: 1000,
+            resize_frozen: false,
+            rx_fps: 0,
+            fec_recovered: 0,
+            fec_lost: 0,
+        }
+    }
+}
+
 struct CoreState {
     data_dir: PathBuf,
     device_name: String,
     secret_key: SecretKey,
 }
 
+struct ActiveSession {
+    ctrl_tx: tokio::sync::mpsc::UnboundedSender<ClientMsg>,
+    stop: Arc<AtomicBool>,
+    snapshot: Arc<Mutex<SessionSnapshot>>,
+    live_resize: bool,
+    last_resize: Arc<Mutex<Option<DisplayRequest>>>,
+}
+
 static CORE_STATE: OnceLock<Mutex<CoreState>> = OnceLock::new();
 static TOKIO_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+static ACTIVE_SESSION: OnceLock<Mutex<Option<ActiveSession>>> = OnceLock::new();
+
+fn session_slot() -> &'static Mutex<Option<ActiveSession>> {
+    ACTIVE_SESSION.get_or_init(|| Mutex::new(None))
+}
 
 fn runtime() -> Result<&'static tokio::runtime::Runtime, ReachCoreError> {
     if let Some(rt) = TOKIO_RT.get() {
@@ -101,6 +199,14 @@ fn runtime() -> Result<&'static tokio::runtime::Runtime, ReachCoreError> {
     TOKIO_RT
         .get()
         .ok_or_else(|| core_err("tokio runtime unavailable"))
+}
+
+fn with_core_state<T>(f: impl FnOnce(&CoreState) -> Result<T, ReachCoreError>) -> Result<T, ReachCoreError> {
+    let lock = CORE_STATE
+        .get()
+        .ok_or_else(|| core_err("init_android_core must be called first"))?;
+    let guard = lock.lock().map_err(|_| core_err("core state lock poisoned"))?;
+    f(&guard)
 }
 
 fn load_or_create_secret_key(path: &Path) -> SecretKey {
@@ -137,6 +243,79 @@ fn relay_mode_from_dir(data_dir: &Path) -> (RelayMode, String, String) {
         }
     }
     (RelayMode::Default, "n0 Public Relays (Auto)".into(), String::new())
+}
+
+fn decode_ticket_inner(raw: &str) -> Result<(ConnectionTicket, String, bool), ReachCoreError> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("reachpair1:") {
+        let pt = PairingTicket::decode(trimmed)?;
+        return Ok((pt.ticket, pt.pin, true));
+    }
+    let t = ConnectionTicket::decode(trimmed)?;
+    Ok((t, String::new(), false))
+}
+
+fn endpoint_addr_from_ticket(ticket: &ConnectionTicket) -> anyhow::Result<EndpointAddr> {
+    let id: EndpointId = ticket.endpoint_id.parse()?;
+    let mut t_addrs: Vec<TransportAddr> =
+        ticket.addrs.iter().copied().map(TransportAddr::Ip).collect();
+    if let Some(r) = ticket.relay_url.as_deref().and_then(|s| s.parse::<RelayUrl>().ok()) {
+        t_addrs.push(TransportAddr::Relay(r));
+    }
+    Ok(if t_addrs.is_empty() {
+        EndpointAddr::from(id)
+    } else {
+        EndpointAddr::from_parts(id, t_addrs)
+    })
+}
+
+fn codec_pref_to_str(c: CodecPref) -> &'static str {
+    match c {
+        CodecPref::Auto => "auto",
+        CodecPref::Av1 => "av1",
+        CodecPref::Hevc => "hevc",
+        CodecPref::H264 => "h264",
+    }
+}
+
+fn str_to_codec_pref(s: &str) -> CodecPref {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "av1" => CodecPref::Av1,
+        "hevc" | "h265" => CodecPref::Hevc,
+        "h264" => CodecPref::H264,
+        _ => CodecPref::Auto,
+    }
+}
+
+fn presentation_to_str(p: PresentationMode) -> &'static str {
+    match p {
+        PresentationMode::LowestLatency => "low_lat",
+        PresentationMode::Smooth => "smooth",
+    }
+}
+
+fn str_to_presentation(s: &str) -> PresentationMode {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "smooth" => PresentationMode::Smooth,
+        _ => PresentationMode::LowestLatency,
+    }
+}
+
+fn saved_host_to_info(h: &SavedHost) -> SavedHostInfo {
+    let ticket_code = h.last_ticket.encode().unwrap_or_default();
+    SavedHostInfo {
+        short_id: short_id(&h.endpoint_id),
+        endpoint_id: h.endpoint_id.clone(),
+        name: h.name.clone(),
+        ticket_code,
+        paired: h.paired,
+        last_connected_unix: h.last_connected_unix,
+        codec_pref: codec_pref_to_str(h.settings.codec).into(),
+        max_bitrate_mbps: h.settings.max_bitrate_mbps,
+        presentation_mode: presentation_to_str(h.settings.presentation).into(),
+        audio_enabled: h.settings.audio_enabled,
+        live_resize: h.settings.live_resize,
+    }
 }
 
 fn build_core_info(state: &CoreState) -> CoreInfo {
@@ -192,7 +371,6 @@ pub fn init_android_core(
 
     if let Some(existing) = CORE_STATE.get() {
         let mut guard = existing.lock().map_err(|_| core_err("core state lock poisoned"))?;
-        // Re-load key if called from a unit test or different directory, else update name.
         if guard.data_dir != dir {
             guard.data_dir = dir.clone();
             guard.secret_key = load_or_create_secret_key(&dir.join("secret.key"));
@@ -235,50 +413,220 @@ pub fn recent_log_lines(max_lines: u32) -> Vec<String> {
 
 #[uniffi::export]
 pub fn get_relay_url() -> String {
-    let Some(lock) = CORE_STATE.get() else {
-        return String::new();
-    };
-    let Ok(guard) = lock.lock() else {
-        return String::new();
-    };
-    relay_mode_from_dir(&guard.data_dir).2
+    with_core_state(|s| Ok(relay_mode_from_dir(&s.data_dir).2)).unwrap_or_default()
 }
 
 #[uniffi::export]
 pub fn set_relay_url(raw_url: String) -> Result<String, ReachCoreError> {
-    let lock = CORE_STATE
-        .get()
-        .ok_or_else(|| core_err("init_android_core must be called before set_relay_url"))?;
-    let guard = lock.lock().map_err(|_| core_err("core state lock poisoned"))?;
-    let mut store = RelaySettingsStore::load(guard.data_dir.join("relay.json"))?;
-    let arg = (!raw_url.trim().is_empty()).then_some(raw_url.as_str());
-    let saved = store.set_custom_url(arg)?;
-    let _ = build_core_info(&guard);
-    Ok(saved.unwrap_or_default())
+    with_core_state(|guard| {
+        let mut store = RelaySettingsStore::load(guard.data_dir.join("relay.json"))?;
+        let arg = (!raw_url.trim().is_empty()).then_some(raw_url.as_str());
+        let saved = store.set_custom_url(arg)?;
+        let _ = build_core_info(guard);
+        Ok(saved.unwrap_or_default())
+    })
 }
 
 #[uniffi::export]
 pub fn parse_ticket_code(raw: String) -> Result<ParsedTicketInfo, ReachCoreError> {
-    let trimmed = raw.trim();
-    if trimmed.starts_with("reachpair1:") {
-        let pt = PairingTicket::decode(trimmed)?;
-        return Ok(ParsedTicketInfo {
-            kind: "pair".into(),
-            host_name: pt.ticket.host_name,
-            short_id: short_id(&pt.ticket.endpoint_id),
-            endpoint_id: pt.ticket.endpoint_id,
-            has_relay: pt.ticket.relay_url.is_some(),
-            pin: pt.pin,
-        });
-    }
-    let t = ConnectionTicket::decode(trimmed)?;
+    let (t, pin, is_pair) = decode_ticket_inner(&raw)?;
     Ok(ParsedTicketInfo {
-        kind: "connect".into(),
+        kind: if is_pair { "pair".into() } else { "connect".into() },
         host_name: t.host_name,
         short_id: short_id(&t.endpoint_id),
         endpoint_id: t.endpoint_id,
         has_relay: t.relay_url.is_some(),
-        pin: String::new(),
+        pin,
+    })
+}
+
+#[uniffi::export]
+pub fn compute_android_display_target(
+    width_px: u32,
+    height_px: u32,
+    density_dpi: u32,
+    refresh_hz: f32,
+) -> AndroidDisplayTarget {
+    let width = (width_px & !1).clamp(640, 7680);
+    let height = (height_px & !1).clamp(480, 4320);
+    let raw_permille = (density_dpi.max(120) as f32 / 160.0) * 1000.0;
+    let snapped_steps = ((raw_permille / 250.0).round() as u32).clamp(4, 12);
+    let scale_permille = snapped_steps * 250;
+    let refresh_mhz = (refresh_hz.clamp(30.0, 240.0) * 1000.0).round() as u32;
+    AndroidDisplayTarget { width, height, scale_permille, refresh_mhz }
+}
+
+#[uniffi::export]
+pub fn list_saved_hosts() -> Vec<SavedHostInfo> {
+    with_core_state(|state| {
+        let store = SavedHostStore::load(state.data_dir.join("saved_hosts.json"))?;
+        let mut list: Vec<SavedHost> = store.hosts().to_vec();
+        list.sort_by(|a, b| {
+            b.last_connected_unix
+                .cmp(&a.last_connected_unix)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        Ok(list.iter().map(saved_host_to_info).collect())
+    })
+    .unwrap_or_default()
+}
+
+#[uniffi::export]
+pub fn save_host_from_ticket(ticket_code: String) -> Result<SavedHostInfo, ReachCoreError> {
+    let (ticket, _pin, _is_pair) = decode_ticket_inner(&ticket_code)?;
+    with_core_state(|state| {
+        let mut store = SavedHostStore::load(state.data_dir.join("saved_hosts.json"))?;
+        let trusted = TrustedPeerStore::load(state.data_dir.join("trusted_hosts.json"))
+            .map(|t| t.is_trusted(&ticket.endpoint_id))
+            .unwrap_or(false);
+        let entry = store.upsert_from_ticket(ticket, trusted)?;
+        let _ = build_core_info(state);
+        Ok(saved_host_to_info(&entry))
+    })
+}
+
+#[uniffi::export]
+pub fn update_host_settings(
+    endpoint_id: String,
+    codec_pref: String,
+    max_bitrate_mbps: u32,
+    presentation_mode: String,
+    audio_enabled: bool,
+    live_resize: bool,
+) -> Result<SavedHostInfo, ReachCoreError> {
+    with_core_state(|state| {
+        let mut store = SavedHostStore::load(state.data_dir.join("saved_hosts.json"))?;
+        let settings = PerHostSettings {
+            codec: str_to_codec_pref(&codec_pref),
+            max_bitrate_mbps: max_bitrate_mbps.clamp(5, 120),
+            presentation: str_to_presentation(&presentation_mode),
+            audio_enabled,
+            live_resize,
+        };
+        if !store.update_settings(&endpoint_id, settings)? {
+            return Err(core_err(format!("saved host {} not found", short_id(&endpoint_id))));
+        }
+        let updated = store
+            .get(&endpoint_id)
+            .ok_or_else(|| core_err("saved host vanished after update"))?;
+        Ok(saved_host_to_info(updated))
+    })
+}
+
+#[uniffi::export]
+pub fn remove_saved_host(endpoint_id: String) -> Result<bool, ReachCoreError> {
+    with_core_state(|state| {
+        let mut saved = SavedHostStore::load(state.data_dir.join("saved_hosts.json"))?;
+        let removed_saved = saved.remove(&endpoint_id)?;
+        if let Ok(mut trusted) = TrustedPeerStore::load(state.data_dir.join("trusted_hosts.json")) {
+            let _ = trusted.revoke(&endpoint_id);
+        }
+        let _ = build_core_info(state);
+        Ok(removed_saved)
+    })
+}
+
+#[uniffi::export]
+pub fn pair_with_host(
+    ticket_code: String,
+    pin: String,
+) -> Result<PairOutcomeInfo, ReachCoreError> {
+    let (ticket, embedded_pin, _is_pair) = decode_ticket_inner(&ticket_code)?;
+    let chosen_pin = if pin.trim().is_empty() {
+        PairingSession::normalize_pin(&embedded_pin)
+    } else {
+        PairingSession::normalize_pin(&pin)
+    };
+    if chosen_pin.is_empty() {
+        return Err(core_err("enter the 6-digit pairing PIN from the host (or scan QR)"));
+    }
+
+    let (data_dir, device_name, secret_key, relay_mode) = with_core_state(|state| {
+        let (rm, _, _) = relay_mode_from_dir(&state.data_dir);
+        Ok((
+            state.data_dir.clone(),
+            state.device_name.clone(),
+            state.secret_key.clone(),
+            rm,
+        ))
+    })?;
+
+    let host_id = ticket.endpoint_id.clone();
+    let fallback_name = ticket.host_name.clone();
+    let ticket_for_connect = ticket.clone();
+    let dev_name_for_msg = device_name.clone();
+    let pin_for_msg = chosen_pin.clone();
+
+    let rt = runtime()?;
+    let (accepted, reply_host, message) = rt.block_on(async move {
+        tokio::time::timeout(Duration::from_secs(16), async move {
+            let ep = Endpoint::builder(presets::N0)
+                .relay_mode(relay_mode)
+                .secret_key(secret_key)
+                .alpns(vec![reach_proto::ALPN.to_vec()])
+                .bind()
+                .await?;
+            let _ = tokio::time::timeout(Duration::from_secs(3), ep.online()).await;
+
+            let target = endpoint_addr_from_ticket(&ticket_for_connect)?;
+            let conn = ep.connect(target, reach_proto::ALPN).await?;
+            let (mut send_stream, mut recv_stream) = conn.open_bi().await?;
+            let mut wire = Vec::new();
+            encode_frame(
+                &ClientMsg::PairRequest {
+                    pin: pin_for_msg,
+                    device_name: dev_name_for_msg,
+                },
+                &mut wire,
+            )?;
+            send_stream.write_all(&wire).await?;
+            let _ = send_stream.finish();
+
+            let mut dec = FrameDecoder::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let Some(n) = recv_stream.read(&mut buf).await? else {
+                    anyhow::bail!("host closed stream before PairResult");
+                };
+                dec.push(&buf[..n]);
+                if let Some(msg) = dec.next::<HostMsg>()? {
+                    ep.close().await;
+                    match msg {
+                        HostMsg::PairResult { accepted, host_name, message } => {
+                            return Ok::<(bool, String, String), anyhow::Error>((
+                                accepted, host_name, message,
+                            ));
+                        }
+                        HostMsg::Error { message } => {
+                            return Ok((false, fallback_name, message));
+                        }
+                        other => anyhow::bail!("unexpected response to PairRequest: {other:?}"),
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("pairing timed out"))?
+    })?;
+
+    if accepted {
+        if let Ok(mut trust) = TrustedPeerStore::load(data_dir.join("trusted_hosts.json")) {
+            let _ = trust.trust_peer(host_id.clone(), reply_host.clone());
+        }
+        if let Ok(mut saved) = SavedHostStore::load(data_dir.join("saved_hosts.json")) {
+            let _ = saved.upsert_from_ticket(ticket, true);
+        }
+        let _ = with_core_state(|s| Ok(build_core_info(s)));
+        tracing::info!("Android paired successfully with {} ({})", reply_host, short_id(&host_id));
+    } else {
+        tracing::warn!("Android pairing rejected by {}: {}", reply_host, message);
+    }
+
+    Ok(PairOutcomeInfo {
+        accepted,
+        host_name: reply_host,
+        endpoint_id: host_id,
+        message,
     })
 }
 
@@ -329,12 +677,7 @@ pub fn probe_host_status(
     ticket_code: String,
     timeout_ms: u32,
 ) -> Result<HostProbeInfo, ReachCoreError> {
-    let trimmed = ticket_code.trim();
-    let ticket = if trimmed.starts_with("reachpair1:") {
-        PairingTicket::decode(trimmed)?.ticket
-    } else {
-        ConnectionTicket::decode(trimmed)?
-    };
+    let (ticket, _pin, _is_pair) = decode_ticket_inner(&ticket_code)?;
 
     let (secret_key, relay_mode, relay_mode_label) = if let Some(lock) = CORE_STATE.get() {
         let guard = lock.lock().map_err(|_| core_err("core state lock poisoned"))?;
@@ -356,18 +699,7 @@ pub fn probe_host_status(
                 .await?;
             let _ = tokio::time::timeout(Duration::from_secs(3), ep.online()).await;
 
-            let id: EndpointId = ticket.endpoint_id.parse()?;
-            let mut t_addrs: Vec<TransportAddr> =
-                ticket.addrs.iter().copied().map(TransportAddr::Ip).collect();
-            if let Some(r) = ticket.relay_url.as_deref().and_then(|s| s.parse::<RelayUrl>().ok()) {
-                t_addrs.push(TransportAddr::Relay(r));
-            }
-            let target = if t_addrs.is_empty() {
-                EndpointAddr::from(id)
-            } else {
-                EndpointAddr::from_parts(id, t_addrs)
-            };
-
+            let target = endpoint_addr_from_ticket(&ticket)?;
             let conn = ep.connect(target, reach_proto::ALPN).await?;
             let (mut send_stream, mut recv_stream) = conn.open_bi().await?;
             let mut wire = Vec::new();
@@ -375,14 +707,14 @@ pub fn probe_host_status(
             encode_frame(&ClientMsg::Goodbye, &mut wire)?;
             send_stream.write_all(&wire).await?;
 
-            // Brief yield so iroh finishes selecting best direct/relay path before reading stats.
             let (path_badge, path_label, rtt_ms) = summarize_conn_path(&conn);
-
             let mut dec = FrameDecoder::new();
             let mut buf = [0u8; 2048];
             let deadline = Instant::now() + Duration::from_secs(3);
             while Instant::now() < deadline {
-                match tokio::time::timeout(Duration::from_millis(500), recv_stream.read(&mut buf)).await {
+                match tokio::time::timeout(Duration::from_millis(500), recv_stream.read(&mut buf))
+                    .await
+                {
                     Ok(Ok(Some(n))) => {
                         dec.push(&buf[..n]);
                         while let Ok(Some(msg)) = dec.next::<HostMsg>() {
@@ -437,6 +769,423 @@ pub fn probe_host_status(
     Ok(res)
 }
 
+#[uniffi::export]
+pub fn start_session(
+    ticket_code: String,
+    width_px: u32,
+    height_px: u32,
+    density_dpi: u32,
+    refresh_hz: f32,
+    supported_codecs: Vec<String>,
+) -> Result<SessionSnapshot, ReachCoreError> {
+    stop_session();
+
+    let (ticket, _pin, _is_pair) = decode_ticket_inner(&ticket_code)?;
+    let (data_dir, secret_key, relay_mode) = with_core_state(|state| {
+        let (rm, _, _) = relay_mode_from_dir(&state.data_dir);
+        Ok((state.data_dir.clone(), state.secret_key.clone(), rm))
+    })?;
+
+    let settings = SavedHostStore::load(data_dir.join("saved_hosts.json"))
+        .ok()
+        .and_then(|s| s.get(&ticket.endpoint_id).map(|h| h.settings.clone()))
+        .unwrap_or_default();
+
+    let mut parsed_codecs = Vec::new();
+    for c in supported_codecs {
+        match c.trim().to_ascii_lowercase().as_str() {
+            "av1" if !parsed_codecs.contains(&Codec::Av1) => parsed_codecs.push(Codec::Av1),
+            "hevc" | "h265" if !parsed_codecs.contains(&Codec::Hevc) => {
+                parsed_codecs.push(Codec::Hevc)
+            }
+            "h264" if !parsed_codecs.contains(&Codec::H264) => parsed_codecs.push(Codec::H264),
+            _ => {}
+        }
+    }
+    if !parsed_codecs.contains(&Codec::H264) {
+        parsed_codecs.push(Codec::H264);
+    }
+    let advertised_codecs = settings.codec.apply_to_supported(&parsed_codecs);
+
+    let target = compute_android_display_target(width_px, height_px, density_dpi, refresh_hz);
+    let init_display = DisplayRequest {
+        width: target.width,
+        height: target.height,
+        scale_permille: target.scale_permille as u16,
+        refresh_mhz: target.refresh_mhz,
+    };
+
+    let initial_snap = SessionSnapshot {
+        state: "connecting".into(),
+        host_name: ticket.host_name.clone(),
+        endpoint_id: ticket.endpoint_id.clone(),
+        status_message: format!("Connecting to {}...", ticket.host_name),
+        requested_width: target.width,
+        requested_height: target.height,
+        requested_scale_permille: target.scale_permille,
+        ..SessionSnapshot::default()
+    };
+
+    let snapshot = Arc::new(Mutex::new(initial_snap.clone()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let last_resize = Arc::new(Mutex::new(Some(init_display)));
+    let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<ClientMsg>();
+
+    {
+        let mut slot = session_slot()
+            .lock()
+            .map_err(|_| core_err("session slot lock poisoned"))?;
+        *slot = Some(ActiveSession {
+            ctrl_tx: ctrl_tx.clone(),
+            stop: stop.clone(),
+            snapshot: snapshot.clone(),
+            live_resize: settings.live_resize,
+            last_resize: last_resize.clone(),
+        });
+    }
+
+    let rt = runtime()?;
+    let snap_bg = snapshot.clone();
+    let stop_bg = stop.clone();
+    let ctrl_bg = ctrl_tx.clone();
+    rt.spawn(async move {
+        if let Err(e) = run_android_session(
+            data_dir,
+            secret_key,
+            relay_mode,
+            ticket,
+            advertised_codecs,
+            settings,
+            init_display,
+            snap_bg.clone(),
+            stop_bg.clone(),
+            ctrl_bg,
+            &mut ctrl_rx,
+        )
+        .await
+        {
+            tracing::warn!("Android session error: {e:#}");
+            if let Ok(mut g) = snap_bg.lock() {
+                if g.state != "auth_required" && g.state != "taken_over" && g.state != "closed" {
+                    g.state = "error".into();
+                    g.status_message = format!("{e:#}");
+                }
+            }
+        }
+    });
+
+    Ok(initial_snap)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_android_session(
+    data_dir: PathBuf,
+    secret_key: SecretKey,
+    relay_mode: RelayMode,
+    ticket: ConnectionTicket,
+    codecs: Vec<Codec>,
+    settings: PerHostSettings,
+    init_display: DisplayRequest,
+    snapshot: Arc<Mutex<SessionSnapshot>>,
+    stop: Arc<AtomicBool>,
+    ctrl_tx: tokio::sync::mpsc::UnboundedSender<ClientMsg>,
+    ctrl_rx: &mut tokio::sync::mpsc::UnboundedReceiver<ClientMsg>,
+) -> anyhow::Result<()> {
+    let ep = Endpoint::builder(presets::N0)
+        .relay_mode(relay_mode)
+        .secret_key(secret_key)
+        .alpns(vec![reach_proto::ALPN.to_vec()])
+        .bind()
+        .await?;
+    let _ = tokio::time::timeout(Duration::from_secs(3), ep.online()).await;
+
+    let target = endpoint_addr_from_ticket(&ticket)?;
+    let conn = tokio::time::timeout(Duration::from_secs(12), ep.connect(target, reach_proto::ALPN))
+        .await??;
+    let (mut send_stream, mut recv_stream) = conn.open_bi().await?;
+
+    let mut wire = Vec::new();
+    encode_frame(
+        &ClientMsg::Hello {
+            version: PROTOCOL_VERSION,
+            caps: ClientCaps {
+                codecs,
+                max_width: 7680,
+                max_height: 4320,
+                cursor_forwarding: false,
+                relative_mouse: false,
+            },
+            display: init_display,
+        },
+        &mut wire,
+    )?;
+    encode_frame(
+        &ClientMsg::SetStreamPrefs {
+            max_bitrate_mbps: settings.max_bitrate_mbps,
+            live_resize: settings.live_resize,
+        },
+        &mut wire,
+    )?;
+    send_stream.write_all(&wire).await?;
+
+    let epoch = Instant::now();
+    let mut rtt_us: u64 = 0;
+    let mut dec_ctrl = FrameDecoder::new();
+    let mut ctrl_buf = [0u8; 8192];
+    let mut reasm = Reassembler::new();
+    let mut last_lost = 0u64;
+    let mut rx_frames_window = 0u32;
+
+    let mut ping_tick = tokio::time::interval(Duration::from_secs(1));
+    let mut stats_tick = tokio::time::interval(Duration::from_secs(1));
+
+    while !stop.load(Ordering::Relaxed) {
+        tokio::select! {
+            _ = ping_tick.tick() => {
+                let _ = ctrl_tx.send(ClientMsg::Ping {
+                    client_ts_us: epoch.elapsed().as_micros() as u64,
+                });
+            }
+            _ = stats_tick.tick() => {
+                let (path_badge, path_label, path_rtt) = summarize_conn_path(&conn);
+                let stats = reasm.stats();
+                let measured_rtt = if rtt_us > 0 { rtt_us as f64 / 1e3 } else { path_rtt };
+                if let Ok(mut g) = snapshot.lock() {
+                    g.path_badge = path_badge.clone();
+                    g.path_label = path_label.clone();
+                    g.rtt_ms = measured_rtt;
+                    g.rx_fps = rx_frames_window;
+                    g.fec_recovered = stats.frames_recovered;
+                    g.fec_lost = stats.frames_lost;
+                    reach_log::set_section(
+                        "Android Active Session",
+                        format!(
+                            "Host: {} | State: {} | Path: {} ({}) | Stream: {} {}x{}@{}Hz | Req: {}x{}@{}% | RxFPS: {} | RTT: {:.1}ms | FEC rec={} lost={}",
+                            g.host_name,
+                            g.state,
+                            path_badge,
+                            path_label,
+                            g.stream_codec,
+                            g.stream_width,
+                            g.stream_height,
+                            g.stream_refresh_hz,
+                            g.requested_width,
+                            g.requested_height,
+                            g.requested_scale_permille / 10,
+                            rx_frames_window,
+                            measured_rtt,
+                            stats.frames_recovered,
+                            stats.frames_lost,
+                        ),
+                    );
+                }
+                rx_frames_window = 0;
+            }
+            msg = ctrl_rx.recv() => {
+                if let Some(m) = msg {
+                    wire.clear();
+                    if encode_frame(&m, &mut wire).is_ok() {
+                        if send_stream.write_all(&wire).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            r = recv_stream.read(&mut ctrl_buf) => {
+                match r {
+                    Ok(Some(n)) => {
+                        dec_ctrl.push(&ctrl_buf[..n]);
+                        while let Ok(Some(msg)) = dec_ctrl.next::<HostMsg>() {
+                            match msg {
+                                HostMsg::Welcome { host_name, .. } => {
+                                    if let Ok(mut saved) = SavedHostStore::load(data_dir.join("saved_hosts.json")) {
+                                        let _ = saved.upsert_from_ticket(ticket.clone(), true);
+                                        saved.mark_connected(&ticket.endpoint_id);
+                                    }
+                                    if let Ok(mut g) = snapshot.lock() {
+                                        g.state = "streaming".into();
+                                        g.host_name = host_name;
+                                        g.status_message = "Connected (dynamic resize active)".into();
+                                    }
+                                }
+                                HostMsg::StreamStart { codec, width, height, refresh_mhz, .. } => {
+                                    let c_label = match codec {
+                                        Codec::Av1 => "AV1",
+                                        Codec::Hevc => "HEVC",
+                                        Codec::H264 => "H.264",
+                                    };
+                                    if let Ok(mut g) = snapshot.lock() {
+                                        g.state = "streaming".into();
+                                        g.stream_codec = c_label.into();
+                                        g.stream_width = width;
+                                        g.stream_height = height;
+                                        g.stream_refresh_hz = refresh_mhz / 1000;
+                                    }
+                                }
+                                HostMsg::ResizeFrozen(frozen) => {
+                                    if let Ok(mut g) = snapshot.lock() {
+                                        g.resize_frozen = frozen;
+                                    }
+                                }
+                                HostMsg::Pong { client_ts_us, .. } => {
+                                    rtt_us = (epoch.elapsed().as_micros() as u64).saturating_sub(client_ts_us);
+                                }
+                                HostMsg::AuthRequired { host_name, pairing_open, message } => {
+                                    if let Ok(mut g) = snapshot.lock() {
+                                        g.state = "auth_required".into();
+                                        g.host_name = host_name;
+                                        g.pairing_open = pairing_open;
+                                        g.status_message = message;
+                                    }
+                                    stop.store(true, Ordering::Relaxed);
+                                }
+                                HostMsg::TakenOver => {
+                                    if let Ok(mut g) = snapshot.lock() {
+                                        g.state = "taken_over".into();
+                                        g.status_message = "Session taken over by another device".into();
+                                    }
+                                    stop.store(true, Ordering::Relaxed);
+                                }
+                                HostMsg::Error { message } => {
+                                    if let Ok(mut g) = snapshot.lock() {
+                                        g.state = "error".into();
+                                        g.status_message = message;
+                                    }
+                                    stop.store(true, Ordering::Relaxed);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Ok(mut g) = snapshot.lock() {
+                            if g.state == "streaming" || g.state == "connecting" {
+                                g.state = "closed".into();
+                                g.status_message = "Host closed the session".into();
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            d = conn.read_datagram() => {
+                match d {
+                    Ok(bytes) => {
+                        if datagram::kind_of(&bytes) == Ok(DatagramKind::Video) {
+                            if reasm.push(&bytes).is_some() {
+                                rx_frames_window = rx_frames_window.saturating_add(1);
+                            }
+                            let stats = reasm.stats();
+                            if stats.frames_lost > last_lost {
+                                last_lost = stats.frames_lost;
+                                let _ = ctrl_tx.send(ClientMsg::RequestKeyframe);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if !stop.load(Ordering::Relaxed) {
+                            if let Ok(mut g) = snapshot.lock() {
+                                if g.state != "auth_required" && g.state != "taken_over" {
+                                    g.state = "closed".into();
+                                    g.status_message = format!("Disconnected: {e}");
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    ep.close().await;
+    Ok(())
+}
+
+#[uniffi::export]
+pub fn request_display_resize(
+    width_px: u32,
+    height_px: u32,
+    density_dpi: u32,
+    refresh_hz: f32,
+) -> bool {
+    let target = compute_android_display_target(width_px, height_px, density_dpi, refresh_hz);
+    let req = DisplayRequest {
+        width: target.width,
+        height: target.height,
+        scale_permille: target.scale_permille as u16,
+        refresh_mhz: target.refresh_mhz,
+    };
+    let Ok(slot) = session_slot().lock() else {
+        return false;
+    };
+    let Some(active) = slot.as_ref() else {
+        return false;
+    };
+    if !active.live_resize || active.stop.load(Ordering::Relaxed) {
+        return false;
+    }
+    if let Ok(mut last) = active.last_resize.lock() {
+        if *last == Some(req) {
+            return false;
+        }
+        *last = Some(req);
+    }
+    if active.ctrl_tx.send(ClientMsg::Resize(req)).is_ok() {
+        if let Ok(mut snap) = active.snapshot.lock() {
+            snap.requested_width = req.width;
+            snap.requested_height = req.height;
+            snap.requested_scale_permille = req.scale_permille as u32;
+        }
+        tracing::info!(
+            "Android viewport resize -> {}x{} @ {}% ({}Hz)",
+            req.width,
+            req.height,
+            req.scale_permille / 10,
+            req.refresh_mhz / 1000
+        );
+        return true;
+    }
+    false
+}
+
+#[uniffi::export]
+pub fn force_display_resize() {
+    if let Ok(slot) = session_slot().lock() {
+        if let Some(active) = slot.as_ref() {
+            let _ = active.ctrl_tx.send(ClientMsg::ForceResize);
+            tracing::info!("Android sent ClientMsg::ForceResize");
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn get_session_snapshot() -> SessionSnapshot {
+    if let Ok(slot) = session_slot().lock() {
+        if let Some(active) = slot.as_ref() {
+            if let Ok(snap) = active.snapshot.lock() {
+                return snap.clone();
+            }
+        }
+    }
+    SessionSnapshot::default()
+}
+
+#[uniffi::export]
+pub fn stop_session() {
+    if let Ok(mut slot) = session_slot().lock() {
+        if let Some(active) = slot.take() {
+            let _ = active.ctrl_tx.send(ClientMsg::ReleaseAll);
+            let _ = active.ctrl_tx.send(ClientMsg::Goodbye);
+            active.stop.store(true, Ordering::Relaxed);
+            if let Ok(mut snap) = active.snapshot.lock() {
+                snap.state = "closed".into();
+                snap.status_message = "Disconnected".into();
+            }
+        }
+    }
+}
+
 fn summarize_conn_path(conn: &iroh::endpoint::Connection) -> (String, String, f64) {
     let paths = conn.paths();
     let chosen = paths.iter().find(|p| p.is_selected()).or_else(|| paths.iter().next());
@@ -446,7 +1195,9 @@ fn summarize_conn_path(conn: &iroh::endpoint::Connection) -> (String, String, f6
     let rtt_ms = p.rtt().as_secs_f64() * 1e3;
     match p.remote_addr() {
         TransportAddr::Ip(sa) => ("DIRECT".into(), format!("Direct ({sa}, {rtt_ms:.1}ms)"), rtt_ms),
-        TransportAddr::Relay(url) => ("RELAY".into(), format!("Relayed ({url}, {rtt_ms:.1}ms)"), rtt_ms),
+        TransportAddr::Relay(url) => {
+            ("RELAY".into(), format!("Relayed ({url}, {rtt_ms:.1}ms)"), rtt_ms)
+        }
         _ => ("UNKNOWN".into(), format!("Unknown ({rtt_ms:.1}ms)"), rtt_ms),
     }
 }
@@ -521,5 +1272,68 @@ mod tests {
         assert_eq!(get_relay_url(), "");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_hosts_crud_and_settings_persist() {
+        let _g = TEST_LOCK.lock().unwrap();
+        let dir = unique_temp_dir("saved");
+        let _ = init_android_core(dir.display().to_string(), "Galaxy Tab S9".into()).unwrap();
+
+        let key = SecretKey::generate();
+        let ticket = ConnectionTicket {
+            endpoint_id: key.public().to_string(),
+            host_name: "RYZEN-MINI".into(),
+            addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 88)), 55000)],
+            relay_url: None,
+        };
+        let saved = save_host_from_ticket(ticket.encode().unwrap()).unwrap();
+        assert_eq!(saved.name, "RYZEN-MINI");
+        assert_eq!(list_saved_hosts().len(), 1);
+
+        let updated = update_host_settings(
+            saved.endpoint_id.clone(),
+            "av1".into(),
+            55,
+            "smooth".into(),
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(updated.codec_pref, "av1");
+        assert_eq!(updated.max_bitrate_mbps, 55);
+        assert_eq!(updated.presentation_mode, "smooth");
+        assert!(!updated.audio_enabled);
+        assert!(!updated.live_resize);
+
+        assert!(remove_saved_host(saved.endpoint_id).unwrap());
+        assert!(list_saved_hosts().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compute_android_display_target_handles_rotation_split_and_dpi() {
+        let land = compute_android_display_target(2560, 1600, 320, 120.0);
+        assert_eq!(
+            (land.width, land.height, land.scale_permille, land.refresh_mhz),
+            (2560, 1600, 2000, 120_000)
+        );
+
+        let port = compute_android_display_target(1600, 2560, 240, 60.0);
+        assert_eq!(
+            (port.width, port.height, port.scale_permille, port.refresh_mhz),
+            (1600, 2560, 1500, 60_000)
+        );
+
+        // Odd split-screen dimensions round down to even; tiny freeform windows clamp to 640x480.
+        let split = compute_android_display_target(1279, 1599, 280, 60.0);
+        assert_eq!((split.width, split.height, split.scale_permille), (1278, 1598, 1750));
+
+        let tiny = compute_android_display_target(400, 300, 160, 10.0);
+        assert_eq!(
+            (tiny.width, tiny.height, tiny.scale_permille, tiny.refresh_mhz),
+            (640, 480, 1000, 30_000)
+        );
     }
 }

@@ -8,6 +8,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -18,11 +19,18 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Computer
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -33,6 +41,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -40,6 +49,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -52,16 +62,20 @@ import java.io.File
 import uniffi.reach_android.CoreInfo
 import uniffi.reach_android.DiscoveredHostInfo
 import uniffi.reach_android.HostProbeInfo
-import uniffi.reach_android.ParsedTicketInfo
+import uniffi.reach_android.SavedHostInfo
 import uniffi.reach_android.buildDiagnosticReport
+import uniffi.reach_android.computeAndroidDisplayTarget
 import uniffi.reach_android.discoverLanHosts
 import uniffi.reach_android.initAndroidCore
+import uniffi.reach_android.listSavedHosts
 import uniffi.reach_android.logInfo
-import uniffi.reach_android.parseTicketCode
 import uniffi.reach_android.probeHostStatus
 import uniffi.reach_android.recentLogLines
+import uniffi.reach_android.removeSavedHost
+import uniffi.reach_android.saveHostFromTicket
 import uniffi.reach_android.setDiagnosticSection
 import uniffi.reach_android.setRelayUrl
+import uniffi.reach_android.updateHostSettings
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -78,37 +92,58 @@ class MainActivity : ComponentActivity() {
                 ),
             ) {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    ReachAndroidScreen()
+                    ReachAndroidApp()
                 }
             }
         }
     }
 }
 
+private enum class LauncherTab {
+    Hosts,
+    Settings,
+    Diagnostics,
+}
+
+@Suppress("DEPRECATION")
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ReachAndroidScreen() {
+fun ReachAndroidApp() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
+    var selectedTab by remember { mutableStateOf(LauncherTab.Hosts) }
     var coreInfo by remember { mutableStateOf<CoreInfo?>(null) }
     var deviceProbe by remember { mutableStateOf<AndroidDeviceProbe?>(null) }
     var statusBanner by remember { mutableStateOf("Initializing Rust core...") }
     var lastShareFile by remember { mutableStateOf<File?>(null) }
 
+    var savedHosts by remember { mutableStateOf<List<SavedHostInfo>>(emptyList()) }
     var lanScanning by remember { mutableStateOf(false) }
     var lanHosts by remember { mutableStateOf<List<DiscoveredHostInfo>>(emptyList()) }
-
-    var ticketInput by remember { mutableStateOf("") }
-    var parsedTicket by remember { mutableStateOf<ParsedTicketInfo?>(null) }
-    var probeBusy by remember { mutableStateOf(false) }
-    var probeResult by remember { mutableStateOf<HostProbeInfo?>(null) }
-    var probeError by remember { mutableStateOf<String?>(null) }
+    var hostProbeResults by remember { mutableStateOf<Map<String, HostProbeInfo>>(emptyMap()) }
 
     var relayInput by remember { mutableStateOf("") }
     var logLines by remember { mutableStateOf<List<String>>(emptyList()) }
 
-    fun refreshLogs() {
+    var showQrScanner by remember { mutableStateOf(false) }
+    var pairDialogCode by remember { mutableStateOf<String?>(null) }
+    var editingHost by remember { mutableStateOf<SavedHostInfo?>(null) }
+    var activeSession by remember { mutableStateOf<Pair<String, String>?>(null) }
+
+    var previewW by remember { mutableIntStateOf(0) }
+    var previewH by remember { mutableIntStateOf(0) }
+    val densityDpi = context.resources.displayMetrics.densityDpi
+    val refreshHz = remember(context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            context.display?.mode?.refreshRate ?: 60f
+        } else {
+            60f
+        }
+    }
+
+    fun refreshStateFromRust() {
+        savedHosts = listSavedHosts()
         logLines = recentLogLines(25u)
     }
 
@@ -119,42 +154,128 @@ fun ReachAndroidScreen() {
             val probe = AndroidDiagnostics.probeDevice(context)
             setDiagnosticSection("Android Device & MediaCodec", probe.formatDiagnosticSection())
             logInfo("Android diagnostics ready (${probe.displaySummary})")
+            val hosts = listSavedHosts()
             coreInfo = info
             relayInput = info.customRelayUrl
             deviceProbe = probe
+            savedHosts = hosts
             logLines = recentLogLines(25u)
-            statusBanner = "Rust core online (${info.shortId}) — ready for 4.2 streaming UI"
+            statusBanner = "Online (${info.shortId}) • ${hosts.size} saved host(s)"
         }
     }
 
-    fun launchProbe(code: String) {
-        val trimmed = code.trim()
-        if (trimmed.isEmpty() || probeBusy) return
-        probeBusy = true
-        probeError = null
-        probeResult = null
-        scope.launch {
-            val res = withContext(Dispatchers.IO) {
-                runCatching { probeHostStatus(trimmed, 8000u) }
+    val supportedCodecs = remember(deviceProbe) {
+        val list = mutableListOf<String>()
+        deviceProbe?.decoders?.forEach { d ->
+            if (d.decoders.isNotEmpty()) {
+                when {
+                    d.mimeLabel.contains("AV1") -> list.add("av1")
+                    d.mimeLabel.contains("HEVC") -> list.add("hevc")
+                    d.mimeLabel.contains("H.264") -> list.add("h264")
+                }
             }
-            res.onSuccess {
-                probeResult = it
-                statusBanner = "Host ${it.hostName} reachable via ${it.pathBadge} (%.1f ms)".format(it.rttMs)
-            }.onFailure {
-                probeError = it.message ?: it.toString()
-                statusBanner = "Host probe failed: ${probeError}"
-            }
-            refreshLogs()
-            probeBusy = false
         }
+        if (!list.contains("h264")) list.add("h264")
+        list
+    }
+
+    // Active streaming / dynamic display resize screen
+    activeSession?.let { (ticketCode, hostName) ->
+        SessionScreen(
+            ticketCode = ticketCode,
+            hostName = hostName,
+            supportedCodecs = supportedCodecs,
+            onPairRequested = { code ->
+                activeSession = null
+                pairDialogCode = code
+            },
+            onExportFeedback = { msg ->
+                statusBanner = msg
+                refreshStateFromRust()
+            },
+            onDisconnect = {
+                activeSession = null
+                refreshStateFromRust()
+                statusBanner = "Disconnected from $hostName"
+            },
+        )
+        return
+    }
+
+    if (showQrScanner) {
+        QrScannerDialog(
+            onScanned = { scanned ->
+                showQrScanner = false
+                pairDialogCode = scanned
+                statusBanner = "Scanned host QR code"
+            },
+            onDismiss = { showQrScanner = false },
+        )
+    }
+
+    pairDialogCode?.let { initial ->
+        PairHostDialog(
+            initialCode = initial,
+            onOpenQr = {
+                pairDialogCode = null
+                showQrScanner = true
+            },
+            onPaired = { out ->
+                pairDialogCode = null
+                refreshStateFromRust()
+                statusBanner = "Paired with ${out.hostName}"
+            },
+            onSavedOnly = {
+                refreshStateFromRust()
+            },
+            onDismiss = { pairDialogCode = null },
+        )
+    }
+
+    editingHost?.let { host ->
+        HostSettingsDialog(
+            host = host,
+            onSave = { codec, bitrate, pres, audio, liveResize ->
+                scope.launch {
+                    withContext(Dispatchers.IO) {
+                        updateHostSettings(
+                            host.endpointId,
+                            codec,
+                            bitrate.toUInt(),
+                            pres,
+                            audio,
+                            liveResize,
+                        )
+                    }
+                    editingHost = null
+                    refreshStateFromRust()
+                    statusBanner = "Updated settings for ${host.name}"
+                }
+            },
+            onForget = {
+                scope.launch {
+                    withContext(Dispatchers.IO) {
+                        removeSavedHost(host.endpointId)
+                    }
+                    editingHost = null
+                    refreshStateFromRust()
+                    statusBanner = "Removed ${host.name}"
+                }
+            },
+            onDismiss = { editingHost = null },
+        )
     }
 
     Scaffold(
+        modifier = Modifier.onSizeChanged { sz ->
+            previewW = sz.width
+            previewH = sz.height
+        },
         topBar = {
             TopAppBar(
                 title = {
                     Column {
-                        Text("Reach (Android)", fontWeight = FontWeight.Bold)
+                        Text("Reach", fontWeight = FontWeight.Bold)
                         Text(
                             text = statusBanner,
                             style = MaterialTheme.typography.bodySmall,
@@ -167,8 +288,7 @@ fun ReachAndroidScreen() {
                         onClick = {
                             scope.launch {
                                 val out = withContext(Dispatchers.IO) {
-                                    val report = buildDiagnosticReport()
-                                    LogExporter.exportReport(context, report)
+                                    LogExporter.exportReport(context, buildDiagnosticReport())
                                 }
                                 out.onSuccess { exported ->
                                     lastShareFile = exported.shareFile
@@ -176,7 +296,7 @@ fun ReachAndroidScreen() {
                                 }.onFailure { err ->
                                     statusBanner = "Log export failed: ${err.message}"
                                 }
-                                refreshLogs()
+                                refreshStateFromRust()
                             }
                         },
                         modifier = Modifier.padding(end = 6.dp),
@@ -194,239 +314,388 @@ fun ReachAndroidScreen() {
                 },
             )
         },
+        bottomBar = {
+            NavigationBar {
+                NavigationBarItem(
+                    selected = selectedTab == LauncherTab.Hosts,
+                    onClick = { selectedTab = LauncherTab.Hosts },
+                    icon = { Icon(Icons.Default.Computer, contentDescription = "Hosts") },
+                    label = { Text("Hosts") },
+                )
+                NavigationBarItem(
+                    selected = selectedTab == LauncherTab.Settings,
+                    onClick = { selectedTab = LauncherTab.Settings },
+                    icon = { Icon(Icons.Default.Settings, contentDescription = "Settings") },
+                    label = { Text("Settings") },
+                )
+                NavigationBarItem(
+                    selected = selectedTab == LauncherTab.Diagnostics,
+                    onClick = { selectedTab = LauncherTab.Diagnostics },
+                    icon = { Icon(Icons.Default.Build, contentDescription = "Diagnostics") },
+                    label = { Text("Diagnostics") },
+                )
+            }
+        },
     ) { padding ->
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(padding)
-                .verticalScroll(rememberScrollState())
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+                .padding(padding),
         ) {
-            // Card 1: Core Identity & Relay Settings
-            SectionCard("1. Rust Core & Device Identity (cargo-ndk + UniFFI)") {
-                val info = coreInfo
-                if (info == null) {
-                    Text("Loading libreach_android.so...")
-                } else {
-                    Text("Device: ${info.deviceName}", fontWeight = FontWeight.SemiBold)
-                    Text("Endpoint ID: ${info.shortId} (v${info.version}, sha ${info.gitSha})")
-                    SelectionContainer {
-                        Text(
-                            info.endpointId,
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Text("Relay: ${info.relayModeLabel}")
-                    Spacer(Modifier.height(8.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        OutlinedTextField(
-                            value = relayInput,
-                            onValueChange = { relayInput = it },
-                            label = { Text("Custom Relay URL (blank = n0 default)") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Button(onClick = {
-                            scope.launch {
-                                val res = withContext(Dispatchers.IO) {
-                                    runCatching { setRelayUrl(relayInput) }
+            when (selectedTab) {
+                LauncherTab.Hosts -> HostsTab(
+                    savedHosts = savedHosts,
+                    lanScanning = lanScanning,
+                    lanHosts = lanHosts,
+                    hostProbeResults = hostProbeResults,
+                    onScanQr = { showQrScanner = true },
+                    onAddOrPair = { pairDialogCode = "" },
+                    onScanLan = {
+                        lanScanning = true
+                        scope.launch {
+                            val hosts = withContext(Dispatchers.IO) {
+                                val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                                val mlock = wifi?.createMulticastLock("reach-lan-scan")?.apply {
+                                    setReferenceCounted(false)
+                                    acquire()
                                 }
-                                res.onSuccess { saved ->
-                                    relayInput = saved
-                                    val refreshed = withContext(Dispatchers.IO) {
-                                        initAndroidCore(context.filesDir.absolutePath, "${Build.MANUFACTURER} ${Build.MODEL}")
-                                    }
-                                    coreInfo = refreshed
-                                    statusBanner = if (saved.isEmpty()) "Reset to n0 Public Relays" else "Saved custom relay: $saved"
-                                }.onFailure { err ->
-                                    statusBanner = "Invalid relay URL: ${err.message}"
+                                try {
+                                    discoverLanHosts(2500u)
+                                } finally {
+                                    mlock?.let { if (it.isHeld) it.release() }
                                 }
-                                refreshLogs()
                             }
-                        }) {
-                            Text("Save")
+                            lanHosts = hosts
+                            lanScanning = false
+                            statusBanner = "LAN scan found ${hosts.size} host(s)"
+                            refreshStateFromRust()
+                        }
+                    },
+                    onConnect = { code, name ->
+                        activeSession = code to name
+                    },
+                    onPairCode = { code -> pairDialogCode = code },
+                    onSaveTicket = { code ->
+                        scope.launch {
+                            withContext(Dispatchers.IO) { runCatching { saveHostFromTicket(code) } }
+                                .onSuccess {
+                                    refreshStateFromRust()
+                                    statusBanner = "Saved ${it.name}"
+                                }
+                        }
+                    },
+                    onEditHost = { editingHost = it },
+                    onProbeHost = { epId, code ->
+                        scope.launch {
+                            statusBanner = "Probing host over QUIC..."
+                            val res = withContext(Dispatchers.IO) {
+                                runCatching { probeHostStatus(code, 7000u) }
+                            }
+                            res.onSuccess { pr ->
+                                hostProbeResults = hostProbeResults + (epId to pr)
+                                statusBanner = "${pr.hostName}: ${pr.pathBadge} (%.1f ms)".format(pr.rttMs)
+                            }.onFailure { err ->
+                                statusBanner = "Probe failed: ${err.message}"
+                            }
+                            refreshStateFromRust()
+                        }
+                    },
+                )
+
+                LauncherTab.Settings -> SettingsTab(
+                    coreInfo = coreInfo,
+                    relayInput = relayInput,
+                    onRelayInputChange = { relayInput = it },
+                    onSaveRelay = {
+                        scope.launch {
+                            val res = withContext(Dispatchers.IO) {
+                                runCatching { setRelayUrl(relayInput) }
+                            }
+                            res.onSuccess { saved ->
+                                relayInput = saved
+                                coreInfo = withContext(Dispatchers.IO) {
+                                    initAndroidCore(
+                                        context.filesDir.absolutePath,
+                                        "${Build.MANUFACTURER} ${Build.MODEL}",
+                                    )
+                                }
+                                statusBanner = if (saved.isEmpty()) "Reset to n0 Public Relays" else "Saved custom relay: $saved"
+                            }.onFailure { err ->
+                                statusBanner = "Invalid relay URL: ${err.message}"
+                            }
+                            refreshStateFromRust()
+                        }
+                    },
+                    previewW = previewW,
+                    previewH = previewH,
+                    densityDpi = densityDpi,
+                    refreshHz = refreshHz,
+                )
+
+                LauncherTab.Diagnostics -> DiagnosticsTab(
+                    deviceProbe = deviceProbe,
+                    logLines = logLines,
+                    onRefreshLogs = { refreshStateFromRust() },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HostsTab(
+    savedHosts: List<SavedHostInfo>,
+    lanScanning: Boolean,
+    lanHosts: List<DiscoveredHostInfo>,
+    hostProbeResults: Map<String, HostProbeInfo>,
+    onScanQr: () -> Unit,
+    onAddOrPair: () -> Unit,
+    onScanLan: () -> Unit,
+    onConnect: (String, String) -> Unit,
+    onPairCode: (String) -> Unit,
+    onSaveTicket: (String) -> Unit,
+    onEditHost: (SavedHostInfo) -> Unit,
+    onProbeHost: (String, String) -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Button(onClick = onScanQr, modifier = Modifier.weight(1f)) {
+                Text("Scan QR")
+            }
+            OutlinedButton(onClick = onAddOrPair, modifier = Modifier.weight(1f)) {
+                Text("Pair / Code")
+            }
+            OutlinedButton(enabled = !lanScanning, onClick = onScanLan, modifier = Modifier.weight(1f)) {
+                Text(if (lanScanning) "Scanning..." else "Scan LAN")
+            }
+        }
+
+        SectionCard("Saved Hosts (${savedHosts.size})") {
+            if (savedHosts.isEmpty()) {
+                Text(
+                    "No saved hosts yet. Tap 'Scan QR' to scan Windows Reach.exe's pairing QR, or tap 'Scan LAN'.",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                savedHosts.forEach { host ->
+                    val lanMatch = lanHosts.find { it.endpointId == host.endpointId }
+                    val probe = hostProbeResults[host.endpointId]
+                    val liveTicket = lanMatch?.ticketCode ?: host.ticketCode
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp),
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(host.name, fontWeight = FontWeight.Bold)
+                                    val pairTag = if (host.paired) "Paired" else "Not paired"
+                                    val lanTag = if (lanMatch != null) " • LAN (${lanMatch.sourceIp})" else ""
+                                    Text(
+                                        "${host.shortId} • $pairTag$lanTag",
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                    Text(
+                                        "${host.codecPref.uppercase()} • ${host.maxBitrateMbps} Mbps • ${if (host.presentationMode == "smooth") "Smooth" else "Low-Lat"} • Resize=${if (host.liveResize) "On" else "Off"}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    probe?.let { p ->
+                                        Text(
+                                            "${p.pathBadge} (%.1f ms) • Busy=${p.busyWithPeer}".format(p.rttMs),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = Color(0xFF4CD97B),
+                                        )
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(onClick = { onConnect(liveTicket, host.name) }) {
+                                    Text("Connect")
+                                }
+                                OutlinedButton(onClick = { onEditHost(host) }) {
+                                    Text("Settings")
+                                }
+                                OutlinedButton(onClick = { onProbeHost(host.endpointId, liveTicket) }) {
+                                    Text("Probe")
+                                }
+                                if (!host.paired) {
+                                    OutlinedButton(onClick = { onPairCode(liveTicket) }) {
+                                        Text("Pair")
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
+        }
 
-            // Card 2: LAN Discovery & Live Host Probe
-            SectionCard("2. LAN Discovery & Live QUIC Host Probe") {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Button(
-                        enabled = !lanScanning,
-                        onClick = {
-                            lanScanning = true
-                            scope.launch {
-                                val hosts = withContext(Dispatchers.IO) {
-                                    val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-                                    val mlock = wifi?.createMulticastLock("reach-lan-scan")?.apply {
-                                        setReferenceCounted(false)
-                                        acquire()
-                                    }
-                                    try {
-                                        discoverLanHosts(2500u)
-                                    } finally {
-                                        mlock?.let { if (it.isHeld) it.release() }
-                                    }
-                                }
-                                lanHosts = hosts
-                                lanScanning = false
-                                statusBanner = "LAN scan found ${hosts.size} host(s)"
-                                refreshLogs()
-                            }
-                        },
-                    ) {
-                        Text(if (lanScanning) "Scanning LAN..." else "Scan LAN (2.5s)")
-                    }
-                    Text(
-                        "${lanHosts.size} host(s) on subnet",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-
+        if (lanHosts.isNotEmpty()) {
+            SectionCard("Nearby LAN Hosts (${lanHosts.size})") {
                 lanHosts.forEach { host ->
                     Card(
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(top = 8.dp),
+                            .padding(vertical = 4.dp),
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(12.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(host.hostName, fontWeight = FontWeight.Bold)
-                                Text(
-                                    "${host.shortId} • ${host.sourceIp} (${host.addrCount} addr)",
-                                    style = MaterialTheme.typography.bodySmall,
-                                )
-                            }
-                            Button(
-                                enabled = !probeBusy,
-                                onClick = {
-                                    ticketInput = host.ticketCode
-                                    launchProbe(host.ticketCode)
-                                },
-                            ) {
-                                Text("Probe")
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Text("${host.hostName} (${host.shortId})", fontWeight = FontWeight.Bold)
+                            Text("LAN IP: ${host.sourceIp} (${host.addrCount} addr)", style = MaterialTheme.typography.bodySmall)
+                            Spacer(Modifier.height(6.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(onClick = { onConnect(host.ticketCode, host.hostName) }) {
+                                    Text("Connect")
+                                }
+                                OutlinedButton(onClick = { onPairCode(host.ticketCode) }) {
+                                    Text("Pair")
+                                }
+                                OutlinedButton(onClick = { onSaveTicket(host.ticketCode) }) {
+                                    Text("Save")
+                                }
                             }
                         }
                     }
                 }
-
-                Spacer(Modifier.height(10.dp))
-                OutlinedTextField(
-                    value = ticketInput,
-                    onValueChange = { ticketInput = it },
-                    label = { Text("Paste reach1:... or reachpair1:... code") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = {
-                        runCatching { parseTicketCode(ticketInput) }
-                            .onSuccess { parsed ->
-                                parsedTicket = parsed
-                                probeError = null
-                                statusBanner = "Valid ${parsed.kind} ticket for ${parsed.hostName}"
-                            }
-                            .onFailure { err ->
-                                parsedTicket = null
-                                probeError = err.message
-                                statusBanner = "Invalid ticket: ${err.message}"
-                            }
-                    }) {
-                        Text("Validate Code")
-                    }
-                    Button(
-                        enabled = !probeBusy && ticketInput.isNotBlank(),
-                        onClick = { launchProbe(ticketInput) },
-                    ) {
-                        Text(if (probeBusy) "Probing..." else "Probe Host Over QUIC")
-                    }
-                }
-
-                parsedTicket?.let { p ->
-                    Text(
-                        "Parsed: kind=${p.kind} host=${p.hostName} (${p.shortId}) relay=${p.hasRelay}" +
-                            if (p.pin.isNotEmpty()) " pin=${p.pin}" else "",
-                        modifier = Modifier.padding(top = 8.dp),
-                        color = MaterialTheme.colorScheme.secondary,
-                    )
-                }
-                probeResult?.let { pr ->
-                    Text(
-                        "PROBE OK: ${pr.hostName} | Path: ${pr.pathBadge} (${pr.pathLabel}) | " +
-                            "Paired=${pr.paired} | Busy=${pr.busyWithPeer}",
-                        modifier = Modifier.padding(top = 8.dp),
-                        color = Color(0xFF4CD97B),
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-                probeError?.let { err ->
-                    Text(
-                        "Error: $err",
-                        modifier = Modifier.padding(top = 8.dp),
-                        color = Color(0xFFFF7A7A),
-                    )
-                }
             }
+        }
+    }
+}
 
-            // Card 3: Tablet Hardware & MediaCodec Diagnostics
-            SectionCard("3. Hardware Video Decoders (MediaCodec)") {
-                val probe = deviceProbe
-                if (probe == null) {
-                    Text("Probing MediaCodec...")
-                } else {
-                    Text("${probe.deviceTitle} • ${probe.osSummary}", fontWeight = FontWeight.SemiBold)
-                    Text("Display: ${probe.displaySummary}")
-                    Spacer(Modifier.height(6.dp))
-                    probe.decoders.forEach { dec ->
-                        val decList = if (dec.decoders.isEmpty()) "none (SW)" else dec.decoders.joinToString(", ")
-                        Text(
-                            "${dec.mimeLabel}: $decList\n  low_latency=${dec.lowLatencySupported} • ${dec.maxSummary}",
-                            fontSize = 12.sp,
-                            fontFamily = FontFamily.Monospace,
-                            modifier = Modifier.padding(vertical = 2.dp),
-                        )
-                    }
-                }
-            }
-
-            // Card 4: Recent Logs
-            SectionCard("4. Rust Core Log Tail (${logLines.size} lines)") {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End,
-                ) {
-                    OutlinedButton(onClick = { refreshLogs() }) {
-                        Text("Refresh Logs")
-                    }
-                }
+@Composable
+private fun SettingsTab(
+    coreInfo: CoreInfo?,
+    relayInput: String,
+    onRelayInputChange: (String) -> Unit,
+    onSaveRelay: () -> Unit,
+    previewW: Int,
+    previewH: Int,
+    densityDpi: Int,
+    refreshHz: Float,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        SectionCard("Device Identity & Relay") {
+            if (coreInfo == null) {
+                Text("Loading Rust core...")
+            } else {
+                Text("Device: ${coreInfo.deviceName}", fontWeight = FontWeight.SemiBold)
+                Text("Endpoint ID: ${coreInfo.shortId} (v${coreInfo.version}, sha ${coreInfo.gitSha})")
                 SelectionContainer {
                     Text(
-                        text = if (logLines.isEmpty()) "(no log lines yet)" else logLines.joinToString("\n"),
+                        coreInfo.endpointId,
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace,
-                        lineHeight = 14.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
+                Text("Paired: ${coreInfo.trustedHostCount} | Saved: ${coreInfo.savedHostCount}")
+                Text("Relay: ${coreInfo.relayModeLabel}")
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedTextField(
+                        value = relayInput,
+                        onValueChange = onRelayInputChange,
+                        label = { Text("Custom Relay URL (blank = n0 default)") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Button(onClick = onSaveRelay) { Text("Save") }
+                }
+            }
+        }
+
+        SectionCard("Dynamic Display & DPI Preview") {
+            val target = remember(previewW, previewH, densityDpi, refreshHz) {
+                if (previewW > 0 && previewH > 0) {
+                    computeAndroidDisplayTarget(previewW.toUInt(), previewH.toUInt(), densityDpi.toUInt(), refreshHz)
+                } else {
+                    null
+                }
+            }
+            Text("Rotate, split-screen, or resize this window to verify automatic Windows virtual display scaling:")
+            Spacer(Modifier.height(6.dp))
+            if (target != null) {
+                Text(
+                    text = "Window: ${previewW}x${previewH} px @ $densityDpi dpi (%.1f Hz)\nTarget Windows Mode: ${target.width}x${target.height} @ ${target.scalePermille / 10u}% (${target.refreshMhz / 1000u} Hz)".format(refreshHz),
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.secondary,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiagnosticsTab(
+    deviceProbe: AndroidDeviceProbe?,
+    logLines: List<String>,
+    onRefreshLogs: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        SectionCard("Hardware Video Decoders (MediaCodec)") {
+            if (deviceProbe == null) {
+                Text("Probing MediaCodec...")
+            } else {
+                Text("${deviceProbe.deviceTitle} • ${deviceProbe.osSummary}", fontWeight = FontWeight.SemiBold)
+                Text("Display: ${deviceProbe.displaySummary}")
+                Spacer(Modifier.height(6.dp))
+                deviceProbe.decoders.forEach { dec ->
+                    val decList = if (dec.decoders.isEmpty()) "none (SW)" else dec.decoders.joinToString(", ")
+                    Text(
+                        "${dec.mimeLabel}: $decList\n  low_latency=${dec.lowLatencySupported} • ${dec.maxSummary}",
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace,
+                        modifier = Modifier.padding(vertical = 2.dp),
+                    )
+                }
+            }
+        }
+
+        SectionCard("Rust Core Log Tail (${logLines.size} lines)") {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                OutlinedButton(onClick = onRefreshLogs) { Text("Refresh Logs") }
+            }
+            SelectionContainer {
+                Text(
+                    text = if (logLines.isEmpty()) "(no log lines yet)" else logLines.joinToString("\n"),
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    lineHeight = 14.sp,
+                )
             }
         }
     }

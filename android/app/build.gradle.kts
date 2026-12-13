@@ -12,8 +12,8 @@ android {
         applicationId = "dev.reach.android"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0-alpha.9"
+        versionCode = 2
+        versionName = "0.1.0-alpha.10"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -62,5 +62,10 @@ dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    implementation("androidx.camera:camera-core:1.4.1")
+    implementation("androidx.camera:camera-camera2:1.4.1")
+    implementation("androidx.camera:camera-lifecycle:1.4.1")
+    implementation("androidx.camera:camera-view:1.4.1")
+    implementation("com.google.zxing:core:3.5.3")
     implementation("net.java.dev.jna:jna:5.15.0@aar")
 }
