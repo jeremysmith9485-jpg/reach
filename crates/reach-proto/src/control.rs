@@ -82,6 +82,8 @@ pub enum ClientMsg {
     RequestKeyframe,
     Ping { client_ts_us: u64 },
     Goodbye,
+    /// Request one-time pairing using the 6-digit PIN shown on the host (or scanned via QR).
+    PairRequest { pin: String, device_name: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,6 +102,10 @@ pub enum HostMsg {
     /// Another client took over this host.
     TakenOver,
     Error { message: String },
+    /// Peer's EndpointId is not yet in the host's trusted store; client must pair first.
+    AuthRequired { host_name: String, pairing_open: bool, message: String },
+    /// Result of a `ClientMsg::PairRequest`.
+    PairResult { accepted: bool, host_name: String, message: String },
 }
 
 #[derive(Debug)]
@@ -217,5 +223,42 @@ mod tests {
         let mut dec = FrameDecoder::new();
         dec.push(&((MAX_FRAME_LEN as u32) + 1).to_le_bytes());
         assert!(matches!(dec.next::<HostMsg>(), Err(FrameError::TooLarge(_))));
+    }
+
+    #[test]
+    fn pairing_messages_roundtrip() {
+        let cmsg = ClientMsg::PairRequest {
+            pin: "482917".into(),
+            device_name: "cachyos-desktop".into(),
+        };
+        let mut wire = Vec::new();
+        encode_frame(&cmsg, &mut wire).unwrap();
+        let mut dec = FrameDecoder::new();
+        dec.push(&wire);
+        assert_eq!(dec.next::<ClientMsg>().unwrap(), Some(cmsg));
+
+        let hmsgs = vec![
+            HostMsg::AuthRequired {
+                host_name: "DESKTOP-RYZEN".into(),
+                pairing_open: true,
+                message: "Enter 6-digit pairing PIN shown on host.".into(),
+            },
+            HostMsg::PairResult {
+                accepted: true,
+                host_name: "DESKTOP-RYZEN".into(),
+                message: "Paired cleanly.".into(),
+            },
+        ];
+        wire.clear();
+        for m in &hmsgs {
+            encode_frame(m, &mut wire).unwrap();
+        }
+        let mut hdec = FrameDecoder::new();
+        hdec.push(&wire);
+        let mut out = Vec::new();
+        while let Some(m) = hdec.next::<HostMsg>().unwrap() {
+            out.push(m);
+        }
+        assert_eq!(out, hmsgs);
     }
 }

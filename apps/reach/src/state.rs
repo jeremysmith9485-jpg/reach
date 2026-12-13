@@ -144,6 +144,24 @@ impl Default for HostSettings {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ActivePairingUi {
+    pub pin_display: String,
+    pub pairing_code: String,
+    pub expires_at_unix: u64,
+    pub qr_size: usize,
+    pub qr_modules: Vec<bool>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuthPromptState {
+    pub ticket: reach_net::ticket::ConnectionTicket,
+    pub host_name: String,
+    pub pairing_open: bool,
+    pub message: String,
+    pub prefilled_pin: String,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct SharedState {
     pub status_badge: String,
@@ -154,6 +172,14 @@ pub struct SharedState {
     pub host_audio_stats: String,
     pub host_resize_frozen: bool,
     pub host_fullscreen_app: Option<String>,
+
+    pub device_id: String,
+    pub device_name: String,
+    pub trusted_peers: Vec<reach_net::trust::TrustedPeer>,
+    pub trusted_hosts: Vec<reach_net::trust::TrustedPeer>,
+    pub active_pairing: Option<ActivePairingUi>,
+    pub auth_prompt: Option<AuthPromptState>,
+    pub pairing_feedback: Option<(bool, String)>,
 
     pub streaming_client: bool,
     pub viewer_open: bool,
@@ -180,8 +206,24 @@ pub struct SharedState {
 pub type SharedHandle = Arc<Mutex<SharedState>>;
 
 pub fn new_shared() -> SharedHandle {
+    let device_id = crate::identity::device_endpoint_id(false);
+    let device_name = crate::identity::device_name();
+    let trusted_peers = reach_net::trust::TrustedPeerStore::load(
+        crate::identity::trusted_peers_path(false),
+    )
+    .map(|s| s.peers().to_vec())
+    .unwrap_or_default();
+    let trusted_hosts =
+        reach_net::trust::TrustedPeerStore::load(crate::identity::trusted_hosts_path())
+            .map(|s| s.peers().to_vec())
+            .unwrap_or_default();
+
     Arc::new(Mutex::new(SharedState {
         status_badge: "Idle".to_string(),
+        device_id,
+        device_name,
+        trusted_peers,
+        trusted_hosts,
         ..Default::default()
     }))
 }

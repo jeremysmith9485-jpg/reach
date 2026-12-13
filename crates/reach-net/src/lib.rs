@@ -5,7 +5,11 @@
 //! * [`ticket`] – human-copyable `reach1:...` connection codes carrying EndpointId + addresses.
 //! * [`discovery`] – lightweight UDP LAN auto-discovery on port 49872.
 
+//! * [`abr`] – adaptive bitrate + FEC parity scaling + built-in network impairment simulator.
+//! * [`trust`] – persistent trusted device store, one-time PIN pairing sessions, and `reachpair1:` QR tickets.
+
 pub mod abr;
 pub mod discovery;
 pub mod fec;
 pub mod ticket;
+pub mod trust;

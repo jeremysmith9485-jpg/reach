@@ -185,9 +185,11 @@ impl WinViewerController {
                 };
                 if let Err(e) = rt.block_on(run_viewer_client(
                     ticket,
+                    is_local_loopback,
                     mute_initial,
                     rx,
                     stop_bg,
+                    closed_bg.clone(),
                     vs_bg.clone(),
                     shared_bg.clone(),
                     ctx_bg.clone(),
@@ -589,9 +591,11 @@ fn fit_aspect(bounds: egui::Rect, sw: f32, sh: f32) -> egui::Rect {
 
 async fn run_viewer_client(
     ticket: ConnectionTicket,
+    is_local_loopback: bool,
     mute_initial: bool,
     from_ui: mpsc::Receiver<ToNet>,
     stop: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
     vs: Arc<Mutex<ViewerShared>>,
     shared: SharedHandle,
     egui_ctx: egui::Context,
@@ -599,13 +603,17 @@ async fn run_viewer_client(
     let codecs = supported_client_codecs();
     tracing::info!("Windows viewer advertising codecs: {codecs:?}");
 
+    let client_key =
+        crate::identity::client_secret_key_for_target(&ticket.endpoint_id, is_local_loopback);
     let ep = Endpoint::builder(presets::N0)
+        .secret_key(client_key)
         .alpns(vec![reach_proto::ALPN.to_vec()])
         .bind()
         .await
         .context("bind viewer iroh endpoint")?;
     let _ = tokio::time::timeout(Duration::from_secs(3), ep.online()).await;
 
+    let ticket_for_auth = ticket.clone();
     let id: EndpointId = ticket.endpoint_id.parse().context("parse host endpoint_id")?;
     let mut t_addrs: Vec<TransportAddr> = ticket.addrs.into_iter().map(TransportAddr::Ip).collect();
     if let Some(r) = ticket.relay_url.and_then(|s| s.parse::<RelayUrl>().ok()) {
@@ -892,6 +900,33 @@ async fn run_viewer_client(
                                 }
                                 HostMsg::TakenOver => {
                                     stop.store(true, Ordering::Relaxed);
+                                }
+                                HostMsg::AuthRequired { host_name, pairing_open, message } => {
+                                    tracing::info!("host requires pairing: {message}");
+                                    if let Ok(mut sg) = shared.lock() {
+                                        sg.auth_prompt = Some(crate::state::AuthPromptState {
+                                            ticket: ticket_for_auth.clone(),
+                                            host_name,
+                                            pairing_open,
+                                            message: message.clone(),
+                                            prefilled_pin: String::new(),
+                                        });
+                                        sg.client_status_line = format!("Pairing required: {message}");
+                                    }
+                                    closed.store(true, Ordering::Relaxed);
+                                    stop.store(true, Ordering::Relaxed);
+                                    egui_ctx.request_repaint();
+                                }
+                                HostMsg::Error { message } => {
+                                    if let Ok(mut g) = vs.lock() {
+                                        g.error = Some(message.clone());
+                                        g.stats_line = format!("Host error: {message}");
+                                    }
+                                    if let Ok(mut sg) = shared.lock() {
+                                        sg.client_status_line = format!("Host error: {message}");
+                                    }
+                                    stop.store(true, Ordering::Relaxed);
+                                    egui_ctx.request_repaint();
                                 }
                                 _ => {}
                             }

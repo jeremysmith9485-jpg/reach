@@ -395,13 +395,16 @@ async fn run_net_client(
     }
     tracing::info!("Linux client advertising codecs: {codecs:?}");
 
+    let client_key = crate::identity::client_secret_key_for_target(&ticket.endpoint_id, false);
     let ep = Endpoint::builder(presets::N0)
+        .secret_key(client_key)
         .alpns(vec![reach_proto::ALPN.to_vec()])
         .bind()
         .await
         .context("bind client iroh endpoint")?;
     let _ = tokio::time::timeout(Duration::from_secs(3), ep.online()).await;
 
+    let ticket_for_auth = ticket.clone();
     let id: EndpointId = ticket.endpoint_id.parse().context("parse host endpoint_id")?;
     let mut t_addrs: Vec<TransportAddr> = ticket.addrs.into_iter().map(TransportAddr::Ip).collect();
     if let Some(r) = ticket.relay_url.and_then(|s| s.parse::<RelayUrl>().ok()) {
@@ -604,6 +607,28 @@ async fn run_net_client(
                                 }
                                 HostMsg::TakenOver => {
                                     let _ = to_wl.send(NetToWayland::Closed("taken over by another device".into()));
+                                    wake_up(&mut wake);
+                                    stop.store(true, Ordering::Relaxed);
+                                }
+                                HostMsg::AuthRequired { host_name, pairing_open, message } => {
+                                    tracing::info!("host requires pairing: {message}");
+                                    if let Ok(mut g) = shared.lock() {
+                                        g.auth_prompt = Some(crate::state::AuthPromptState {
+                                            ticket: ticket_for_auth.clone(),
+                                            host_name,
+                                            pairing_open,
+                                            message: message.clone(),
+                                            prefilled_pin: String::new(),
+                                        });
+                                        g.client_status_line = format!("Pairing required: {message}");
+                                    }
+                                    egui_ctx.request_repaint();
+                                    let _ = to_wl.send(NetToWayland::Closed(format!("Pairing required: {message}")));
+                                    wake_up(&mut wake);
+                                    stop.store(true, Ordering::Relaxed);
+                                }
+                                HostMsg::Error { message } => {
+                                    let _ = to_wl.send(NetToWayland::Closed(message));
                                     wake_up(&mut wake);
                                     stop.store(true, Ordering::Relaxed);
                                 }

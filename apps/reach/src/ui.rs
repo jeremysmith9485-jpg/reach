@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use eframe::egui;
 use reach_net::discovery::LanScanner;
 use reach_net::ticket::ConnectionTicket;
+use reach_net::trust::{now_unix_secs, short_id, PairingTicket, TrustedPeerStore};
 
 #[cfg(windows)]
 use crate::state::{CaptureBackend, CodecChoice, NetSimPreset};
@@ -294,10 +295,17 @@ impl ReachApp {
         #[cfg(windows)]
         {
             ui.heading("Host This Windows PC");
-            ui.label("Start hosting here, then pick this PC on your Linux desktop (or paste the Connection Code).");
-            ui.add_space(8.0);
+            ui.label(format!(
+                "This PC: {} ({}) — Start hosting, pair your Linux/Android device once, then connect anytime.",
+                snap.device_name,
+                short_id(&snap.device_id)
+            ));
+            ui.add_space(6.0);
 
             ui.horizontal_wrapped(|ui| {
+                if ui.button("Copy NodeId").clicked() {
+                    self.copy_text(&snap.device_id, "NodeId");
+                }
                 if snap.service_running {
                     ui.colored_label(
                         egui::Color32::from_rgb(70, 200, 110),
@@ -409,6 +417,105 @@ impl ReachApp {
                 });
             }
 
+            if let Some((ok, msg)) = &snap.pairing_feedback {
+                ui.add_space(4.0);
+                let col = if *ok {
+                    egui::Color32::from_rgb(100, 220, 130)
+                } else {
+                    egui::Color32::from_rgb(245, 165, 85)
+                };
+                ui.colored_label(col, msg);
+            }
+
+            ui.add_space(8.0);
+            ui.group(|ui| {
+                ui.strong("Pair New Device (One-Time PIN / QR Code)");
+                if !snap.hosting {
+                    ui.weak("Start Hosting above to generate a 6-digit pairing PIN & QR code. Unpaired devices are automatically rejected.");
+                } else if let Some(pair) = &snap.active_pairing {
+                    let rem = pair.expires_at_unix.saturating_sub(now_unix_secs());
+                    let mins = rem / 60;
+                    let secs = rem % 60;
+                    ui.horizontal(|ui| {
+                        draw_qr_code(ui, pair.qr_size, &pair.qr_modules, 168.0);
+                        ui.vertical(|ui| {
+                            ui.label("Enter this 6-digit PIN on the connecting device (or copy the pairing code):");
+                            ui.label(
+                                egui::RichText::new(&pair.pin_display)
+                                    .size(30.0)
+                                    .monospace()
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(120, 215, 255)),
+                            );
+                            ui.weak(format!("Expires in {mins}m {secs:02}s (single-use, max 5 tries)"));
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("Copy Pairing Code (reachpair1:...)").clicked() {
+                                    self.copy_text(&pair.pairing_code, "Pairing Code");
+                                }
+                                if ui.button("New PIN").clicked() {
+                                    if let Some(hc) = &self.host_ctrl {
+                                        if let Err(e) = hc.start_pairing(&self.shared) {
+                                            self.clipboard_note = Some(format!("Pairing error: {e:#}"));
+                                        }
+                                    }
+                                }
+                                if ui.button("Cancel Pairing").clicked() {
+                                    if let Some(hc) = &self.host_ctrl {
+                                        hc.cancel_pairing(&self.shared);
+                                    }
+                                }
+                            });
+                        });
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        let btn = egui::Button::new("  Pair New Device (PIN / QR)  ")
+                            .fill(egui::Color32::from_rgb(55, 115, 200));
+                        if ui.add(btn).clicked() {
+                            if let Some(hc) = &self.host_ctrl {
+                                if let Err(e) = hc.start_pairing(&self.shared) {
+                                    self.clipboard_note = Some(format!("Pairing error: {e:#}"));
+                                }
+                            }
+                        }
+                        ui.weak("Generates a 5-minute 6-digit PIN + QR code.");
+                    });
+                }
+            });
+
+            ui.add_space(8.0);
+            ui.group(|ui| {
+                ui.strong(format!("Paired & Trusted Devices ({})", snap.trusted_peers.len()));
+                if snap.trusted_peers.is_empty() {
+                    ui.weak("No remote devices paired yet. Unpaired devices are rejected cleanly until paired with a PIN.");
+                } else {
+                    for peer in &snap.trusted_peers {
+                        ui.horizontal(|ui| {
+                            ui.label(format!("• {} ({})", peer.name, short_id(&peer.endpoint_id)));
+                            let revoke_btn = egui::Button::new("Revoke")
+                                .fill(egui::Color32::from_rgb(165, 55, 55));
+                            if ui.add(revoke_btn).clicked() {
+                                let res = if let Some(hc) = &self.host_ctrl {
+                                    hc.revoke_peer(&peer.endpoint_id, &self.shared)
+                                } else {
+                                    crate::win::host::revoke_peer_offline(&peer.endpoint_id, &self.shared)
+                                };
+                                match res {
+                                    Ok(()) => {
+                                        self.clipboard_note =
+                                            Some(format!("Revoked access for {}", peer.name));
+                                    }
+                                    Err(e) => {
+                                        self.clipboard_note = Some(format!("Revoke failed: {e:#}"));
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+
             ui.add_space(10.0);
             ui.group(|ui| {
                 ui.strong("Stream Settings");
@@ -469,10 +576,71 @@ impl ReachApp {
 
     fn ui_connect(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, snap: &crate::state::SharedState) {
         ui.heading("Connect to a Host PC");
+        ui.label(format!(
+            "This Device: {} ({})",
+            snap.device_name,
+            short_id(&snap.device_id)
+        ));
         if !snap.client_status_line.is_empty() {
             ui.monospace(&snap.client_status_line);
         }
+        if let Some((ok, msg)) = &snap.pairing_feedback {
+            let col = if *ok {
+                egui::Color32::from_rgb(100, 220, 130)
+            } else {
+                egui::Color32::from_rgb(245, 165, 85)
+            };
+            ui.colored_label(col, msg);
+        }
         ui.add_space(6.0);
+
+        if let Some(prompt) = &snap.auth_prompt {
+            ui.group(|ui| {
+                ui.colored_label(
+                    egui::Color32::from_rgb(120, 205, 255),
+                    format!(
+                        "Device Pairing Required — {} ({})",
+                        prompt.host_name,
+                        short_id(&prompt.ticket.endpoint_id)
+                    ),
+                );
+                ui.label(&prompt.message);
+                let mut pin_edit = prompt.prefilled_pin.clone();
+                ui.horizontal(|ui| {
+                    ui.label("6-digit PIN:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut pin_edit)
+                            .hint_text("123456")
+                            .desired_width(110.0),
+                    );
+                    if pin_edit != prompt.prefilled_pin {
+                        if let Ok(mut g) = self.shared.lock() {
+                            if let Some(p) = g.auth_prompt.as_mut() {
+                                p.prefilled_pin = pin_edit.clone();
+                            }
+                        }
+                    }
+                    let busy = snap.busy_task.is_some();
+                    let can_pair = !busy && pin_edit.chars().filter(|c| c.is_ascii_digit()).count() == 6;
+                    let pair_btn = egui::Button::new("  Confirm & Pair  ")
+                        .fill(egui::Color32::from_rgb(45, 145, 80));
+                    if ui.add_enabled(can_pair, pair_btn).clicked() {
+                        crate::pairing::spawn_pair_request(
+                            prompt.ticket.clone(),
+                            pin_edit,
+                            self.shared.clone(),
+                            ctx.clone(),
+                        );
+                    }
+                    if ui.button("Cancel").clicked() {
+                        if let Ok(mut g) = self.shared.lock() {
+                            g.auth_prompt = None;
+                        }
+                    }
+                });
+            });
+            ui.add_space(6.0);
+        }
 
         ui.group(|ui| {
             ui.strong("Discovered on Local Network (Auto)");
@@ -485,8 +653,13 @@ impl ReachApp {
             } else {
                 for h in hosts {
                     ui.horizontal(|ui| {
+                        let is_paired = snap
+                            .trusted_hosts
+                            .iter()
+                            .any(|th| th.endpoint_id == h.ticket.endpoint_id);
+                        let paired_tag = if is_paired { " [Paired]" } else { "" };
                         ui.label(format!(
-                            "{} ({})",
+                            "{} ({}){paired_tag}",
                             h.ticket.host_name,
                             h.source_ip.ip()
                         ));
@@ -510,9 +683,25 @@ impl ReachApp {
                                 if btn.clicked() {
                                     self.launch_win_viewer_code(&code, false, &ctx);
                                 }
-                                if ui.button("Copy Code").clicked() {
-                                    self.copy_text(&code, "host code");
-                                }
+                            }
+                        }
+                        if !is_paired && ui.button("Pair (PIN)").clicked() {
+                            if let Ok(mut g) = self.shared.lock() {
+                                g.auth_prompt = Some(crate::state::AuthPromptState {
+                                    ticket: h.ticket.clone(),
+                                    host_name: h.ticket.host_name.clone(),
+                                    pairing_open: true,
+                                    message: format!(
+                                        "Click 'Pair New Device (PIN / QR)' on {} and enter the 6-digit PIN below.",
+                                        h.ticket.host_name
+                                    ),
+                                    prefilled_pin: String::new(),
+                                });
+                            }
+                        }
+                        if let Ok(code) = h.ticket.encode() {
+                            if ui.button("Copy Code").clicked() {
+                                self.copy_text(&code, "host code");
                             }
                         }
                     });
@@ -522,11 +711,11 @@ impl ReachApp {
 
         ui.add_space(8.0);
         ui.group(|ui| {
-            ui.strong("Connect by Connection Code (reach1:...)");
+            ui.strong("Connect or Pair by Code (reach1:... or reachpair1:...)");
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.manual_code)
-                        .hint_text("Paste reach1:... code here")
+                        .hint_text("Paste reach1:... or reachpair1:... code here")
                         .desired_width(420.0),
                 );
                 if ui.button("Paste").clicked() {
@@ -536,29 +725,73 @@ impl ReachApp {
                         }
                     }
                 }
-                #[cfg(target_os = "linux")]
-                {
-                    let can_connect = !snap.streaming_client && !self.manual_code.trim().is_empty();
-                    if ui.add_enabled(can_connect, egui::Button::new("Connect")).clicked() {
-                        match ConnectionTicket::decode(&self.manual_code) {
-                            Ok(ticket) => crate::linux::wayland_window::spawn_window(
-                                self.shared.clone(),
-                                ctx.clone(),
-                                crate::linux::wayland_window::WindowMode::LiveStream { ticket },
-                            ),
-                            Err(e) => self.clipboard_note = Some(format!("Invalid code: {e:#}")),
+                let is_pair_code = self.manual_code.trim().starts_with("reachpair1:");
+                let can_act = !self.manual_code.trim().is_empty() && (is_pair_code || !snap.streaming_client);
+                let action_label = if is_pair_code { "Review Pairing" } else { "Connect" };
+                if ui.add_enabled(can_act, egui::Button::new(action_label)).clicked() {
+                    let trimmed = self.manual_code.trim().to_string();
+                    if is_pair_code {
+                        match PairingTicket::decode(&trimmed) {
+                            Ok(pt) => {
+                                let hname = pt.ticket.host_name.clone();
+                                let hid = short_id(&pt.ticket.endpoint_id);
+                                if let Ok(mut g) = self.shared.lock() {
+                                    g.auth_prompt = Some(crate::state::AuthPromptState {
+                                        ticket: pt.ticket,
+                                        host_name: hname.clone(),
+                                        pairing_open: true,
+                                        message: format!(
+                                            "Confirm pairing with {hname} ({hid})?"
+                                        ),
+                                        prefilled_pin: pt.pin,
+                                    });
+                                }
+                            }
+                            Err(e) => self.clipboard_note = Some(format!("Invalid pairing code: {e:#}")),
+                        }
+                    } else {
+                        #[cfg(target_os = "linux")]
+                        {
+                            match ConnectionTicket::decode(&trimmed) {
+                                Ok(ticket) => crate::linux::wayland_window::spawn_window(
+                                    self.shared.clone(),
+                                    ctx.clone(),
+                                    crate::linux::wayland_window::WindowMode::LiveStream { ticket },
+                                ),
+                                Err(e) => self.clipboard_note = Some(format!("Invalid code: {e:#}")),
+                            }
+                        }
+                        #[cfg(windows)]
+                        {
+                            self.launch_win_viewer_code(&trimmed, false, &ctx);
                         }
                     }
                 }
-                #[cfg(windows)]
-                {
-                    let can_connect = !snap.streaming_client && !self.manual_code.trim().is_empty();
-                    if ui.add_enabled(can_connect, egui::Button::new("Connect")).clicked() {
-                        let code = self.manual_code.clone();
-                        self.launch_win_viewer_code(&code, false, &ctx);
-                    }
-                }
             });
+        });
+
+        ui.add_space(8.0);
+        ui.group(|ui| {
+            ui.strong(format!("Paired Hosts ({})", snap.trusted_hosts.len()));
+            if snap.trusted_hosts.is_empty() {
+                ui.weak("No paired hosts recorded on this device yet.");
+            } else {
+                for th in &snap.trusted_hosts {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("• {} ({})", th.name, short_id(&th.endpoint_id)));
+                        if ui.button("Forget").clicked() {
+                            if let Ok(mut store) =
+                                TrustedPeerStore::load(crate::identity::trusted_hosts_path())
+                            {
+                                let _ = store.revoke(&th.endpoint_id);
+                                if let Ok(mut g) = self.shared.lock() {
+                                    g.trusted_hosts = store.peers().to_vec();
+                                }
+                            }
+                        }
+                    });
+                }
+            }
         });
 
         #[cfg(target_os = "linux")]
@@ -636,6 +869,10 @@ impl ReachApp {
                     if ui.add_enabled(!busy, egui::Button::new("7. Test ABR & FEC Under 2% Loss (6s)")).clicked() {
                         crate::win::diag::spawn_abr_fec_test(self.shared.clone(), ctx.clone());
                     }
+
+                    if ui.add_enabled(!busy, egui::Button::new("8. Test PIN Pairing, Trusted Reconnect & Revoke (5s)")).clicked() {
+                        crate::win::diag::spawn_pairing_test(self.shared.clone(), ctx.clone());
+                    }
                 });
             });
 
@@ -705,6 +942,31 @@ impl ReachApp {
             ui.group(|ui| {
                 ui.monospace(&snap.linux_diag_summary);
             });
+        }
+    }
+}
+
+#[cfg(windows)]
+fn draw_qr_code(ui: &mut egui::Ui, size: usize, modules: &[bool], pixel_size: f32) {
+    if size == 0 || modules.len() != size * size {
+        return;
+    }
+    let (rect, _resp) = ui.allocate_exact_size(egui::vec2(pixel_size, pixel_size), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, egui::Color32::WHITE);
+    let quiet = 2.0_f32;
+    let total = size as f32 + quiet * 2.0;
+    let cell = pixel_size / total;
+    for y in 0..size {
+        for x in 0..size {
+            if modules[y * size + x] {
+                let min = egui::pos2(
+                    rect.min.x + (x as f32 + quiet) * cell,
+                    rect.min.y + (y as f32 + quiet) * cell,
+                );
+                let max = egui::pos2(min.x + cell + 0.35, min.y + cell + 0.35);
+                painter.rect_filled(egui::Rect::from_min_max(min, max), 0.0, egui::Color32::BLACK);
+            }
         }
     }
 }

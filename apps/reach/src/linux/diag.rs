@@ -107,6 +107,21 @@ pub fn probe_vulkan() -> String {
 }
 
 pub fn run_all_probes(shared: &SharedHandle) {
+    let dev_id = crate::identity::device_endpoint_id(false);
+    let dev_name = crate::identity::device_name();
+    let trusted_hosts =
+        reach_net::trust::TrustedPeerStore::load(crate::identity::trusted_hosts_path())
+            .map(|s| s.peers().to_vec())
+            .unwrap_or_default();
+    reach_log::set_section(
+        "Device Identity & Trust",
+        format!(
+            "Device: {dev_name} ({}) | Paired Hosts: {}",
+            reach_net::trust::short_id(&dev_id),
+            trusted_hosts.len()
+        ),
+    );
+
     let wl = probe_wayland();
     reach_log::set_section("Linux Wayland Globals", &wl);
 
@@ -119,6 +134,9 @@ pub fn run_all_probes(shared: &SharedHandle) {
 
     let combined = format!("{wl}\n\n{vk}\n\n{nv_sum}");
     if let Ok(mut g) = shared.lock() {
+        g.device_id = dev_id;
+        g.device_name = dev_name;
+        g.trusted_hosts = trusted_hosts;
         g.linux_diag_summary = combined;
     }
 }

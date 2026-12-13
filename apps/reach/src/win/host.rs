@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -8,11 +7,14 @@ use bytes::Bytes;
 use eframe::egui;
 use hdrhistogram::Histogram;
 use iroh::endpoint::{presets, Connection, QuicTransportConfig};
-use iroh::{Endpoint, SecretKey};
+use iroh::Endpoint;
 use reach_net::abr::{AbrConfig, AbrController, NetImpairment};
 use reach_net::discovery::LanBroadcaster;
 use reach_net::fec::{FrameMeta, Packetizer, PacketizerConfig};
 use reach_net::ticket::ConnectionTicket;
+use reach_net::trust::{
+    now_unix_secs, short_id, PairingSession, PairingTicket, TrustedPeerStore,
+};
 use reach_proto::control::{
     encode_frame, ClientMsg, Codec, DisplayRequest, FrameDecoder, HostMsg, MouseMode,
     MouseModePolicy,
@@ -20,22 +22,56 @@ use reach_proto::control::{
 use reach_proto::datagram::{self, DatagramKind, MouseAbs, MouseRel, VideoFlags};
 use tokio::sync::mpsc;
 
-use crate::state::{HostSettings, SharedHandle};
+use crate::identity;
+use crate::state::{ActivePairingUi, HostSettings, SharedHandle};
 use crate::win::amf::{AmfEncoder, EncoderConfig, Runtime};
 use crate::win::capture::{monitor_rect_for_device, Capturer};
 use crate::win::gpu_priority;
 use crate::win::input::{CursorTracker, InputInjector};
 use crate::win::vdd::{self, SoloGuard};
 
+pub struct HostAuth {
+    pub store: TrustedPeerStore,
+    pub pairing: Option<PairingSession>,
+    pub own_loopback_id: Option<String>,
+    pub host_ticket: Option<ConnectionTicket>,
+    pub active_peer_id: Option<String>,
+    pub active_cancel: Option<Arc<AtomicBool>>,
+    pub active_tx: Option<mpsc::UnboundedSender<HostMsg>>,
+}
+
+pub type HostAuthHandle = Arc<Mutex<HostAuth>>;
+
+impl HostAuth {
+    pub fn new(store: TrustedPeerStore, own_loopback_id: Option<String>) -> Self {
+        Self {
+            store,
+            pairing: None,
+            own_loopback_id,
+            host_ticket: None,
+            active_peer_id: None,
+            active_cancel: None,
+            active_tx: None,
+        }
+    }
+}
+
 pub struct HostController {
     stop: Arc<AtomicBool>,
+    auth: HostAuthHandle,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl HostController {
     pub fn start(shared: SharedHandle, settings: HostSettings, ctx: egui::Context) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        let store = TrustedPeerStore::load(identity::trusted_peers_path(false))
+            .unwrap_or_else(|_| TrustedPeerStore::load(identity::trusted_peers_path(false)).unwrap());
+        let own_loopback = Some(identity::loopback_secret_key().public().to_string());
+        let auth = Arc::new(Mutex::new(HostAuth::new(store, own_loopback)));
+
         let stop_bg = stop.clone();
+        let auth_bg = auth.clone();
         let thread = std::thread::Builder::new()
             .name("reach-win-host".into())
             .spawn(move || {
@@ -46,21 +82,98 @@ impl HostController {
                         return;
                     }
                 };
-                if let Err(e) =
-                    rt.block_on(run_host(shared.clone(), settings, stop_bg, Some(ctx.clone()), false))
-                {
+                if let Err(e) = rt.block_on(run_host(
+                    shared.clone(),
+                    settings,
+                    auth_bg,
+                    stop_bg,
+                    Some(ctx.clone()),
+                    false,
+                )) {
                     tracing::error!("host stopped with error: {e:#}");
                     if let Ok(mut g) = shared.lock() {
                         g.status_badge = format!("Host error: {e}");
                         g.hosting = false;
                         g.host_ticket = None;
                         g.host_peer = None;
+                        g.active_pairing = None;
                     }
                     ctx.request_repaint();
                 }
             })
             .ok();
-        Self { stop, thread }
+        Self { stop, auth, thread }
+    }
+
+    pub fn start_pairing(&self, shared: &SharedHandle) -> Result<()> {
+        let mut a = self.auth.lock().unwrap();
+        let Some(ticket) = a.host_ticket.clone() else {
+            anyhow::bail!("Host endpoint is still starting; wait a moment and try again.");
+        };
+        let sess = PairingSession::new_random(PairingSession::DEFAULT_TTL_SECS);
+        let pt = PairingTicket {
+            ticket,
+            pin: sess.pin.clone(),
+        };
+        let pairing_code = pt.encode()?;
+        let (qr_size, qr_modules) = pt.qr_matrix()?;
+        let ui_info = ActivePairingUi {
+            pin_display: sess.formatted_pin(),
+            pairing_code,
+            expires_at_unix: sess.expires_at_unix,
+            qr_size,
+            qr_modules,
+        };
+        tracing::info!("pairing window opened (PIN expires in {}s)", PairingSession::DEFAULT_TTL_SECS);
+        a.pairing = Some(sess);
+        drop(a);
+
+        if let Ok(mut g) = shared.lock() {
+            g.active_pairing = Some(ui_info);
+            g.pairing_feedback = None;
+        }
+        Ok(())
+    }
+
+    pub fn cancel_pairing(&self, shared: &SharedHandle) {
+        if let Ok(mut a) = self.auth.lock() {
+            a.pairing = None;
+        }
+        if let Ok(mut g) = shared.lock() {
+            g.active_pairing = None;
+        }
+        tracing::info!("pairing window cancelled");
+    }
+
+    pub fn revoke_peer(&self, endpoint_id: &str, shared: &SharedHandle) -> Result<()> {
+        let mut a = self.auth.lock().unwrap();
+        let _ = a.store.revoke(endpoint_id)?;
+        let peers = a.store.peers().to_vec();
+        let kick = a.active_peer_id.as_deref() == Some(endpoint_id);
+        let tx = if kick { a.active_tx.take() } else { None };
+        let cancel = if kick { a.active_cancel.take() } else { None };
+        if kick {
+            a.active_peer_id = None;
+        }
+        drop(a);
+
+        if let Some(tx) = tx {
+            let _ = tx.send(HostMsg::Error {
+                message: "Device access revoked by host.".into(),
+            });
+        }
+        if let Some(cancel) = cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if let Ok(mut g) = shared.lock() {
+            g.trusted_peers = peers;
+            if kick {
+                g.host_peer = None;
+                g.status_badge = "Hosting (waiting for connection)".into();
+            }
+        }
+        tracing::info!("revoked trusted peer {}", short_id(endpoint_id));
+        Ok(())
     }
 
     pub fn stop(&mut self) {
@@ -71,41 +184,25 @@ impl HostController {
     }
 }
 
+pub fn revoke_peer_offline(endpoint_id: &str, shared: &SharedHandle) -> Result<()> {
+    let mut store = TrustedPeerStore::load(identity::trusted_peers_path(false))?;
+    store.revoke(endpoint_id)?;
+    let peers = store.peers().to_vec();
+    if let Ok(mut g) = shared.lock() {
+        g.trusted_peers = peers;
+    }
+    tracing::info!("revoked trusted peer (offline) {}", short_id(endpoint_id));
+    Ok(())
+}
+
 impl Drop for HostController {
     fn drop(&mut self) {
         self.stop();
     }
 }
 
-fn secret_key_path(is_service: bool) -> PathBuf {
-    if is_service {
-        return PathBuf::from(crate::win::service::PROGRAM_DATA_DIR).join("secret.key");
-    }
-    if let Some(base) = std::env::var_os("LOCALAPPDATA") {
-        return PathBuf::from(base).join("Reach").join("secret.key");
-    }
-    std::env::temp_dir().join("reach-secret.key")
-}
-
-fn load_or_create_secret_key(is_service: bool) -> SecretKey {
-    let path = secret_key_path(is_service);
-    if let Ok(bytes) = std::fs::read(&path) {
-        if bytes.len() == 32 {
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(&bytes);
-            return SecretKey::from_bytes(&arr);
-        }
-    }
-    let key = SecretKey::generate();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = std::fs::write(&path, key.to_bytes());
-    key
-}
-
 fn host_computer_name() -> String {
-    std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows-PC".into())
+    identity::device_name()
 }
 
 fn transport_config() -> QuicTransportConfig {
@@ -143,17 +240,21 @@ pub async fn run_headless_host(
     stop: Arc<AtomicBool>,
     is_service: bool,
 ) -> Result<()> {
-    run_host(shared, settings, stop, None, is_service).await
+    let store = TrustedPeerStore::load(identity::trusted_peers_path(is_service))
+        .unwrap_or_else(|_| TrustedPeerStore::load(identity::trusted_peers_path(is_service)).unwrap());
+    let auth = Arc::new(Mutex::new(HostAuth::new(store, None)));
+    run_host(shared, settings, auth, stop, None, is_service).await
 }
 
 async fn run_host(
     shared: SharedHandle,
     settings: HostSettings,
+    auth: HostAuthHandle,
     stop: Arc<AtomicBool>,
     egui_ctx: Option<egui::Context>,
     is_service: bool,
 ) -> Result<()> {
-    let secret = load_or_create_secret_key(is_service);
+    let secret = identity::device_secret_key(is_service);
     let ep = Endpoint::builder(presets::N0)
         .secret_key(secret)
         .alpns(vec![reach_proto::ALPN.to_vec()])
@@ -173,6 +274,10 @@ async fn run_host(
     let ticket_str = ticket.encode()?;
     tracing::info!("hosting started; endpoint_id={}, addrs={:?}", ticket.endpoint_id, ticket.addrs);
 
+    if let Ok(mut a) = auth.lock() {
+        a.host_ticket = Some(ticket.clone());
+    }
+
     if is_service {
         crate::win::service::write_service_status(Some(&ticket_str), "Hosting (waiting for connection)");
     }
@@ -186,13 +291,32 @@ async fn run_host(
     }
     request_repaint(egui_ctx.as_ref());
 
-    let mut active_cancel: Option<Arc<AtomicBool>> = None;
-    let mut active_tx: Option<mpsc::UnboundedSender<HostMsg>> = None;
-
     while !stop.load(Ordering::Relaxed) {
         let incoming = tokio::select! {
             inc = ep.accept() => inc,
-            _ = tokio::time::sleep(Duration::from_millis(200)) => continue,
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                // Clear expired pairing session from UI automatically.
+                let expired = {
+                    let mut a = auth.lock().unwrap();
+                    if let Some(p) = &a.pairing {
+                        if p.is_expired(now_unix_secs()) {
+                            a.pairing = None;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if expired {
+                    if let Ok(mut g) = shared.lock() {
+                        g.active_pairing = None;
+                    }
+                    request_repaint(egui_ctx.as_ref());
+                }
+                continue;
+            }
         };
         let Some(incoming) = incoming else { break };
         let mut accepting = match incoming.accept() {
@@ -217,25 +341,64 @@ async fn run_host(
             }
         };
 
-        // Takeover: stop any active session cleanly.
-        if let Some(tx) = active_tx.take() {
+        let peer_id = conn.remote_id().to_string();
+        let authorized = {
+            let mut a = auth.lock().unwrap();
+            if is_service {
+                if let Ok(fresh) = TrustedPeerStore::load(identity::trusted_peers_path(true)) {
+                    a.store = fresh;
+                }
+            }
+            let is_trusted = a.store.is_trusted(&peer_id);
+            let is_loopback = a.own_loopback_id.as_deref() == Some(peer_id.as_str());
+            if is_trusted {
+                a.store.touch_last_seen(&peer_id);
+            }
+            is_trusted || is_loopback
+        };
+
+        if !authorized {
+            tracing::warn!("unpaired peer attempted connect: {}", short_id(&peer_id));
+            let auth_c = auth.clone();
+            let shared_c = shared.clone();
+            let ctx_c = egui_ctx.clone();
+            tokio::spawn(async move {
+                if let Err(e) = handle_untrusted_peer(conn, auth_c, shared_c, ctx_c).await {
+                    tracing::debug!("untrusted peer closed: {e:#}");
+                }
+            });
+            continue;
+        }
+
+        // Authorized peer: take over any currently active stream cleanly.
+        let (prev_tx, prev_cancel) = {
+            let mut a = auth.lock().unwrap();
+            (a.active_tx.take(), a.active_cancel.take())
+        };
+        if let Some(tx) = prev_tx {
             let _ = tx.send(HostMsg::TakenOver);
         }
-        if let Some(prev) = active_cancel.take() {
+        if let Some(prev) = prev_cancel {
             prev.store(true, Ordering::Relaxed);
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
 
         let sess_stop = Arc::new(AtomicBool::new(false));
-        active_cancel = Some(sess_stop.clone());
         let (msg_tx, msg_rx) = mpsc::unbounded_channel::<HostMsg>();
-        active_tx = Some(msg_tx.clone());
+        {
+            let mut a = auth.lock().unwrap();
+            a.active_peer_id = Some(peer_id);
+            a.active_cancel = Some(sess_stop.clone());
+            a.active_tx = Some(msg_tx.clone());
+        }
 
         let shared_c = shared.clone();
         let settings_c = settings.clone();
         let stop_master = stop.clone();
         let ctx_c = egui_ctx.clone();
         let svc_ticket = ticket_str.clone();
+        let auth_done = auth.clone();
+        let sess_stop_done = sess_stop.clone();
         tokio::spawn(async move {
             if let Err(e) = handle_session(
                 conn,
@@ -252,6 +415,16 @@ async fn run_host(
             {
                 tracing::warn!("session ended with error: {e:#}");
             }
+            if let Ok(mut a) = auth_done.lock() {
+                if a.active_cancel
+                    .as_ref()
+                    .is_some_and(|c| Arc::ptr_eq(c, &sess_stop_done))
+                {
+                    a.active_peer_id = None;
+                    a.active_cancel = None;
+                    a.active_tx = None;
+                }
+            }
             if is_service {
                 crate::win::service::write_service_status(Some(&svc_ticket), "Hosting (waiting for connection)");
             }
@@ -265,7 +438,15 @@ async fn run_host(
         });
     }
 
-    if let Some(prev) = active_cancel.take() {
+    let prev_cancel = {
+        let mut a = auth.lock().unwrap();
+        a.pairing = None;
+        a.host_ticket = None;
+        a.active_peer_id = None;
+        a.active_tx = None;
+        a.active_cancel.take()
+    };
+    if let Some(prev) = prev_cancel {
         prev.store(true, Ordering::Relaxed);
     }
     ep.close().await;
@@ -276,10 +457,154 @@ async fn run_host(
         g.hosting = false;
         g.host_ticket = None;
         g.host_peer = None;
+        g.active_pairing = None;
         g.status_badge = "Idle".into();
     }
     request_repaint(egui_ctx.as_ref());
     tracing::info!("hosting stopped");
+    Ok(())
+}
+
+/// Handle a connection from an unpaired `EndpointId`: process `PairRequest` against the active
+/// one-time PIN or reject `Hello` with `HostMsg::AuthRequired` without disturbing any live stream.
+pub async fn handle_untrusted_peer(
+    conn: Connection,
+    auth: HostAuthHandle,
+    shared: SharedHandle,
+    egui_ctx: Option<egui::Context>,
+) -> Result<()> {
+    let peer_id = conn.remote_id().to_string();
+    let (mut send_stream, mut recv_stream) = tokio::time::timeout(
+        Duration::from_secs(10),
+        conn.accept_bi(),
+    )
+    .await
+    .context("accept_bi untrusted timed out")?
+    .context("accept_bi untrusted")?;
+
+    let mut dec = FrameDecoder::new();
+    let mut buf = [0u8; 4096];
+    let first = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let n = recv_stream
+                .read(&mut buf)
+                .await
+                .context("read untrusted msg")?
+                .context("untrusted peer closed stream")?;
+            dec.push(&buf[..n]);
+            if let Some(m) = dec.next::<ClientMsg>()? {
+                return anyhow::Ok(m);
+            }
+        }
+    })
+    .await
+    .context("untrusted handshake timed out")??;
+
+    let host_name = host_computer_name();
+    let reply = match first {
+        ClientMsg::PairRequest { pin, device_name } => {
+            let mut a = auth.lock().unwrap();
+            let now = now_unix_secs();
+            let result = match a.pairing.as_mut() {
+                None => Err("Pairing is not currently open on the host. Click 'Pair New Device' on the host first."),
+                Some(sess) => sess.verify_and_consume(&pin, now),
+            };
+            match result {
+                Ok(()) => {
+                    a.pairing = None;
+                    let added = a.store.trust_peer(peer_id.clone(), device_name);
+                    let peers = a.store.peers().to_vec();
+                    drop(a);
+                    if let Ok(mut g) = shared.lock() {
+                        g.active_pairing = None;
+                        g.trusted_peers = peers;
+                        match &added {
+                            Ok(p) => {
+                                g.pairing_feedback = Some((
+                                    true,
+                                    format!("Paired new device: {} ({})", p.name, short_id(&p.endpoint_id)),
+                                ));
+                            }
+                            Err(e) => {
+                                g.pairing_feedback =
+                                    Some((false, format!("Failed saving trusted peer: {e}")));
+                            }
+                        }
+                    }
+                    request_repaint(egui_ctx.as_ref());
+                    match added {
+                        Ok(p) => {
+                            tracing::info!("paired device {} ({})", p.name, short_id(&p.endpoint_id));
+                            HostMsg::PairResult {
+                                accepted: true,
+                                host_name,
+                                message: format!("Paired with {}", host_computer_name()),
+                            }
+                        }
+                        Err(e) => HostMsg::PairResult {
+                            accepted: false,
+                            host_name,
+                            message: format!("Host failed storing trusted device: {e}"),
+                        },
+                    }
+                }
+                Err(reason) => {
+                    let locked_or_expired = a
+                        .pairing
+                        .as_ref()
+                        .is_some_and(|s| s.is_expired(now) || s.failed_attempts >= PairingSession::MAX_FAILED_ATTEMPTS);
+                    if locked_or_expired {
+                        a.pairing = None;
+                        drop(a);
+                        if let Ok(mut g) = shared.lock() {
+                            g.active_pairing = None;
+                        }
+                        request_repaint(egui_ctx.as_ref());
+                    }
+                    tracing::warn!("rejected pairing from {}: {reason}", short_id(&peer_id));
+                    HostMsg::PairResult {
+                        accepted: false,
+                        host_name,
+                        message: reason.to_string(),
+                    }
+                }
+            }
+        }
+        ClientMsg::Hello { .. } => {
+            let pairing_open = {
+                let mut a = auth.lock().unwrap();
+                if let Some(s) = &a.pairing {
+                    if s.is_expired(now_unix_secs()) {
+                        a.pairing = None;
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                }
+            };
+            let message = if pairing_open {
+                format!("Device not paired yet. Enter the 6-digit PIN shown on {host_name}.")
+            } else {
+                format!("Device not paired with {host_name}. Click 'Pair New Device' on the host to get a PIN.")
+            };
+            HostMsg::AuthRequired {
+                host_name,
+                pairing_open,
+                message,
+            }
+        }
+        _ => HostMsg::Error {
+            message: "Untrusted device; pair first.".into(),
+        },
+    };
+
+    let mut wire = Vec::new();
+    encode_frame(&reply, &mut wire)?;
+    send_stream.write_all(&wire).await?;
+    let _ = send_stream.finish();
+    tokio::time::sleep(Duration::from_millis(200)).await;
     Ok(())
 }
 
@@ -459,7 +784,7 @@ async fn handle_session(
                 decoder.push(&buf[..n]);
                 while let Ok(Some(msg)) = decoder.next::<ClientMsg>() {
                     match msg {
-                        ClientMsg::Hello { .. } => {}
+                        ClientMsg::Hello { .. } | ClientMsg::PairRequest { .. } => {}
                         ClientMsg::Resize(req) => {
                             *pending_resize.lock().unwrap() = Some((req, Instant::now()));
                         }
