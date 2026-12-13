@@ -4,6 +4,19 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val cargoVersion: String = run {
+    val cargoToml = rootProject.file("../Cargo.toml").readText()
+    Regex("""(?m)^version\s*=\s*"([^"]+)"""").find(cargoToml)?.groupValues?.get(1)
+        ?: error("Could not read workspace.package.version from ../Cargo.toml")
+}
+val cargoVersionCode: Int = run {
+    val parts = cargoVersion.substringBefore("-").split(".").mapNotNull { it.toIntOrNull() }
+    val major = parts.getOrElse(0) { 0 }
+    val minor = parts.getOrElse(1) { 0 }
+    val patch = parts.getOrElse(2) { 0 }
+    major * 10000 + minor * 100 + patch
+}
+
 android {
     namespace = "dev.reach.android"
     compileSdk = 35
@@ -12,8 +25,8 @@ android {
         applicationId = "dev.reach.android"
         minSdk = 29
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.1.0-alpha.12"
+        versionCode = cargoVersionCode
+        versionName = cargoVersion
 
         ndk {
             abiFilters += listOf("arm64-v8a")

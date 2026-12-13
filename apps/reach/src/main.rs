@@ -103,9 +103,10 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    let title = format!("Reach v{}", env!("CARGO_PKG_VERSION"));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Reach")
+            .with_title(title.clone())
             .with_inner_size([860.0, 640.0])
             .with_min_inner_size([620.0, 460.0])
             .with_icon(app_icon()),
@@ -113,7 +114,7 @@ fn main() -> anyhow::Result<()> {
     };
 
     eframe::run_native(
-        "Reach",
+        &title,
         options,
         Box::new(move |_cc| Ok(Box::new(ui::ReachApp::new(shared)))),
     )
