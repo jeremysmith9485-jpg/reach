@@ -14,6 +14,7 @@ use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, TransportAddr};
 use reach_media::audio::{peak_dbfs, AudioOpusDecoder};
 use reach_media::{create_decoder_with_size, supported_client_codecs, BgraFrame};
 use reach_net::fec::Reassembler;
+use reach_net::hosts::PerHostSettings;
 use reach_net::ticket::ConnectionTicket;
 use reach_proto::control::{
     encode_frame, ClientCaps, ClientMsg, Codec, DisplayRequest, FrameDecoder, HostMsg,
@@ -90,6 +91,7 @@ struct UiState {
     show_overlay: bool,
     use_test_card: bool,
     simulate_fullscreen: bool,
+    live_resize: bool,
     target_device: String,
     test_card: Option<TestCardController>,
     tex: Option<egui::TextureHandle>,
@@ -115,6 +117,7 @@ impl WinViewerController {
     pub fn start(
         ticket: ConnectionTicket,
         is_local_loopback: bool,
+        prefs: PerHostSettings,
         target_device: String,
         shared: SharedHandle,
         ctx: egui::Context,
@@ -139,13 +142,14 @@ impl WinViewerController {
             None
         };
 
-        let mute_initial = is_local_loopback;
+        let mute_initial = is_local_loopback || !prefs.audio_enabled;
         let ui_state = Arc::new(Mutex::new(UiState {
             forward_input: !is_local_loopback,
             mute_speakers: mute_initial,
             show_overlay: true,
             use_test_card: is_local_loopback,
             simulate_fullscreen: false,
+            live_resize: prefs.live_resize,
             target_device,
             test_card,
             tex: None,
@@ -186,6 +190,7 @@ impl WinViewerController {
                 if let Err(e) = rt.block_on(run_viewer_client(
                     ticket,
                     is_local_loopback,
+                    prefs,
                     mute_initial,
                     rx,
                     stop_bg,
@@ -411,22 +416,24 @@ impl WinViewerController {
                     let pw = ((avail.width() * ppp).round() as u32 & !1).clamp(640, 7680);
                     let ph = ((avail.height() * ppp).round() as u32 & !1).clamp(480, 4320);
 
-                    if (pw, ph) != u.last_phys {
-                        u.last_phys = (pw, ph);
-                        u.last_resize_at = Some(Instant::now());
-                    }
-                    if let Some(at) = u.last_resize_at {
-                        if at.elapsed() >= Duration::from_millis(250) {
-                            u.last_resize_at = None;
-                            let req = DisplayRequest {
-                                width: pw,
-                                height: ph,
-                                scale_permille: (ppp * 1000.0).round() as u16,
-                                refresh_mhz: 60_000,
-                            };
-                            if u.last_sent_req != Some(req) {
-                                u.last_sent_req = Some(req);
-                                let _ = to_net.send(ToNet::Ctrl(ClientMsg::Resize(req)));
+                    if u.live_resize {
+                        if (pw, ph) != u.last_phys {
+                            u.last_phys = (pw, ph);
+                            u.last_resize_at = Some(Instant::now());
+                        }
+                        if let Some(at) = u.last_resize_at {
+                            if at.elapsed() >= Duration::from_millis(250) {
+                                u.last_resize_at = None;
+                                let req = DisplayRequest {
+                                    width: pw,
+                                    height: ph,
+                                    scale_permille: (ppp * 1000.0).round() as u16,
+                                    refresh_mhz: 60_000,
+                                };
+                                if u.last_sent_req != Some(req) {
+                                    u.last_sent_req = Some(req);
+                                    let _ = to_net.send(ToNet::Ctrl(ClientMsg::Resize(req)));
+                                }
                             }
                         }
                     }
@@ -592,6 +599,7 @@ fn fit_aspect(bounds: egui::Rect, sw: f32, sh: f32) -> egui::Rect {
 async fn run_viewer_client(
     ticket: ConnectionTicket,
     is_local_loopback: bool,
+    prefs: PerHostSettings,
     mute_initial: bool,
     from_ui: mpsc::Receiver<ToNet>,
     stop: Arc<AtomicBool>,
@@ -600,8 +608,8 @@ async fn run_viewer_client(
     shared: SharedHandle,
     egui_ctx: egui::Context,
 ) -> Result<()> {
-    let codecs = supported_client_codecs();
-    tracing::info!("Windows viewer advertising codecs: {codecs:?}");
+    let codecs = prefs.codec.apply_to_supported(&supported_client_codecs());
+    tracing::info!("Windows viewer advertising codecs: {codecs:?} ({})", prefs.presentation.short_tag());
 
     let client_key =
         crate::identity::client_secret_key_for_target(&ticket.endpoint_id, is_local_loopback);
@@ -653,6 +661,13 @@ async fn run_viewer_client(
     };
     let mut wire = Vec::new();
     encode_frame(&hello, &mut wire)?;
+    encode_frame(
+        &ClientMsg::SetStreamPrefs {
+            max_bitrate_mbps: prefs.max_bitrate_mbps,
+            live_resize: prefs.live_resize,
+        },
+        &mut wire,
+    )?;
     send_stream.write_all(&wire).await?;
 
     let epoch = Instant::now();
@@ -811,8 +826,8 @@ async fn run_viewer_client(
                     let apeak = f32::from_bits(apeak_c.swap((-120.0f32).to_bits(), Ordering::Relaxed));
 
                     let line = format!(
-                        "{dec_name} {}x{} | {fps} fps | dec {p50:.2}/{p99:.2}ms | rtt {rtt:.1}ms | audio {apkts} pkt/s ({apeak:.1} dBFS)",
-                        cur_dim.0, cur_dim.1
+                        "{dec_name} {}x{} | {fps} fps | dec {p50:.2}/{p99:.2}ms | rtt {rtt:.1}ms | audio {apkts} pkt/s ({apeak:.1} dBFS) | {}",
+                        cur_dim.0, cur_dim.1, prefs.presentation.short_tag()
                     );
                     reach_log::set_section("Windows Stream Viewer", &line);
                     if let Ok(mut g) = vs_vdec.lock() {
@@ -899,7 +914,18 @@ async fn run_viewer_client(
                                     rtt_us.store(now_us.saturating_sub(client_ts_us), Ordering::Relaxed);
                                 }
                                 HostMsg::TakenOver => {
+                                    tracing::info!("session taken over by another device");
+                                    if let Ok(mut g) = vs.lock() {
+                                        g.error = Some("Session taken over by another device.".into());
+                                        g.stats_line = "Taken over by another device".into();
+                                    }
+                                    if let Ok(mut sg) = shared.lock() {
+                                        sg.client_status_line =
+                                            "Session taken over by another device".into();
+                                    }
                                     stop.store(true, Ordering::Relaxed);
+                                    egui_ctx.request_repaint();
+                                    egui_ctx.request_repaint_of(viewer_viewport_id());
                                 }
                                 HostMsg::AuthRequired { host_name, pairing_open, message } => {
                                     tracing::info!("host requires pairing: {message}");

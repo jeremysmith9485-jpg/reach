@@ -15,6 +15,7 @@ use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, TransportAddr};
 use reach_input::{evdev_to_hid, HID_LEFT_META, HID_RIGHT_META};
 use reach_media::{nvdec, BgraFrame, VideoDecoder};
 use reach_net::fec::Reassembler;
+use reach_net::hosts::{PerHostSettings, PresentationMode};
 use reach_net::ticket::ConnectionTicket;
 use reach_proto::control::{
     encode_frame, ClientCaps, ClientMsg, Codec, DisplayRequest, FrameDecoder, HostMsg,
@@ -85,7 +86,7 @@ const CURSOR_TEST_SIZE: i32 = 32;
 
 pub enum WindowMode {
     OfflineHyprlandTest,
-    LiveStream { ticket: ConnectionTicket },
+    LiveStream { ticket: ConnectionTicket, prefs: PerHostSettings },
 }
 
 enum NetToWayland {
@@ -173,11 +174,24 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         .bind::<wp_tearing_control_manager_v1::WpTearingControlManagerV1, _, _>(&qh, 1..=1, ())
         .ok();
 
+    let want_live_resize = match &mode {
+        WindowMode::OfflineHyprlandTest => true,
+        WindowMode::LiveStream { prefs, .. } => prefs.live_resize,
+    };
+    let presentation_mode = match &mode {
+        WindowMode::OfflineHyprlandTest => PresentationMode::LowestLatency,
+        WindowMode::LiveStream { prefs, .. } => prefs.presentation,
+    };
+
     let fractional = fractional_mgr.as_ref().map(|m| m.get_fractional_scale(&surface, &qh, ()));
     let viewport = viewporter.as_ref().map(|v| v.get_viewport(&surface, &qh, ()));
     if let Some(m) = &tearing_mgr {
         let t = m.get_tearing_control(&surface, &qh, ());
-        t.set_presentation_hint(wp_tearing_control_v1::PresentationHint::Async);
+        let hint = match presentation_mode {
+            PresentationMode::LowestLatency => wp_tearing_control_v1::PresentationHint::Async,
+            PresentationMode::Smooth => wp_tearing_control_v1::PresentationHint::Vsync,
+        };
+        t.set_presentation_hint(hint);
     }
     window.commit();
 
@@ -194,7 +208,7 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
 
     let (is_live, to_net_tx, net_thread) = match mode {
         WindowMode::OfflineHyprlandTest => (false, None, None),
-        WindowMode::LiveStream { ticket } => {
+        WindowMode::LiveStream { ticket, prefs } => {
             let (tx, rx) = mpsc::channel::<WaylandToNet>();
             let stop_c = stop_flag.clone();
             let shared_c = shared.clone();
@@ -210,9 +224,16 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
                             return;
                         }
                     };
-                    if let Err(e) =
-                        rt.block_on(run_net_client(ticket, to_wl_tx.clone(), rx, wake_c, stop_c, shared_c, ctx_c))
-                    {
+                    if let Err(e) = rt.block_on(run_net_client(
+                        ticket,
+                        prefs,
+                        to_wl_tx.clone(),
+                        rx,
+                        wake_c,
+                        stop_c,
+                        shared_c,
+                        ctx_c,
+                    )) {
                         let _ = to_wl_tx.send(NetToWayland::Closed(format!("{e:#}")));
                     }
                 })?;
@@ -252,6 +273,7 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         pointer_lock_wanted: false,
         enter_serial: 0,
         is_live,
+        live_resize: want_live_resize,
         to_net: to_net_tx,
         held_ctrl: false,
         held_alt: false,
@@ -298,7 +320,7 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         }
 
         // Send debounced live resize after drag stops (250ms).
-        if app.is_live && app.configured {
+        if app.is_live && app.live_resize && app.configured {
             if let Some(at) = app.last_size_change {
                 if at.elapsed() >= Duration::from_millis(250) {
                     app.last_size_change = None;
@@ -372,6 +394,7 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
 
 async fn run_net_client(
     ticket: ConnectionTicket,
+    prefs: PerHostSettings,
     to_wl: mpsc::Sender<NetToWayland>,
     from_wl: mpsc::Receiver<WaylandToNet>,
     mut wake: UnixStream,
@@ -384,16 +407,17 @@ async fn run_net_client(
     };
 
     let nv = nvdec::probe();
-    let mut codecs = Vec::new();
+    let mut supported = Vec::new();
     for c in [Codec::Av1, Codec::Hevc, Codec::H264] {
         if nv.supports(c) {
-            codecs.push(c);
+            supported.push(c);
         }
     }
-    if !codecs.contains(&Codec::H264) {
-        codecs.push(Codec::H264);
+    if !supported.contains(&Codec::H264) {
+        supported.push(Codec::H264);
     }
-    tracing::info!("Linux client advertising codecs: {codecs:?}");
+    let codecs = prefs.codec.apply_to_supported(&supported);
+    tracing::info!("Linux client advertising codecs: {codecs:?} ({})", prefs.presentation.short_tag());
 
     let client_key = crate::identity::client_secret_key_for_target(&ticket.endpoint_id, false);
     let ep = Endpoint::builder(presets::N0)
@@ -439,6 +463,13 @@ async fn run_net_client(
     };
     let mut wire = Vec::new();
     encode_frame(&hello, &mut wire)?;
+    encode_frame(
+        &ClientMsg::SetStreamPrefs {
+            max_bitrate_mbps: prefs.max_bitrate_mbps,
+            live_resize: prefs.live_resize,
+        },
+        &mut wire,
+    )?;
     send_stream.write_all(&wire).await?;
 
     let epoch = Instant::now();
@@ -712,6 +743,7 @@ struct App {
     pointer_lock_wanted: bool,
     enter_serial: u32,
     is_live: bool,
+    live_resize: bool,
     to_net: Option<mpsc::Sender<WaylandToNet>>,
     held_ctrl: bool,
     held_alt: bool,

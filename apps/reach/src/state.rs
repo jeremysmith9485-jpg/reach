@@ -162,6 +162,15 @@ pub struct AuthPromptState {
     pub prefilled_pin: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostOnlineState {
+    Unknown,
+    Checking,
+    OnlineLan { ip: String },
+    OnlineRemote { busy: bool },
+    Offline,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct SharedState {
     pub status_badge: String,
@@ -177,6 +186,8 @@ pub struct SharedState {
     pub device_name: String,
     pub trusted_peers: Vec<reach_net::trust::TrustedPeer>,
     pub trusted_hosts: Vec<reach_net::trust::TrustedPeer>,
+    pub saved_hosts: Vec<reach_net::hosts::SavedHost>,
+    pub host_online_status: std::collections::HashMap<String, HostOnlineState>,
     pub active_pairing: Option<ActivePairingUi>,
     pub auth_prompt: Option<AuthPromptState>,
     pub pairing_feedback: Option<(bool, String)>,
@@ -217,6 +228,15 @@ pub fn new_shared() -> SharedHandle {
         reach_net::trust::TrustedPeerStore::load(crate::identity::trusted_hosts_path())
             .map(|s| s.peers().to_vec())
             .unwrap_or_default();
+    let mut saved_hosts =
+        reach_net::hosts::SavedHostStore::load(crate::identity::saved_hosts_path())
+            .map(|s| s.hosts().to_vec())
+            .unwrap_or_default();
+    for sh in &mut saved_hosts {
+        if trusted_hosts.iter().any(|th| th.endpoint_id == sh.endpoint_id) {
+            sh.paired = true;
+        }
+    }
 
     Arc::new(Mutex::new(SharedState {
         status_badge: "Idle".to_string(),
@@ -224,6 +244,7 @@ pub fn new_shared() -> SharedHandle {
         device_name,
         trusted_peers,
         trusted_hosts,
+        saved_hosts,
         ..Default::default()
     }))
 }

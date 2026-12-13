@@ -1,0 +1,367 @@
+//! Persistent saved host launcher list and per-host stream settings.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use reach_proto::control::Codec;
+use serde::{Deserialize, Serialize};
+
+use crate::ticket::ConnectionTicket;
+use crate::trust::{now_unix_secs, short_id};
+
+const HOSTS_STORE_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum CodecPref {
+    #[default]
+    Auto,
+    Av1,
+    Hevc,
+    H264,
+}
+
+impl CodecPref {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (AV1 > HEVC > H.264)",
+            Self::Av1 => "Prefer AV1",
+            Self::Hevc => "Prefer HEVC",
+            Self::H264 => "Prefer H.264",
+        }
+    }
+
+    pub fn forced(self) -> Option<Codec> {
+        match self {
+            Self::Auto => None,
+            Self::Av1 => Some(Codec::Av1),
+            Self::Hevc => Some(Codec::Hevc),
+            Self::H264 => Some(Codec::H264),
+        }
+    }
+
+    /// Reorder `supported` so any preferred codec comes first, preserving all supported codecs as fallbacks.
+    pub fn apply_to_supported(self, supported: &[Codec]) -> Vec<Codec> {
+        let Some(pref) = self.forced() else {
+            return supported.to_vec();
+        };
+        if !supported.contains(&pref) {
+            return supported.to_vec();
+        }
+        let mut out = Vec::with_capacity(supported.len());
+        out.push(pref);
+        for &c in supported {
+            if c != pref {
+                out.push(c);
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum PresentationMode {
+    #[default]
+    LowestLatency,
+    Smooth,
+}
+
+impl PresentationMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LowestLatency => "Lowest Latency (drop late, tearing/async)",
+            Self::Smooth => "Smooth (in-order, vsync/mailbox)",
+        }
+    }
+
+    pub fn short_tag(self) -> &'static str {
+        match self {
+            Self::LowestLatency => "Low-Lat",
+            Self::Smooth => "Smooth",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PerHostSettings {
+    pub codec: CodecPref,
+    pub max_bitrate_mbps: u32,
+    pub presentation: PresentationMode,
+    pub audio_enabled: bool,
+    pub live_resize: bool,
+}
+
+impl Default for PerHostSettings {
+    fn default() -> Self {
+        Self {
+            codec: CodecPref::Auto,
+            max_bitrate_mbps: 30,
+            presentation: PresentationMode::LowestLatency,
+            audio_enabled: true,
+            live_resize: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedHost {
+    pub endpoint_id: String,
+    pub name: String,
+    pub last_ticket: ConnectionTicket,
+    pub paired: bool,
+    pub last_connected_unix: u64,
+    pub settings: PerHostSettings,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SavedHostFile {
+    version: u32,
+    hosts: Vec<SavedHost>,
+}
+
+impl Default for SavedHostFile {
+    fn default() -> Self {
+        Self { version: HOSTS_STORE_VERSION, hosts: Vec::new() }
+    }
+}
+
+/// JSON-backed launcher store of saved remote hosts and per-host stream settings.
+#[derive(Debug, Clone)]
+pub struct SavedHostStore {
+    path: PathBuf,
+    hosts: Vec<SavedHost>,
+}
+
+impl SavedHostStore {
+    pub fn load(path: impl Into<PathBuf>) -> Result<Self> {
+        let path = path.into();
+        if !path.exists() {
+            return Ok(Self { path, hosts: Vec::new() });
+        }
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!("could not read saved hosts {}: {e:#}", path.display());
+                return Ok(Self { path, hosts: Vec::new() });
+            }
+        };
+        let parsed: SavedHostFile = match serde_json::from_str(&raw) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!("corrupt saved hosts {}: {e:#}; treating as empty", path.display());
+                return Ok(Self { path, hosts: Vec::new() });
+            }
+        };
+        Ok(Self { path, hosts: parsed.hosts })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn hosts(&self) -> &[SavedHost] {
+        &self.hosts
+    }
+
+    pub fn get(&self, endpoint_id: &str) -> Option<&SavedHost> {
+        let needle = endpoint_id.trim();
+        self.hosts.iter().find(|h| h.endpoint_id == needle)
+    }
+
+    pub fn save(&self) -> Result<()> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create saved hosts dir {}", parent.display()))?;
+        }
+        let body = serde_json::to_string_pretty(&SavedHostFile {
+            version: HOSTS_STORE_VERSION,
+            hosts: self.hosts.clone(),
+        })
+        .context("serialize saved hosts")?;
+
+        let tmp = self.path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &body).is_ok() {
+            if std::fs::rename(&tmp, &self.path).is_ok() {
+                return Ok(());
+            }
+            let _ = std::fs::remove_file(&tmp);
+        }
+        std::fs::write(&self.path, &body)
+            .with_context(|| format!("write saved hosts {}", self.path.display()))
+    }
+
+    pub fn upsert_from_ticket(
+        &mut self,
+        ticket: ConnectionTicket,
+        mark_paired: bool,
+    ) -> Result<SavedHost> {
+        let id = ticket.endpoint_id.trim().to_string();
+        if id.is_empty() {
+            bail!("endpoint_id cannot be empty");
+        }
+        let clean_name = if ticket.host_name.trim().is_empty() {
+            short_id(&id)
+        } else {
+            ticket.host_name.trim().to_string()
+        };
+        let entry = if let Some(existing) = self.hosts.iter_mut().find(|h| h.endpoint_id == id) {
+            existing.name = clean_name;
+            existing.last_ticket = ticket;
+            existing.paired = existing.paired || mark_paired;
+            existing.clone()
+        } else {
+            let h = SavedHost {
+                endpoint_id: id,
+                name: clean_name,
+                last_ticket: ticket,
+                paired: mark_paired,
+                last_connected_unix: 0,
+                settings: PerHostSettings::default(),
+            };
+            self.hosts.push(h.clone());
+            h
+        };
+        self.save()?;
+        Ok(entry)
+    }
+
+    pub fn update_settings(
+        &mut self,
+        endpoint_id: &str,
+        settings: PerHostSettings,
+    ) -> Result<bool> {
+        let needle = endpoint_id.trim();
+        let Some(existing) = self.hosts.iter_mut().find(|h| h.endpoint_id == needle) else {
+            return Ok(false);
+        };
+        existing.settings = settings;
+        self.save()?;
+        Ok(true)
+    }
+
+    pub fn set_paired(&mut self, endpoint_id: &str, paired: bool) {
+        let needle = endpoint_id.trim();
+        if let Some(existing) = self.hosts.iter_mut().find(|h| h.endpoint_id == needle) {
+            if existing.paired != paired {
+                existing.paired = paired;
+                let _ = self.save();
+            }
+        }
+    }
+
+    pub fn mark_connected(&mut self, endpoint_id: &str) {
+        let needle = endpoint_id.trim();
+        if let Some(existing) = self.hosts.iter_mut().find(|h| h.endpoint_id == needle) {
+            existing.last_connected_unix = now_unix_secs();
+            if let Err(e) = self.save() {
+                tracing::warn!("failed saving last_connected: {e:#}");
+            }
+        }
+    }
+
+    pub fn remove(&mut self, endpoint_id: &str) -> Result<bool> {
+        let needle = endpoint_id.trim();
+        let before = self.hosts.len();
+        self.hosts.retain(|h| h.endpoint_id != needle);
+        let removed = self.hosts.len() != before;
+        if removed {
+            self.save()?;
+        }
+        Ok(removed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_hosts_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "reach-hosts-test-{tag}-{}-{}.json",
+            std::process::id(),
+            now_unix_secs()
+        ))
+    }
+
+    fn sample_ticket(id: &str, name: &str) -> ConnectionTicket {
+        ConnectionTicket {
+            endpoint_id: id.into(),
+            addrs: vec!["192.168.1.50:55802".parse().unwrap()],
+            relay_url: Some("https://use1-1.relay.n0.iroh.link./".into()),
+            host_name: name.into(),
+        }
+    }
+
+    #[test]
+    fn saved_host_store_upsert_preserves_settings_and_reloads() {
+        let path = temp_hosts_path("upsert");
+        let _ = std::fs::remove_file(&path);
+
+        let mut store = SavedHostStore::load(&path).unwrap();
+        let h1 = store
+            .upsert_from_ticket(sample_ticket("host_1", "RYZEN-HOST"), false)
+            .unwrap();
+        assert!(!h1.paired);
+        assert_eq!(h1.settings.max_bitrate_mbps, 30);
+
+        let custom = PerHostSettings {
+            codec: CodecPref::Hevc,
+            max_bitrate_mbps: 50,
+            presentation: PresentationMode::Smooth,
+            audio_enabled: false,
+            live_resize: false,
+        };
+        assert!(store.update_settings("host_1", custom.clone()).unwrap());
+
+        // Subsequent upsert refreshes ticket/name & sets paired without wiping custom settings.
+        let mut updated_ticket = sample_ticket("host_1", "RYZEN-HOST-NEW");
+        updated_ticket.addrs = vec!["192.168.1.99:55802".parse().unwrap()];
+        let h2 = store.upsert_from_ticket(updated_ticket.clone(), true).unwrap();
+        assert!(h2.paired);
+        assert_eq!(h2.name, "RYZEN-HOST-NEW");
+        assert_eq!(h2.last_ticket, updated_ticket);
+        assert_eq!(h2.settings, custom);
+
+        let reloaded = SavedHostStore::load(&path).unwrap();
+        assert_eq!(reloaded.hosts().len(), 1);
+        assert_eq!(reloaded.get("host_1").unwrap().settings, custom);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn saved_host_store_updates_settings_and_removes() {
+        let path = temp_hosts_path("remove");
+        let _ = std::fs::remove_file(&path);
+
+        let mut store = SavedHostStore::load(&path).unwrap();
+        assert!(!store
+            .update_settings("missing", PerHostSettings::default())
+            .unwrap());
+        store
+            .upsert_from_ticket(sample_ticket("host_a", "HOST-A"), true)
+            .unwrap();
+        store.mark_connected("host_a");
+        assert!(store.get("host_a").unwrap().last_connected_unix > 0);
+
+        assert!(store.remove("host_a").unwrap());
+        assert!(!store.remove("host_a").unwrap());
+        assert!(SavedHostStore::load(&path).unwrap().hosts().is_empty());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn codec_pref_reorders_supported_codecs() {
+        let sup = [Codec::Av1, Codec::Hevc, Codec::H264];
+        assert_eq!(CodecPref::Auto.apply_to_supported(&sup), sup);
+        assert_eq!(
+            CodecPref::Hevc.apply_to_supported(&sup),
+            vec![Codec::Hevc, Codec::Av1, Codec::H264]
+        );
+        // Falls back cleanly when preferred codec is unsupported on this client.
+        assert_eq!(
+            CodecPref::Av1.apply_to_supported(&[Codec::Hevc, Codec::H264]),
+            vec![Codec::Hevc, Codec::H264]
+        );
+    }
+}

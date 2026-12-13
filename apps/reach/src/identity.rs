@@ -120,3 +120,7 @@ pub fn trusted_peers_path(is_service: bool) -> PathBuf {
 pub fn trusted_hosts_path() -> PathBuf {
     config_dir(false).join("trusted_hosts.json")
 }
+
+pub fn saved_hosts_path() -> PathBuf {
+    config_dir(false).join("saved_hosts.json")
+}

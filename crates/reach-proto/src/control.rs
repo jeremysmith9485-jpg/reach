@@ -84,6 +84,10 @@ pub enum ClientMsg {
     Goodbye,
     /// Request one-time pairing using the 6-digit PIN shown on the host (or scanned via QR).
     PairRequest { pin: String, device_name: String },
+    /// Lightweight reachability check; never triggers session takeover.
+    StatusProbe,
+    /// Optional per-host client preferences (max bitrate cap + live resize toggle).
+    SetStreamPrefs { max_bitrate_mbps: u32, live_resize: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +110,8 @@ pub enum HostMsg {
     AuthRequired { host_name: String, pairing_open: bool, message: String },
     /// Result of a `ClientMsg::PairRequest`.
     PairResult { accepted: bool, host_name: String, message: String },
+    /// Reply to `ClientMsg::StatusProbe`.
+    StatusReply { host_name: String, busy_with_peer: bool, paired: bool },
 }
 
 #[derive(Debug)]
@@ -260,5 +266,35 @@ mod tests {
             out.push(m);
         }
         assert_eq!(out, hmsgs);
+    }
+
+    #[test]
+    fn launcher_probe_and_prefs_roundtrip() {
+        let cmsgs = vec![
+            ClientMsg::StatusProbe,
+            ClientMsg::SetStreamPrefs { max_bitrate_mbps: 45, live_resize: false },
+        ];
+        let mut wire = Vec::new();
+        for m in &cmsgs {
+            encode_frame(m, &mut wire).unwrap();
+        }
+        let mut dec = FrameDecoder::new();
+        dec.push(&wire);
+        let mut cout = Vec::new();
+        while let Some(m) = dec.next::<ClientMsg>().unwrap() {
+            cout.push(m);
+        }
+        assert_eq!(cout, cmsgs);
+
+        let reply = HostMsg::StatusReply {
+            host_name: "JEREMY-MINI".into(),
+            busy_with_peer: true,
+            paired: true,
+        };
+        wire.clear();
+        encode_frame(&reply, &mut wire).unwrap();
+        let mut hdec = FrameDecoder::new();
+        hdec.push(&wire);
+        assert_eq!(hdec.next::<HostMsg>().unwrap(), Some(reply));
     }
 }

@@ -59,6 +59,11 @@ impl AbrController {
         self.current_bps
     }
 
+    pub fn set_max_bps(&mut self, max_bps: u64) {
+        self.cfg.max_bps = max_bps.max(self.cfg.min_bps);
+        self.current_bps = self.current_bps.min(self.cfg.max_bps);
+    }
+
     pub fn fec_parity_permille(&self) -> u16 {
         self.fec_parity_permille
     }

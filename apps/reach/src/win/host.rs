@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use eframe::egui;
 use hdrhistogram::Histogram;
-use iroh::endpoint::{presets, Connection, QuicTransportConfig};
+use iroh::endpoint::{presets, Connection, QuicTransportConfig, RecvStream, SendStream};
 use iroh::Endpoint;
 use reach_net::abr::{AbrConfig, AbrController, NetImpairment};
 use reach_net::discovery::LanBroadcaster;
@@ -16,11 +16,11 @@ use reach_net::trust::{
     now_unix_secs, short_id, PairingSession, PairingTicket, TrustedPeerStore,
 };
 use reach_proto::control::{
-    encode_frame, ClientMsg, Codec, DisplayRequest, FrameDecoder, HostMsg, MouseMode,
+    encode_frame, ClientCaps, ClientMsg, Codec, DisplayRequest, FrameDecoder, HostMsg, MouseMode,
     MouseModePolicy,
 };
 use reach_proto::datagram::{self, DatagramKind, MouseAbs, MouseRel, VideoFlags};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 
 use crate::identity;
 use crate::state::{ActivePairingUi, HostSettings, SharedHandle};
@@ -291,6 +291,8 @@ async fn run_host(
     }
     request_repaint(egui_ctx.as_ref());
 
+    let session_slot: Arc<AsyncMutex<Option<ActiveSessionSlot>>> = Arc::new(AsyncMutex::new(None));
+
     while !stop.load(Ordering::Relaxed) {
         let incoming = tokio::select! {
             inc = ep.accept() => inc,
@@ -341,113 +343,46 @@ async fn run_host(
             }
         };
 
-        let peer_id = conn.remote_id().to_string();
-        let authorized = {
-            let mut a = auth.lock().unwrap();
-            if is_service {
-                if let Ok(fresh) = TrustedPeerStore::load(identity::trusted_peers_path(true)) {
-                    a.store = fresh;
-                }
-            }
-            let is_trusted = a.store.is_trusted(&peer_id);
-            let is_loopback = a.own_loopback_id.as_deref() == Some(peer_id.as_str());
-            if is_trusted {
-                a.store.touch_last_seen(&peer_id);
-            }
-            is_trusted || is_loopback
-        };
-
-        if !authorized {
-            tracing::warn!("unpaired peer attempted connect: {}", short_id(&peer_id));
-            let auth_c = auth.clone();
-            let shared_c = shared.clone();
-            let ctx_c = egui_ctx.clone();
-            tokio::spawn(async move {
-                if let Err(e) = handle_untrusted_peer(conn, auth_c, shared_c, ctx_c).await {
-                    tracing::debug!("untrusted peer closed: {e:#}");
-                }
-            });
-            continue;
-        }
-
-        // Authorized peer: take over any currently active stream cleanly.
-        let (prev_tx, prev_cancel) = {
-            let mut a = auth.lock().unwrap();
-            (a.active_tx.take(), a.active_cancel.take())
-        };
-        if let Some(tx) = prev_tx {
-            let _ = tx.send(HostMsg::TakenOver);
-        }
-        if let Some(prev) = prev_cancel {
-            prev.store(true, Ordering::Relaxed);
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-
-        let sess_stop = Arc::new(AtomicBool::new(false));
-        let (msg_tx, msg_rx) = mpsc::unbounded_channel::<HostMsg>();
-        {
-            let mut a = auth.lock().unwrap();
-            a.active_peer_id = Some(peer_id);
-            a.active_cancel = Some(sess_stop.clone());
-            a.active_tx = Some(msg_tx.clone());
-        }
-
+        let auth_c = auth.clone();
+        let slot_c = session_slot.clone();
         let shared_c = shared.clone();
         let settings_c = settings.clone();
         let stop_master = stop.clone();
         let ctx_c = egui_ctx.clone();
         let svc_ticket = ticket_str.clone();
-        let auth_done = auth.clone();
-        let sess_stop_done = sess_stop.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_session(
+            if let Err(e) = handle_incoming_conn(
                 conn,
-                shared_c.clone(),
+                auth_c,
+                slot_c,
+                shared_c,
                 settings_c,
-                sess_stop,
                 stop_master,
-                msg_tx,
-                msg_rx,
-                ctx_c.clone(),
+                ctx_c,
                 is_service,
+                svc_ticket,
             )
             .await
             {
-                tracing::warn!("session ended with error: {e:#}");
+                tracing::debug!("incoming peer ended: {e:#}");
             }
-            if let Ok(mut a) = auth_done.lock() {
-                if a.active_cancel
-                    .as_ref()
-                    .is_some_and(|c| Arc::ptr_eq(c, &sess_stop_done))
-                {
-                    a.active_peer_id = None;
-                    a.active_cancel = None;
-                    a.active_tx = None;
-                }
-            }
-            if is_service {
-                crate::win::service::write_service_status(Some(&svc_ticket), "Hosting (waiting for connection)");
-            }
-            if let Ok(mut g) = shared_c.lock() {
-                if g.hosting {
-                    g.host_peer = None;
-                    g.status_badge = "Hosting (waiting for connection)".into();
-                }
-            }
-            request_repaint(ctx_c.as_ref());
         });
     }
 
-    let prev_cancel = {
-        let mut a = auth.lock().unwrap();
+    let prev_slot = session_slot.lock().await.take();
+    if let Some(prev) = prev_slot {
+        let _ = prev.msg_tx.send(HostMsg::Error {
+            message: "Host stopped.".into(),
+        });
+        prev.stop.store(true, Ordering::Relaxed);
+        let _ = tokio::time::timeout(Duration::from_secs(2), prev.done_rx).await;
+    }
+    if let Ok(mut a) = auth.lock() {
         a.pairing = None;
         a.host_ticket = None;
         a.active_peer_id = None;
         a.active_tx = None;
-        a.active_cancel.take()
-    };
-    if let Some(prev) = prev_cancel {
-        prev.store(true, Ordering::Relaxed);
+        a.active_cancel = None;
     }
     ep.close().await;
     if is_service {
@@ -465,6 +400,234 @@ async fn run_host(
     Ok(())
 }
 
+pub struct ActiveSessionSlot {
+    pub peer_id: String,
+    pub stop: Arc<AtomicBool>,
+    pub msg_tx: mpsc::UnboundedSender<HostMsg>,
+    pub done_rx: oneshot::Receiver<()>,
+}
+
+struct DoneGuard(Option<oneshot::Sender<()>>);
+
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+pub async fn classify_first_msg(
+    conn: &Connection,
+) -> Result<(SendStream, RecvStream, FrameDecoder, ClientMsg)> {
+    let (send_stream, mut recv_stream) = tokio::time::timeout(
+        Duration::from_secs(10),
+        conn.accept_bi(),
+    )
+    .await
+    .context("accept_bi timed out")?
+    .context("accept_bi")?;
+
+    let mut dec = FrameDecoder::new();
+    let mut buf = [0u8; 4096];
+    let first = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let n = recv_stream
+                .read(&mut buf)
+                .await
+                .context("read initial ClientMsg")?
+                .context("peer closed stream before initial message")?;
+            dec.push(&buf[..n]);
+            if let Some(m) = dec.next::<ClientMsg>()? {
+                return anyhow::Ok(m);
+            }
+        }
+    })
+    .await
+    .context("initial ClientMsg timed out")??;
+
+    Ok((send_stream, recv_stream, dec, first))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_incoming_conn(
+    conn: Connection,
+    auth: HostAuthHandle,
+    session_slot: Arc<AsyncMutex<Option<ActiveSessionSlot>>>,
+    shared: SharedHandle,
+    settings: HostSettings,
+    stop_master: Arc<AtomicBool>,
+    egui_ctx: Option<egui::Context>,
+    is_service: bool,
+    svc_ticket: String,
+) -> Result<()> {
+    let peer_id = conn.remote_id().to_string();
+    let (mut send_stream, recv_stream, dec, first) = classify_first_msg(&conn).await?;
+
+    let authorized = {
+        let mut a = auth.lock().unwrap();
+        if is_service {
+            if let Ok(fresh) = TrustedPeerStore::load(identity::trusted_peers_path(true)) {
+                a.store = fresh;
+            }
+        }
+        let is_trusted = a.store.is_trusted(&peer_id);
+        let is_loopback = a.own_loopback_id.as_deref() == Some(peer_id.as_str());
+        is_trusted || is_loopback
+    };
+
+    // Case 1: Lightweight status probe never interrupts an active session.
+    if matches!(first, ClientMsg::StatusProbe) {
+        let busy_with_peer = auth.lock().unwrap().active_peer_id.is_some();
+        let mut wire = Vec::new();
+        encode_frame(
+            &HostMsg::StatusReply {
+                host_name: host_computer_name(),
+                busy_with_peer,
+                paired: authorized,
+            },
+            &mut wire,
+        )?;
+        send_stream.write_all(&wire).await?;
+        let _ = send_stream.finish();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        return Ok(());
+    }
+
+    // Case 2: Untrusted peer (PairRequest or Hello -> AuthRequired) never interrupts active stream.
+    if !authorized {
+        tracing::warn!("unpaired peer attempted connect: {}", short_id(&peer_id));
+        return handle_untrusted_first_msg(
+            &peer_id,
+            first,
+            send_stream,
+            &auth,
+            &shared,
+            egui_ctx.as_ref(),
+        )
+        .await;
+    }
+
+    // Case 3: Authorized peer sending PairRequest directly gets confirmation without interrupting stream.
+    if matches!(first, ClientMsg::PairRequest { .. }) {
+        let mut wire = Vec::new();
+        encode_frame(
+            &HostMsg::PairResult {
+                accepted: true,
+                host_name: host_computer_name(),
+                message: "Device is already paired with this host.".into(),
+            },
+            &mut wire,
+        )?;
+        send_stream.write_all(&wire).await?;
+        let _ = send_stream.finish();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        return Ok(());
+    }
+
+    let (caps, initial_display) = match first {
+        ClientMsg::Hello { version, caps, display } => {
+            let (dw, dh) = (display.width, display.height);
+            tracing::info!(
+                "Hello v{version} from {}: codecs={:?} display={dw}x{dh}",
+                short_id(&peer_id),
+                caps.codecs
+            );
+            (caps, display)
+        }
+        other => anyhow::bail!("expected Hello/StatusProbe, got {other:?}"),
+    };
+
+    if let Ok(mut a) = auth.lock() {
+        a.store.touch_last_seen(&peer_id);
+    }
+
+    // Case 4: Authorized session takeover — hold slot mutex so previous session drains & releases
+    // WGC/AMF/WASAPI/SoloGuard completely before new session starts!
+    let (sess_stop, msg_tx, msg_rx, done_tx) = {
+        let mut slot = session_slot.lock().await;
+        if let Some(prev) = slot.take() {
+            tracing::info!(
+                "session takeover: disconnecting {} for {}",
+                short_id(&prev.peer_id),
+                short_id(&peer_id)
+            );
+            let _ = prev.msg_tx.send(HostMsg::TakenOver);
+            prev.stop.store(true, Ordering::Relaxed);
+            let _ = tokio::time::timeout(Duration::from_secs(3), prev.done_rx).await;
+        }
+        let sess_stop = Arc::new(AtomicBool::new(false));
+        let (msg_tx, msg_rx) = mpsc::unbounded_channel::<HostMsg>();
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+        *slot = Some(ActiveSessionSlot {
+            peer_id: peer_id.clone(),
+            stop: sess_stop.clone(),
+            msg_tx: msg_tx.clone(),
+            done_rx,
+        });
+        if let Ok(mut a) = auth.lock() {
+            a.active_peer_id = Some(peer_id);
+            a.active_cancel = Some(sess_stop.clone());
+            a.active_tx = Some(msg_tx.clone());
+        }
+        (sess_stop, msg_tx, msg_rx, done_tx)
+    };
+
+    let _done_guard = DoneGuard(Some(done_tx));
+    let res = handle_session(
+        conn,
+        send_stream,
+        recv_stream,
+        dec,
+        caps,
+        initial_display,
+        shared.clone(),
+        settings,
+        sess_stop.clone(),
+        stop_master,
+        msg_tx,
+        msg_rx,
+        egui_ctx.clone(),
+        is_service,
+    )
+    .await;
+
+    if let Err(e) = res {
+        tracing::warn!("session ended with error: {e:#}");
+    }
+
+    {
+        let mut slot = session_slot.lock().await;
+        if slot.as_ref().is_some_and(|s| Arc::ptr_eq(&s.stop, &sess_stop)) {
+            *slot = None;
+        }
+    }
+    if let Ok(mut a) = auth.lock() {
+        if a.active_cancel
+            .as_ref()
+            .is_some_and(|c| Arc::ptr_eq(c, &sess_stop))
+        {
+            a.active_peer_id = None;
+            a.active_cancel = None;
+            a.active_tx = None;
+        }
+    }
+    if is_service {
+        crate::win::service::write_service_status(
+            Some(&svc_ticket),
+            "Hosting (waiting for connection)",
+        );
+    }
+    if let Ok(mut g) = shared.lock() {
+        if g.hosting {
+            g.host_peer = None;
+            g.status_badge = "Hosting (waiting for connection)".into();
+        }
+    }
+    request_repaint(egui_ctx.as_ref());
+    Ok(())
+}
+
 /// Handle a connection from an unpaired `EndpointId`: process `PairRequest` against the active
 /// one-time PIN or reject `Hello` with `HostMsg::AuthRequired` without disturbing any live stream.
 pub async fn handle_untrusted_peer(
@@ -474,31 +637,19 @@ pub async fn handle_untrusted_peer(
     egui_ctx: Option<egui::Context>,
 ) -> Result<()> {
     let peer_id = conn.remote_id().to_string();
-    let (mut send_stream, mut recv_stream) = tokio::time::timeout(
-        Duration::from_secs(10),
-        conn.accept_bi(),
-    )
-    .await
-    .context("accept_bi untrusted timed out")?
-    .context("accept_bi untrusted")?;
+    let (send_stream, _recv_stream, _dec, first) = classify_first_msg(&conn).await?;
+    handle_untrusted_first_msg(&peer_id, first, send_stream, &auth, &shared, egui_ctx.as_ref())
+        .await
+}
 
-    let mut dec = FrameDecoder::new();
-    let mut buf = [0u8; 4096];
-    let first = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let n = recv_stream
-                .read(&mut buf)
-                .await
-                .context("read untrusted msg")?
-                .context("untrusted peer closed stream")?;
-            dec.push(&buf[..n]);
-            if let Some(m) = dec.next::<ClientMsg>()? {
-                return anyhow::Ok(m);
-            }
-        }
-    })
-    .await
-    .context("untrusted handshake timed out")??;
+async fn handle_untrusted_first_msg(
+    peer_id: &str,
+    first: ClientMsg,
+    mut send_stream: SendStream,
+    auth: &HostAuthHandle,
+    shared: &SharedHandle,
+    egui_ctx: Option<&egui::Context>,
+) -> Result<()> {
 
     let host_name = host_computer_name();
     let reply = match first {
@@ -512,7 +663,7 @@ pub async fn handle_untrusted_peer(
             match result {
                 Ok(()) => {
                     a.pairing = None;
-                    let added = a.store.trust_peer(peer_id.clone(), device_name);
+                    let added = a.store.trust_peer(peer_id.to_string(), device_name);
                     let peers = a.store.peers().to_vec();
                     drop(a);
                     if let Ok(mut g) = shared.lock() {
@@ -531,7 +682,9 @@ pub async fn handle_untrusted_peer(
                             }
                         }
                     }
-                    request_repaint(egui_ctx.as_ref());
+                    if let Some(c) = egui_ctx {
+                        c.request_repaint();
+                    }
                     match added {
                         Ok(p) => {
                             tracing::info!("paired device {} ({})", p.name, short_id(&p.endpoint_id));
@@ -559,7 +712,9 @@ pub async fn handle_untrusted_peer(
                         if let Ok(mut g) = shared.lock() {
                             g.active_pairing = None;
                         }
-                        request_repaint(egui_ctx.as_ref());
+                        if let Some(c) = egui_ctx {
+                            c.request_repaint();
+                        }
                     }
                     tracing::warn!("rejected pairing from {}: {reason}", short_id(&peer_id));
                     HostMsg::PairResult {
@@ -611,6 +766,11 @@ pub async fn handle_untrusted_peer(
 #[allow(clippy::too_many_arguments)]
 async fn handle_session(
     conn: Connection,
+    mut send_stream: SendStream,
+    mut recv_stream: RecvStream,
+    mut decoder: FrameDecoder,
+    caps: ClientCaps,
+    initial_display: DisplayRequest,
     shared: SharedHandle,
     settings: HostSettings,
     sess_stop: Arc<AtomicBool>,
@@ -627,32 +787,6 @@ async fn handle_session(
         g.status_badge = format!("Streaming to {}...", &peer[..8.min(peer.len())]);
     }
     request_repaint(egui_ctx.as_ref());
-
-    let (mut send_stream, mut recv_stream) = conn.accept_bi().await.context("accept_bi control")?;
-
-    // Read ClientMsg::Hello first.
-    let mut decoder = FrameDecoder::new();
-    let mut buf = [0u8; 8192];
-    let hello = loop {
-        let n = recv_stream
-            .read(&mut buf)
-            .await
-            .context("read Hello")?
-            .context("client closed before Hello")?;
-        decoder.push(&buf[..n]);
-        if let Some(m) = decoder.next::<ClientMsg>()? {
-            break m;
-        }
-    };
-
-    let (caps, initial_display) = match hello {
-        ClientMsg::Hello { version, caps, display } => {
-            let (dw, dh) = (display.width, display.height);
-            tracing::info!("Hello v{version}: codecs={:?} display={dw}x{dh}", caps.codecs);
-            (caps, display)
-        }
-        other => anyhow::bail!("expected Hello, got {other:?}"),
-    };
 
     let codec = choose_codec(&settings, &caps.codecs);
     let (target_device, is_virtual) = {
@@ -703,20 +837,38 @@ async fn handle_session(
         host_name: host_computer_name(),
     });
 
-    // Spawn control writer task.
+    // Spawn control writer task — always drains pending TakenOver/Error frames cleanly before closing.
     let writer_stop = sess_stop.clone();
     let writer_task = tokio::spawn(async move {
         let mut wire = Vec::with_capacity(4096);
-        while !writer_stop.load(Ordering::Relaxed) {
-            let Some(msg) = msg_rx.recv().await else { break };
-            wire.clear();
-            if encode_frame(&msg, &mut wire).is_err() {
-                continue;
-            }
-            if send_stream.write_all(&wire).await.is_err() {
-                break;
+        loop {
+            tokio::select! {
+                maybe_msg = msg_rx.recv() => {
+                    let Some(msg) = maybe_msg else { break };
+                    wire.clear();
+                    if encode_frame(&msg, &mut wire).is_ok() {
+                        if send_stream.write_all(&wire).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(25)) => {
+                    if writer_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                }
             }
         }
+        while let Ok(msg) = msg_rx.try_recv() {
+            wire.clear();
+            if encode_frame(&msg, &mut wire).is_ok() {
+                if send_stream.write_all(&wire).await.is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = send_stream.finish();
+        tokio::time::sleep(Duration::from_millis(60)).await;
     });
 
     let epoch = Instant::now();
@@ -726,6 +878,10 @@ async fn handle_session(
     let force_resize_now = Arc::new(AtomicBool::new(false));
     let mouse_policy = Arc::new(Mutex::new(MouseModePolicy::Auto));
     let pending_resize: Arc<Mutex<Option<(DisplayRequest, Instant)>>> = Arc::new(Mutex::new(None));
+    let client_max_bps = Arc::new(AtomicU64::new(
+        (settings.bitrate_mbps as u64 * 1_000_000).max(3_000_000),
+    ));
+    let client_live_resize = Arc::new(AtomicBool::new(settings.live_resize_virtual));
 
     // Spawn datagram reader task (mouse abs/rel).
     let dgram_task = {
@@ -774,6 +930,9 @@ async fn handle_session(
         let msg_tx = msg_tx.clone();
         let sess_stop = sess_stop.clone();
         let master_stop = master_stop.clone();
+        let client_max_bps = client_max_bps.clone();
+        let client_live_resize = client_live_resize.clone();
+        let host_live_resize = settings.live_resize_virtual;
         tokio::spawn(async move {
             let mut buf = [0u8; 8192];
             while !sess_stop.load(Ordering::Relaxed) && !master_stop.load(Ordering::Relaxed) {
@@ -784,7 +943,14 @@ async fn handle_session(
                 decoder.push(&buf[..n]);
                 while let Ok(Some(msg)) = decoder.next::<ClientMsg>() {
                     match msg {
-                        ClientMsg::Hello { .. } | ClientMsg::PairRequest { .. } => {}
+                        ClientMsg::Hello { .. }
+                        | ClientMsg::PairRequest { .. }
+                        | ClientMsg::StatusProbe => {}
+                        ClientMsg::SetStreamPrefs { max_bitrate_mbps, live_resize } => {
+                            let bps = (max_bitrate_mbps as u64 * 1_000_000).clamp(3_000_000, 80_000_000);
+                            client_max_bps.store(bps, Ordering::Relaxed);
+                            client_live_resize.store(host_live_resize && live_resize, Ordering::Relaxed);
+                        }
                         ClientMsg::Resize(req) => {
                             *pending_resize.lock().unwrap() = Some((req, Instant::now()));
                         }
@@ -858,6 +1024,8 @@ async fn handle_session(
         let target_dev = target_device.clone();
         let egui_ctx = egui_ctx.clone();
         let abr_kf_reqs = abr_kf_reqs.clone();
+        let client_max_bps = client_max_bps.clone();
+        let client_live_resize = client_live_resize.clone();
         std::thread::Builder::new()
             .name("reach-host-capture".into())
             .spawn(move || {
@@ -877,6 +1045,8 @@ async fn handle_session(
                     force_resize_now,
                     mouse_policy,
                     pending_resize,
+                    client_max_bps,
+                    client_live_resize,
                     egui_ctx,
                     is_service,
                 ) {
@@ -904,7 +1074,7 @@ async fn handle_session(
     .await;
     dgram_task.abort();
     ctrl_task.abort();
-    writer_task.abort();
+    let _ = tokio::time::timeout(Duration::from_millis(350), writer_task).await;
     conn.close(0u32.into(), b"session ended");
     if let Ok(mut g) = shared.lock() {
         g.host_resize_frozen = false;
@@ -932,6 +1102,8 @@ fn capture_encode_loop(
     force_resize_now: Arc<AtomicBool>,
     mouse_policy: Arc<Mutex<MouseModePolicy>>,
     pending_resize: Arc<Mutex<Option<(DisplayRequest, Instant)>>>,
+    client_max_bps: Arc<AtomicU64>,
+    client_live_resize: Arc<AtomicBool>,
     egui_ctx: Option<egui::Context>,
     is_service: bool,
 ) -> Result<()> {
@@ -944,11 +1116,11 @@ fn capture_encode_loop(
         gpu_priority::raise(cap.device());
     }
     let rt = Runtime::load()?;
-    let max_bps = (settings.bitrate_mbps as u64 * 1_000_000).max(3_000_000);
+    let mut last_cap_bps = client_max_bps.load(Ordering::Relaxed).max(3_000_000);
     let mut abr = AbrController::new(AbrConfig {
         min_bps: 3_000_000,
-        max_bps,
-        initial_bps: max_bps,
+        max_bps: last_cap_bps,
+        initial_bps: last_cap_bps,
     });
     let mut net_sim = settings.net_sim.config().map(NetImpairment::new);
     let mut last_abr_tick = Instant::now();
@@ -996,8 +1168,14 @@ fn capture_encode_loop(
     let mut deferred_resize: Option<DisplayRequest> = None;
 
     while !sess_stop.load(Ordering::Relaxed) && !master_stop.load(Ordering::Relaxed) {
+        let cur_cap_bps = client_max_bps.load(Ordering::Relaxed).max(3_000_000);
+        if cur_cap_bps != last_cap_bps {
+            last_cap_bps = cur_cap_bps;
+            abr.set_max_bps(cur_cap_bps);
+            enc.set_bitrate(abr.current_bps());
+        }
         // Poll fullscreen app freeze state & apply debounced live resize requests.
-        if is_virtual && settings.live_resize_virtual {
+        if is_virtual && client_live_resize.load(Ordering::Relaxed) {
             if settings.freeze_on_fullscreen && last_fs_poll.elapsed() >= Duration::from_millis(250) {
                 last_fs_poll = Instant::now();
                 if is_service {

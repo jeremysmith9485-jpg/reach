@@ -2,8 +2,11 @@ use std::path::PathBuf;
 
 use eframe::egui;
 use reach_net::discovery::LanScanner;
+use reach_net::hosts::{CodecPref, PerHostSettings, PresentationMode, SavedHostStore};
 use reach_net::ticket::ConnectionTicket;
 use reach_net::trust::{short_id, PairingTicket, TrustedPeerStore};
+
+use crate::state::HostOnlineState;
 
 #[cfg(windows)]
 use crate::state::{CaptureBackend, CodecChoice, NetSimPreset};
@@ -25,6 +28,7 @@ pub struct ReachApp {
     clipboard_note: Option<String>,
     exported_path: Option<PathBuf>,
     show_logs: bool,
+    expanded_host_settings: Option<String>,
     #[cfg(windows)]
     host_ctrl: Option<crate::win::host::HostController>,
     #[cfg(windows)]
@@ -48,6 +52,7 @@ impl ReachApp {
             clipboard_note: None,
             exported_path: None,
             show_logs: true,
+            expanded_host_settings: None,
             #[cfg(windows)]
             host_ctrl: None,
             #[cfg(windows)]
@@ -109,22 +114,70 @@ impl ReachApp {
         }
     }
 
+    fn connect_with_ticket(
+        &mut self,
+        ticket: ConnectionTicket,
+        prefs_override: Option<PerHostSettings>,
+        is_local_loopback: bool,
+        ctx: &egui::Context,
+    ) {
+        let mut effective_prefs = prefs_override.clone().unwrap_or_default();
+        if !is_local_loopback {
+            if let Ok(mut store) = SavedHostStore::load(crate::identity::saved_hosts_path()) {
+                let id = ticket.endpoint_id.clone();
+                let is_trusted = self
+                    .shared
+                    .lock()
+                    .unwrap()
+                    .trusted_hosts
+                    .iter()
+                    .any(|t| t.endpoint_id == id);
+                if let Ok(saved) = store.upsert_from_ticket(ticket.clone(), is_trusted) {
+                    if prefs_override.is_none() {
+                        effective_prefs = saved.settings;
+                    }
+                }
+                store.mark_connected(&id);
+                if let Ok(mut g) = self.shared.lock() {
+                    g.saved_hosts = store.hosts().to_vec();
+                }
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            if let Some(mut old) = self.viewer_ctrl.take() {
+                old.stop();
+            }
+            let target_dev = self.shared.lock().unwrap().host_settings.target_device.clone();
+            self.viewer_ctrl = Some(crate::win::viewer::WinViewerController::start(
+                ticket,
+                is_local_loopback,
+                effective_prefs,
+                target_dev,
+                self.shared.clone(),
+                ctx.clone(),
+            ));
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let _ = is_local_loopback;
+            crate::linux::wayland_window::spawn_window(
+                self.shared.clone(),
+                ctx.clone(),
+                crate::linux::wayland_window::WindowMode::LiveStream {
+                    ticket,
+                    prefs: effective_prefs,
+                },
+            );
+        }
+    }
+
     #[cfg(windows)]
     fn launch_win_viewer_code(&mut self, code: &str, is_local_loopback: bool, ctx: &egui::Context) {
         match ConnectionTicket::decode(code) {
-            Ok(ticket) => {
-                if let Some(mut old) = self.viewer_ctrl.take() {
-                    old.stop();
-                }
-                let target_dev = self.shared.lock().unwrap().host_settings.target_device.clone();
-                self.viewer_ctrl = Some(crate::win::viewer::WinViewerController::start(
-                    ticket,
-                    is_local_loopback,
-                    target_dev,
-                    self.shared.clone(),
-                    ctx.clone(),
-                ));
-            }
+            Ok(ticket) => self.connect_with_ticket(ticket, None, is_local_loopback, ctx),
             Err(e) => self.clipboard_note = Some(format!("Invalid connection code: {e:#}")),
         }
     }
@@ -642,46 +695,267 @@ impl ReachApp {
             ui.add_space(6.0);
         }
 
+        let lan_hosts = self.scanner.discovered_hosts();
+
+        // Sync fresh LAN tickets and online status into SavedHostStore + SharedState.
+        {
+            let mut ticket_changed = false;
+            let mut g = self.shared.lock().unwrap();
+            // Clear stale OnlineLan states for hosts no longer seen on LAN.
+            for (id, st) in g.host_online_status.iter_mut() {
+                if matches!(st, HostOnlineState::OnlineLan { .. })
+                    && !lan_hosts.iter().any(|lh| &lh.ticket.endpoint_id == id)
+                {
+                    *st = HostOnlineState::Unknown;
+                }
+            }
+            for lh in &lan_hosts {
+                g.host_online_status.insert(
+                    lh.ticket.endpoint_id.clone(),
+                    HostOnlineState::OnlineLan {
+                        ip: lh.source_ip.ip().to_string(),
+                    },
+                );
+                if let Some(sh) = g
+                    .saved_hosts
+                    .iter_mut()
+                    .find(|s| s.endpoint_id == lh.ticket.endpoint_id)
+                {
+                    if sh.last_ticket != lh.ticket {
+                        sh.last_ticket = lh.ticket.clone();
+                        sh.name = lh.ticket.host_name.clone();
+                        ticket_changed = true;
+                    }
+                }
+            }
+            if ticket_changed {
+                if let Ok(mut store) = SavedHostStore::load(crate::identity::saved_hosts_path()) {
+                    for lh in &lan_hosts {
+                        if store.get(&lh.ticket.endpoint_id).is_some() {
+                            let _ = store.upsert_from_ticket(lh.ticket.clone(), false);
+                        }
+                    }
+                }
+            }
+        }
+        let snap = self.shared.lock().unwrap().clone();
+
+        ui.group(|ui| {
+            ui.horizontal(|ui| {
+                ui.strong(format!("Saved Hosts — Launcher ({})", snap.saved_hosts.len()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let probe_list: Vec<_> = snap
+                        .saved_hosts
+                        .iter()
+                        .filter(|h| {
+                            !matches!(
+                                snap.host_online_status.get(&h.endpoint_id),
+                                Some(HostOnlineState::OnlineLan { .. })
+                            )
+                        })
+                        .cloned()
+                        .collect();
+                    if ui
+                        .add_enabled(!probe_list.is_empty(), egui::Button::new("Check Online Status"))
+                        .clicked()
+                    {
+                        crate::pairing::spawn_probe_saved_hosts(
+                            probe_list,
+                            self.shared.clone(),
+                            ctx.clone(),
+                        );
+                    }
+                });
+            });
+
+            if snap.saved_hosts.is_empty() {
+                ui.weak("No saved hosts yet. Connect to or pair with a host below to pin it to your launcher.");
+            } else {
+                for saved in &snap.saved_hosts {
+                    let online = snap
+                        .host_online_status
+                        .get(&saved.endpoint_id)
+                        .cloned()
+                        .unwrap_or(HostOnlineState::Unknown);
+                    let lan_match = lan_hosts
+                        .iter()
+                        .find(|lh| lh.ticket.endpoint_id == saved.endpoint_id);
+                    let ticket = lan_match
+                        .map(|lh| lh.ticket.clone())
+                        .unwrap_or_else(|| saved.last_ticket.clone());
+
+                    let (dot_col, status_txt) = match &online {
+                        HostOnlineState::OnlineLan { ip } => (
+                            egui::Color32::from_rgb(70, 200, 110),
+                            format!("● Online (LAN {ip})"),
+                        ),
+                        HostOnlineState::OnlineRemote { busy: true } => (
+                            egui::Color32::from_rgb(245, 180, 65),
+                            "● Online (In Session)".into(),
+                        ),
+                        HostOnlineState::OnlineRemote { busy: false } => (
+                            egui::Color32::from_rgb(70, 200, 110),
+                            "● Online (Remote)".into(),
+                        ),
+                        HostOnlineState::Checking => (
+                            egui::Color32::from_rgb(130, 190, 240),
+                            "◌ Checking...".into(),
+                        ),
+                        HostOnlineState::Offline => {
+                            (egui::Color32::GRAY, "○ Offline".into())
+                        }
+                        HostOnlineState::Unknown => {
+                            (egui::Color32::LIGHT_GRAY, "• Saved (Click Check)".into())
+                        }
+                    };
+
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(dot_col, status_txt);
+                        ui.strong(&saved.name);
+                        ui.weak(format!("({})", short_id(&saved.endpoint_id)));
+                        if saved.paired {
+                            ui.colored_label(egui::Color32::from_rgb(110, 210, 140), "[Paired]");
+                        } else {
+                            ui.weak("[Unpaired]");
+                        }
+
+                        let action_label = if matches!(online, HostOnlineState::OnlineRemote { busy: true }) {
+                            "Take Over"
+                        } else {
+                            "Connect"
+                        };
+                        let conn_btn = egui::Button::new(action_label)
+                            .fill(egui::Color32::from_rgb(45, 130, 80));
+                        if ui.add_enabled(!snap.streaming_client, conn_btn).clicked() {
+                            self.connect_with_ticket(
+                                ticket.clone(),
+                                Some(saved.settings.clone()),
+                                false,
+                                ctx,
+                            );
+                        }
+
+                        let is_open = self.expanded_host_settings.as_deref() == Some(&saved.endpoint_id);
+                        if ui.button(if is_open { "Hide Settings" } else { "Settings" }).clicked() {
+                            self.expanded_host_settings = if is_open {
+                                None
+                            } else {
+                                Some(saved.endpoint_id.clone())
+                            };
+                        }
+
+                        if !saved.paired && ui.button("Pair (PIN)").clicked() {
+                            if let Ok(mut g) = self.shared.lock() {
+                                g.auth_prompt = Some(crate::state::AuthPromptState {
+                                    ticket: ticket.clone(),
+                                    host_name: saved.name.clone(),
+                                    pairing_open: true,
+                                    message: format!(
+                                        "Click 'Pair New Device (PIN / QR)' on {} and enter the 6-digit PIN below.",
+                                        saved.name
+                                    ),
+                                    prefilled_pin: String::new(),
+                                });
+                            }
+                        }
+
+                        if ui.button("Remove").clicked() {
+                            if let Ok(mut store) =
+                                SavedHostStore::load(crate::identity::saved_hosts_path())
+                            {
+                                let _ = store.remove(&saved.endpoint_id);
+                                if let Ok(mut g) = self.shared.lock() {
+                                    g.saved_hosts = store.hosts().to_vec();
+                                }
+                            }
+                            if let Ok(mut tstore) =
+                                TrustedPeerStore::load(crate::identity::trusted_hosts_path())
+                            {
+                                let _ = tstore.revoke(&saved.endpoint_id);
+                                if let Ok(mut g) = self.shared.lock() {
+                                    g.trusted_hosts = tstore.peers().to_vec();
+                                }
+                            }
+                        }
+                    });
+
+                    if self.expanded_host_settings.as_deref() == Some(&saved.endpoint_id) {
+                        let mut edited = saved.settings.clone();
+                        let prev = edited.clone();
+                        ui.indent(format!("host_cfg_{}", saved.endpoint_id), |ui| {
+                            egui::ComboBox::from_id_salt(format!("codec_{}", saved.endpoint_id))
+                                .selected_text(edited.codec.label())
+                                .show_ui(ui, |ui| {
+                                    for c in [CodecPref::Auto, CodecPref::Av1, CodecPref::Hevc, CodecPref::H264] {
+                                        ui.selectable_value(&mut edited.codec, c, c.label());
+                                    }
+                                });
+                            ui.add(
+                                egui::Slider::new(&mut edited.max_bitrate_mbps, 5..=80)
+                                    .text("Max Mbps bitrate"),
+                            );
+                            egui::ComboBox::from_id_salt(format!("pres_{}", saved.endpoint_id))
+                                .selected_text(edited.presentation.label())
+                                .show_ui(ui, |ui| {
+                                    for p in [PresentationMode::LowestLatency, PresentationMode::Smooth] {
+                                        ui.selectable_value(&mut edited.presentation, p, p.label());
+                                    }
+                                });
+                            ui.checkbox(&mut edited.audio_enabled, "Enable host audio");
+                            ui.checkbox(&mut edited.live_resize, "Live-resize host display to match window");
+                        });
+                        if edited != prev {
+                            if let Ok(mut store) =
+                                SavedHostStore::load(crate::identity::saved_hosts_path())
+                            {
+                                let _ = store.update_settings(&saved.endpoint_id, edited.clone());
+                                if let Ok(mut g) = self.shared.lock() {
+                                    g.saved_hosts = store.hosts().to_vec();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        ui.add_space(8.0);
         ui.group(|ui| {
             ui.strong("Discovered on Local Network (Auto)");
             if let Some(err) = self.scanner.bind_error() {
                 ui.weak(format!("LAN listener note: {err}"));
             }
-            let hosts = self.scanner.discovered_hosts();
-            if hosts.is_empty() {
+            if lan_hosts.is_empty() {
                 ui.weak("Scanning UDP port 49872... Start Hosting on your Windows PC to appear here automatically.");
             } else {
-                for h in hosts {
+                for h in &lan_hosts {
                     ui.horizontal(|ui| {
                         let is_paired = snap
                             .trusted_hosts
                             .iter()
                             .any(|th| th.endpoint_id == h.ticket.endpoint_id);
+                        let is_saved = snap
+                            .saved_hosts
+                            .iter()
+                            .any(|sh| sh.endpoint_id == h.ticket.endpoint_id);
                         let paired_tag = if is_paired { " [Paired]" } else { "" };
                         ui.label(format!(
                             "{} ({}){paired_tag}",
                             h.ticket.host_name,
                             h.source_ip.ip()
                         ));
-                        #[cfg(target_os = "linux")]
-                        {
-                            let btn = ui.add_enabled(!snap.streaming_client, egui::Button::new("Connect"));
-                            if btn.clicked() {
-                                crate::linux::wayland_window::spawn_window(
-                                    self.shared.clone(),
-                                    ctx.clone(),
-                                    crate::linux::wayland_window::WindowMode::LiveStream {
-                                        ticket: h.ticket.clone(),
-                                    },
-                                );
-                            }
+                        let btn = ui.add_enabled(!snap.streaming_client, egui::Button::new("Connect"));
+                        if btn.clicked() {
+                            self.connect_with_ticket(h.ticket.clone(), None, false, ctx);
                         }
-                        #[cfg(windows)]
-                        {
-                            if let Ok(code) = h.ticket.encode() {
-                                let btn = ui.add_enabled(!snap.streaming_client, egui::Button::new("Connect"));
-                                if btn.clicked() {
-                                    self.launch_win_viewer_code(&code, false, &ctx);
+                        if !is_saved && ui.button("Save Host").clicked() {
+                            if let Ok(mut store) =
+                                SavedHostStore::load(crate::identity::saved_hosts_path())
+                            {
+                                let _ = store.upsert_from_ticket(h.ticket.clone(), is_paired);
+                                if let Ok(mut g) = self.shared.lock() {
+                                    g.saved_hosts = store.hosts().to_vec();
                                 }
                             }
                         }
@@ -750,48 +1024,13 @@ impl ReachApp {
                             Err(e) => self.clipboard_note = Some(format!("Invalid pairing code: {e:#}")),
                         }
                     } else {
-                        #[cfg(target_os = "linux")]
-                        {
-                            match ConnectionTicket::decode(&trimmed) {
-                                Ok(ticket) => crate::linux::wayland_window::spawn_window(
-                                    self.shared.clone(),
-                                    ctx.clone(),
-                                    crate::linux::wayland_window::WindowMode::LiveStream { ticket },
-                                ),
-                                Err(e) => self.clipboard_note = Some(format!("Invalid code: {e:#}")),
-                            }
-                        }
-                        #[cfg(windows)]
-                        {
-                            self.launch_win_viewer_code(&trimmed, false, &ctx);
+                        match ConnectionTicket::decode(&trimmed) {
+                            Ok(ticket) => self.connect_with_ticket(ticket, None, false, ctx),
+                            Err(e) => self.clipboard_note = Some(format!("Invalid code: {e:#}")),
                         }
                     }
                 }
             });
-        });
-
-        ui.add_space(8.0);
-        ui.group(|ui| {
-            ui.strong(format!("Paired Hosts ({})", snap.trusted_hosts.len()));
-            if snap.trusted_hosts.is_empty() {
-                ui.weak("No paired hosts recorded on this device yet.");
-            } else {
-                for th in &snap.trusted_hosts {
-                    ui.horizontal(|ui| {
-                        ui.label(format!("• {} ({})", th.name, short_id(&th.endpoint_id)));
-                        if ui.button("Forget").clicked() {
-                            if let Ok(mut store) =
-                                TrustedPeerStore::load(crate::identity::trusted_hosts_path())
-                            {
-                                let _ = store.revoke(&th.endpoint_id);
-                                if let Ok(mut g) = self.shared.lock() {
-                                    g.trusted_hosts = store.peers().to_vec();
-                                }
-                            }
-                        }
-                    });
-                }
-            }
         });
 
         #[cfg(target_os = "linux")]
@@ -872,6 +1111,10 @@ impl ReachApp {
 
                     if ui.add_enabled(!busy, egui::Button::new("8. Test PIN Pairing, Trusted Reconnect & Revoke (5s)")).clicked() {
                         crate::win::diag::spawn_pairing_test(self.shared.clone(), ctx.clone());
+                    }
+
+                    if ui.add_enabled(!busy, egui::Button::new("9. Test Session Takeover & Status Probe (5s)")).clicked() {
+                        crate::win::diag::spawn_takeover_test(self.shared.clone(), ctx.clone());
                     }
                 });
             });

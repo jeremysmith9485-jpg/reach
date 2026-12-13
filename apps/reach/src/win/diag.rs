@@ -34,13 +34,18 @@ pub fn refresh_system_sections(shared: &SharedHandle) {
         reach_net::trust::TrustedPeerStore::load(crate::identity::trusted_hosts_path())
             .map(|s| s.peers().to_vec())
             .unwrap_or_default();
+    let saved_hosts =
+        reach_net::hosts::SavedHostStore::load(crate::identity::saved_hosts_path())
+            .map(|s| s.hosts().to_vec())
+            .unwrap_or_default();
     reach_log::set_section(
         "Device Identity & Trust",
         format!(
-            "Device: {dev_name} ({})\nTrusted Clients: {} | Paired Hosts: {}",
+            "Device: {dev_name} ({})\nTrusted Clients: {} | Paired Hosts: {} | Saved Launcher Hosts: {}",
             reach_net::trust::short_id(&dev_id),
             trusted_peers.len(),
-            trusted_hosts.len()
+            trusted_hosts.len(),
+            saved_hosts.len()
         ),
     );
     reach_log::set_section("Windows Audio (WASAPI)", crate::win::audio::probe_endpoint());
@@ -73,6 +78,7 @@ pub fn refresh_system_sections(shared: &SharedHandle) {
         g.device_name = dev_name;
         g.trusted_peers = trusted_peers;
         g.trusted_hosts = trusted_hosts;
+        g.saved_hosts = saved_hosts;
         let first_dev = monitors
             .iter()
             .find(|m| m.entry.is_virtual)
@@ -481,6 +487,307 @@ async fn run_pairing_end_to_end(shared: SharedHandle) -> Result<String> {
          5. Revoke device -> AuthRequired (blocked again)",
         short_id(&client_id),
         r2.message
+    ))
+}
+
+pub fn spawn_takeover_test(shared: SharedHandle, ctx: egui::Context) {
+    spawn_diag_task(shared, ctx, "Session Takeover & Status Probe Test", move || {
+        let rt = tokio::runtime::Runtime::new()?;
+        let summary = rt.block_on(run_takeover_end_to_end())?;
+        reach_log::set_section("Session Takeover & Status Probe Test", &summary);
+        Ok(summary)
+    });
+}
+
+async fn run_takeover_end_to_end() -> Result<String> {
+    use anyhow::Context;
+    use iroh::endpoint::presets;
+    use iroh::{Endpoint, SecretKey};
+    use reach_net::ticket::ConnectionTicket;
+    use reach_net::trust::{short_id, TrustedPeerStore};
+    use reach_proto::control::{
+        encode_frame, ClientCaps, ClientMsg, Codec, DisplayRequest, FrameDecoder, HostMsg,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
+
+    let tmp_path = std::env::temp_dir().join(format!("reach-takeover-diag-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&tmp_path);
+
+    let host_key = SecretKey::generate();
+    let client_a_key = SecretKey::generate();
+    let client_b_key = SecretKey::generate();
+    let client_a_id = client_a_key.public().to_string();
+    let client_b_id = client_b_key.public().to_string();
+
+    let mut store = TrustedPeerStore::load(&tmp_path)?;
+    store.trust_peer(client_a_id.clone(), "DiagClientA".into())?;
+    store.trust_peer(client_b_id.clone(), "DiagClientB".into())?;
+    let auth = Arc::new(Mutex::new(crate::win::host::HostAuth::new(store, None)));
+
+    let host_ep = Endpoint::builder(presets::N0)
+        .secret_key(host_key)
+        .alpns(vec![reach_proto::ALPN.to_vec()])
+        .bind()
+        .await
+        .context("bind takeover host")?;
+    let client_a = Endpoint::builder(presets::N0)
+        .secret_key(client_a_key)
+        .alpns(vec![reach_proto::ALPN.to_vec()])
+        .bind()
+        .await
+        .context("bind takeover client A")?;
+    let client_b = Endpoint::builder(presets::N0)
+        .secret_key(client_b_key)
+        .alpns(vec![reach_proto::ALPN.to_vec()])
+        .bind()
+        .await
+        .context("bind takeover client B")?;
+
+    let host_addr = host_ep.addr();
+    let ticket = ConnectionTicket {
+        endpoint_id: host_ep.id().to_string(),
+        addrs: host_addr.ip_addrs().copied().collect(),
+        relay_url: host_addr.relay_urls().next().map(|u| u.to_string()),
+        host_name: "DiagTakeoverHost".into(),
+    };
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let slot: Arc<AsyncMutex<Option<crate::win::host::ActiveSessionSlot>>> =
+        Arc::new(AsyncMutex::new(None));
+    let last_display = Arc::new(Mutex::new((0u32, 0u32)));
+
+    let stop_srv = stop.clone();
+    let auth_srv = auth.clone();
+    let slot_srv = slot.clone();
+    let host_ep_srv = host_ep.clone();
+    let last_disp_srv = last_display.clone();
+
+    let srv_task = tokio::spawn(async move {
+        while !stop_srv.load(Ordering::Relaxed) {
+            let inc = tokio::select! {
+                r = host_ep_srv.accept() => r,
+                _ = tokio::time::sleep(Duration::from_millis(40)) => continue,
+            };
+            let Some(inc) = inc else { break };
+            let Ok(mut acc) = inc.accept() else { continue };
+            let _ = acc.alpn().await;
+            let Ok(conn) = acc.await else { continue };
+
+            let auth_c = auth_srv.clone();
+            let slot_c = slot_srv.clone();
+            let disp_c = last_disp_srv.clone();
+            tokio::spawn(async move {
+                let peer_id = conn.remote_id().to_string();
+                let Ok((mut tx, mut rx, mut dec, first)) =
+                    crate::win::host::classify_first_msg(&conn).await
+                else {
+                    return;
+                };
+                let paired = auth_c.lock().unwrap().store.is_trusted(&peer_id);
+                if matches!(first, ClientMsg::StatusProbe) {
+                    let busy_with_peer = auth_c.lock().unwrap().active_peer_id.is_some();
+                    let mut wire = Vec::new();
+                    let _ = encode_frame(
+                        &HostMsg::StatusReply {
+                            host_name: "DiagTakeoverHost".into(),
+                            busy_with_peer,
+                            paired,
+                        },
+                        &mut wire,
+                    );
+                    let _ = tx.write_all(&wire).await;
+                    let _ = tx.finish();
+                    return;
+                }
+                if let ClientMsg::Hello { display, .. } = first {
+                    let (sess_stop, msg_tx, mut msg_rx, done_tx, done_rx_slot) = {
+                        let mut sg = slot_c.lock().await;
+                        if let Some(prev) = sg.take() {
+                            let _ = prev.msg_tx.send(HostMsg::TakenOver);
+                            prev.stop.store(true, Ordering::Relaxed);
+                            let _ = tokio::time::timeout(Duration::from_secs(3), prev.done_rx).await;
+                        }
+                        let sess_stop = Arc::new(AtomicBool::new(false));
+                        let (msg_tx, msg_rx) = mpsc::unbounded_channel::<HostMsg>();
+                        let (done_tx, done_rx) = oneshot::channel::<()>();
+                        *sg = Some(crate::win::host::ActiveSessionSlot {
+                            peer_id: peer_id.clone(),
+                            stop: sess_stop.clone(),
+                            msg_tx: msg_tx.clone(),
+                            done_rx,
+                        });
+                        if let Ok(mut a) = auth_c.lock() {
+                            a.active_peer_id = Some(peer_id);
+                        }
+                        let _ = &done_tx;
+                        (sess_stop, msg_tx, msg_rx, done_tx, ())
+                    };
+                    let _ = done_rx_slot;
+                    *disp_c.lock().unwrap() = (display.width, display.height);
+                    let _ = msg_tx.send(HostMsg::Welcome {
+                        version: reach_proto::PROTOCOL_VERSION,
+                        host_name: "DiagTakeoverHost".into(),
+                    });
+                    let mut wire = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        while let Ok(m) = msg_rx.try_recv() {
+                            wire.clear();
+                            if encode_frame(&m, &mut wire).is_ok() {
+                                let _ = tx.write_all(&wire).await;
+                            }
+                        }
+                        if sess_stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        tokio::select! {
+                            m = msg_rx.recv() => {
+                                if let Some(msg) = m {
+                                    wire.clear();
+                                    if encode_frame(&msg, &mut wire).is_ok() {
+                                        let _ = tx.write_all(&wire).await;
+                                    }
+                                }
+                            }
+                            r = rx.read(&mut buf) => {
+                                match r {
+                                    Ok(Some(n)) => {
+                                        dec.push(&buf[..n]);
+                                        while let Ok(Some(cm)) = dec.next::<ClientMsg>() {
+                                            if matches!(cm, ClientMsg::Goodbye) {
+                                                sess_stop.store(true, Ordering::Relaxed);
+                                            }
+                                        }
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                        }
+                    }
+                    while let Ok(m) = msg_rx.try_recv() {
+                        wire.clear();
+                        if encode_frame(&m, &mut wire).is_ok() {
+                            let _ = tx.write_all(&wire).await;
+                        }
+                    }
+                    let _ = tx.finish();
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    let mut sg = slot_c.lock().await;
+                    if sg.as_ref().is_some_and(|s| Arc::ptr_eq(&s.stop, &sess_stop)) {
+                        *sg = None;
+                        auth_c.lock().unwrap().active_peer_id = None;
+                    }
+                    let _ = done_tx.send(());
+                }
+            });
+        }
+    });
+
+    async fn open_hello(
+        ep: &Endpoint,
+        ticket: &ConnectionTicket,
+        w: u32,
+        h: u32,
+    ) -> Result<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream, FrameDecoder)> {
+        let addr = crate::pairing::endpoint_addr_from_ticket(ticket)?;
+        let conn = ep.connect(addr, reach_proto::ALPN).await?;
+        let (mut tx, mut rx) = conn.open_bi().await?;
+        let mut wire = Vec::new();
+        encode_frame(
+            &ClientMsg::Hello {
+                version: reach_proto::PROTOCOL_VERSION,
+                caps: ClientCaps {
+                    codecs: vec![Codec::H264],
+                    max_width: 3840,
+                    max_height: 2160,
+                    cursor_forwarding: false,
+                    relative_mouse: false,
+                },
+                display: DisplayRequest {
+                    width: w,
+                    height: h,
+                    scale_permille: 1000,
+                    refresh_mhz: 60_000,
+                },
+            },
+            &mut wire,
+        )?;
+        tx.write_all(&wire).await?;
+        let mut dec = FrameDecoder::new();
+        let mut buf = [0u8; 2048];
+        let first = loop {
+            let n = rx.read(&mut buf).await?.context("closed before Welcome")?;
+            dec.push(&buf[..n]);
+            if let Some(m) = dec.next::<HostMsg>()? {
+                break m;
+            }
+        };
+        anyhow::ensure!(matches!(first, HostMsg::Welcome { .. }), "expected Welcome, got {first:?}");
+        Ok((tx, rx, dec))
+    }
+
+    // 1. Client A connects (1280x720) -> Welcome
+    let (_tx_a, mut rx_a, mut dec_a) = open_hello(&client_a, &ticket, 1280, 720).await?;
+
+    // 2. Client B StatusProbe while A is active -> busy_with_peer = true
+    let probe1 = crate::pairing::probe_host_status_with_endpoint(&client_b, &ticket).await?;
+    anyhow::ensure!(
+        probe1.online && probe1.busy_with_peer && probe1.paired,
+        "expected online busy paired status, got {probe1:?}"
+    );
+
+    // 3. Client B connects (1920x1080) -> takes over from Client A cleanly
+    let (mut tx_b, _rx_b, _dec_b) = open_hello(&client_b, &ticket, 1920, 1080).await?;
+    let took_over = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut buf = [0u8; 2048];
+        loop {
+            if let Some(m) = dec_a.next::<HostMsg>()? {
+                return anyhow::Ok(m);
+            }
+            let Some(n) = rx_a.read(&mut buf).await? else {
+                anyhow::bail!("A closed without TakenOver");
+            };
+            dec_a.push(&buf[..n]);
+        }
+    })
+    .await
+    .context("waiting for Client A TakenOver timed out")??;
+    anyhow::ensure!(
+        matches!(took_over, HostMsg::TakenOver),
+        "expected Client A to receive TakenOver, got {took_over:?}"
+    );
+    let new_dim = *last_display.lock().unwrap();
+    anyhow::ensure!(new_dim == (1920, 1080), "expected resized takeover 1920x1080, got {new_dim:?}");
+
+    // 4. Client B disconnects -> StatusProbe reports busy_with_peer = false
+    let mut bye = Vec::new();
+    encode_frame(&ClientMsg::Goodbye, &mut bye)?;
+    let _ = tx_b.write_all(&bye).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let probe2 = crate::pairing::probe_host_status_with_endpoint(&client_b, &ticket).await?;
+    anyhow::ensure!(
+        probe2.online && !probe2.busy_with_peer,
+        "expected idle after Goodbye, got {probe2:?}"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv_task.await;
+    client_a.close().await;
+    client_b.close().await;
+    host_ep.close().await;
+    let _ = std::fs::remove_file(&tmp_path);
+
+    Ok(format!(
+        "4/4 takeover & probe checks PASSED over real iroh QUIC ({} -> {}):\n\
+         1. Client A active at 1280x720\n\
+         2. StatusProbe while busy -> online=true, busy_with_peer=true (no disruption)\n\
+         3. Client B connects at 1920x1080 -> Client A received HostMsg::TakenOver, display resized\n\
+         4. Client B Goodbye -> StatusProbe -> online=true, busy_with_peer=false",
+        short_id(&client_a_id),
+        short_id(&client_b_id)
     ))
 }
 
