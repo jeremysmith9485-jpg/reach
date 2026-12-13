@@ -13,7 +13,7 @@ use hdrhistogram::Histogram;
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, TransportAddr};
 use reach_input::{evdev_to_hid, HID_LEFT_META, HID_RIGHT_META};
-use reach_media::{create_decoder, nvdec, BgraFrame, VideoDecoder};
+use reach_media::{nvdec, BgraFrame, VideoDecoder};
 use reach_net::fec::Reassembler;
 use reach_net::ticket::ConnectionTicket;
 use reach_proto::control::{
@@ -615,8 +615,8 @@ async fn run_net_client(
                                     if let Ok(mut g) = shared.lock() {
                                         g.auth_prompt = Some(crate::state::AuthPromptState {
                                             ticket: ticket_for_auth.clone(),
-                                            host_name,
-                                            pairing_open,
+                                            host_name: host_name.clone(),
+                                            pairing_open: *pairing_open,
                                             message: message.clone(),
                                             prefilled_pin: String::new(),
                                         });
@@ -628,7 +628,7 @@ async fn run_net_client(
                                     stop.store(true, Ordering::Relaxed);
                                 }
                                 HostMsg::Error { message } => {
-                                    let _ = to_wl.send(NetToWayland::Closed(message));
+                                    let _ = to_wl.send(NetToWayland::Closed(message.clone()));
                                     wake_up(&mut wake);
                                     stop.store(true, Ordering::Relaxed);
                                 }

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use eframe::egui;
 use reach_net::discovery::LanScanner;
 use reach_net::ticket::ConnectionTicket;
-use reach_net::trust::{now_unix_secs, short_id, PairingTicket, TrustedPeerStore};
+use reach_net::trust::{short_id, PairingTicket, TrustedPeerStore};
 
 #[cfg(windows)]
 use crate::state::{CaptureBackend, CodecChoice, NetSimPreset};
@@ -433,7 +433,7 @@ impl ReachApp {
                 if !snap.hosting {
                     ui.weak("Start Hosting above to generate a 6-digit pairing PIN & QR code. Unpaired devices are automatically rejected.");
                 } else if let Some(pair) = &snap.active_pairing {
-                    let rem = pair.expires_at_unix.saturating_sub(now_unix_secs());
+                    let rem = pair.expires_at_unix.saturating_sub(reach_net::trust::now_unix_secs());
                     let mins = rem / 60;
                     let secs = rem % 60;
                     ui.horizontal(|ui| {
