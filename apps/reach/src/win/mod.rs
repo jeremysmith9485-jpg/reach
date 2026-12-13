@@ -13,26 +13,41 @@ pub mod viewer;
 use crate::state::SharedHandle;
 
 pub fn run_self_check(shared: &SharedHandle) {
-    diag::refresh_system_sections(shared);
-    if let Ok(rt) = amf::Runtime::load() {
-        if let Ok((dev, _ctx, name)) = capture::create_primary_d3d11_device() {
-            let mut caps = vec![format!("D3D11 Primary Adapter: {name}")];
-            for codec in [
-                reach_proto::control::Codec::Av1,
-                reach_proto::control::Codec::Hevc,
-                reach_proto::control::Codec::H264,
-            ] {
-                let ok = amf::AmfEncoder::new(
-                    &rt,
-                    &dev,
-                    &amf::EncoderConfig { codec, width: 1920, height: 1080, fps: 60, bitrate: 20_000_000 },
-                    true,
-                )
-                .is_ok();
-                caps.push(format!("AMF {codec:?} 1080p60: {}", if ok { "OK" } else { "unavailable" }));
+    // Isolate all COM/DXGI/AMF/WASAPI startup probes onto a worker thread so winit/eframe's
+    // main thread OleInitialize (STA) never collides with MTA initialization.
+    let shared_c = shared.clone();
+    let _ = std::thread::spawn(move || {
+        diag::refresh_system_sections(&shared_c);
+        if let Ok(rt) = amf::Runtime::load() {
+            if let Ok((dev, _ctx, name)) = capture::create_primary_d3d11_device() {
+                let mut caps = vec![format!("D3D11 Primary Adapter: {name}")];
+                for codec in [
+                    reach_proto::control::Codec::Av1,
+                    reach_proto::control::Codec::Hevc,
+                    reach_proto::control::Codec::H264,
+                ] {
+                    let ok = amf::AmfEncoder::new(
+                        &rt,
+                        &dev,
+                        &amf::EncoderConfig {
+                            codec,
+                            width: 1920,
+                            height: 1080,
+                            fps: 60,
+                            bitrate: 20_000_000,
+                        },
+                        true,
+                    )
+                    .is_ok();
+                    caps.push(format!(
+                        "AMF {codec:?} 1080p60: {}",
+                        if ok { "OK" } else { "unavailable" }
+                    ));
+                }
+                reach_log::set_section("Windows AMF Encoder Probe", caps.join("\n"));
             }
-            reach_log::set_section("Windows AMF Encoder Probe", caps.join("\n"));
         }
-    }
-    reach_log::set_section("Windows AMF Decoder Probe", reach_media::amf_dec::probe());
+        reach_log::set_section("Windows AMF Decoder Probe", reach_media::amf_dec::probe());
+    })
+    .join();
 }

@@ -222,13 +222,16 @@ unsafe fn init_render_client() -> Result<(IAudioClient, IAudioRenderClient, u32)
 }
 
 pub fn probe_endpoint() -> String {
-    match WasapiLoopback::open() {
+    // Run COM MTA initialization on a worker thread so the main UI thread stays free for OleInitialize (STA).
+    std::thread::spawn(|| match WasapiLoopback::open() {
         Ok(lb) => format!(
             "Default Render Loopback (48kHz stereo f32): OK (buffer {} frames)",
             lb.buffer_frames
         ),
         Err(e) => format!("Default Render Loopback: UNAVAILABLE ({e:#})"),
-    }
+    })
+    .join()
+    .unwrap_or_else(|_| "Default Render Loopback: probe thread panicked".into())
 }
 
 pub fn spawn_host_audio_thread(
