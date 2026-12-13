@@ -9,6 +9,7 @@ use eframe::egui;
 use hdrhistogram::Histogram;
 use iroh::endpoint::{presets, Connection, QuicTransportConfig};
 use iroh::{Endpoint, SecretKey};
+use reach_net::abr::{AbrConfig, AbrController, NetImpairment};
 use reach_net::discovery::LanBroadcaster;
 use reach_net::fec::{FrameMeta, Packetizer, PacketizerConfig};
 use reach_net::ticket::ConnectionTicket;
@@ -45,7 +46,9 @@ impl HostController {
                         return;
                     }
                 };
-                if let Err(e) = rt.block_on(run_host(shared.clone(), settings, stop_bg, ctx.clone())) {
+                if let Err(e) =
+                    rt.block_on(run_host(shared.clone(), settings, stop_bg, Some(ctx.clone()), false))
+                {
                     tracing::error!("host stopped with error: {e:#}");
                     if let Ok(mut g) = shared.lock() {
                         g.status_badge = format!("Host error: {e}");
@@ -74,15 +77,18 @@ impl Drop for HostController {
     }
 }
 
-fn secret_key_path() -> PathBuf {
+fn secret_key_path(is_service: bool) -> PathBuf {
+    if is_service {
+        return PathBuf::from(crate::win::service::PROGRAM_DATA_DIR).join("secret.key");
+    }
     if let Some(base) = std::env::var_os("LOCALAPPDATA") {
         return PathBuf::from(base).join("Reach").join("secret.key");
     }
     std::env::temp_dir().join("reach-secret.key")
 }
 
-fn load_or_create_secret_key() -> SecretKey {
-    let path = secret_key_path();
+fn load_or_create_secret_key(is_service: bool) -> SecretKey {
+    let path = secret_key_path(is_service);
     if let Ok(bytes) = std::fs::read(&path) {
         if bytes.len() == 32 {
             let mut arr = [0u8; 32];
@@ -125,13 +131,29 @@ fn choose_codec(settings: &HostSettings, client_codecs: &[Codec]) -> Codec {
     Codec::H264
 }
 
+fn request_repaint(ctx: Option<&egui::Context>) {
+    if let Some(c) = ctx {
+        c.request_repaint();
+    }
+}
+
+pub async fn run_headless_host(
+    shared: SharedHandle,
+    settings: HostSettings,
+    stop: Arc<AtomicBool>,
+    is_service: bool,
+) -> Result<()> {
+    run_host(shared, settings, stop, None, is_service).await
+}
+
 async fn run_host(
     shared: SharedHandle,
     settings: HostSettings,
     stop: Arc<AtomicBool>,
-    egui_ctx: egui::Context,
+    egui_ctx: Option<egui::Context>,
+    is_service: bool,
 ) -> Result<()> {
-    let secret = load_or_create_secret_key();
+    let secret = load_or_create_secret_key(is_service);
     let ep = Endpoint::builder(presets::N0)
         .secret_key(secret)
         .alpns(vec![reach_proto::ALPN.to_vec()])
@@ -151,14 +173,18 @@ async fn run_host(
     let ticket_str = ticket.encode()?;
     tracing::info!("hosting started; endpoint_id={}, addrs={:?}", ticket.endpoint_id, ticket.addrs);
 
+    if is_service {
+        crate::win::service::write_service_status(Some(&ticket_str), "Hosting (waiting for connection)");
+    }
+
     let _broadcaster = LanBroadcaster::start(ticket);
     if let Ok(mut g) = shared.lock() {
         g.hosting = true;
-        g.host_ticket = Some(ticket_str);
+        g.host_ticket = Some(ticket_str.clone());
         g.status_badge = "Hosting (waiting for connection)".into();
         g.host_stats_line.clear();
     }
-    egui_ctx.request_repaint();
+    request_repaint(egui_ctx.as_ref());
 
     let mut active_cancel: Option<Arc<AtomicBool>> = None;
     let mut active_tx: Option<mpsc::UnboundedSender<HostMsg>> = None;
@@ -209,6 +235,7 @@ async fn run_host(
         let settings_c = settings.clone();
         let stop_master = stop.clone();
         let ctx_c = egui_ctx.clone();
+        let svc_ticket = ticket_str.clone();
         tokio::spawn(async move {
             if let Err(e) = handle_session(
                 conn,
@@ -219,10 +246,14 @@ async fn run_host(
                 msg_tx,
                 msg_rx,
                 ctx_c.clone(),
+                is_service,
             )
             .await
             {
                 tracing::warn!("session ended with error: {e:#}");
+            }
+            if is_service {
+                crate::win::service::write_service_status(Some(&svc_ticket), "Hosting (waiting for connection)");
             }
             if let Ok(mut g) = shared_c.lock() {
                 if g.hosting {
@@ -230,7 +261,7 @@ async fn run_host(
                     g.status_badge = "Hosting (waiting for connection)".into();
                 }
             }
-            ctx_c.request_repaint();
+            request_repaint(ctx_c.as_ref());
         });
     }
 
@@ -238,13 +269,16 @@ async fn run_host(
         prev.store(true, Ordering::Relaxed);
     }
     ep.close().await;
+    if is_service {
+        crate::win::service::write_service_status(None, "Stopped");
+    }
     if let Ok(mut g) = shared.lock() {
         g.hosting = false;
         g.host_ticket = None;
         g.host_peer = None;
         g.status_badge = "Idle".into();
     }
-    egui_ctx.request_repaint();
+    request_repaint(egui_ctx.as_ref());
     tracing::info!("hosting stopped");
     Ok(())
 }
@@ -258,7 +292,8 @@ async fn handle_session(
     master_stop: Arc<AtomicBool>,
     msg_tx: mpsc::UnboundedSender<HostMsg>,
     mut msg_rx: mpsc::UnboundedReceiver<HostMsg>,
-    egui_ctx: egui::Context,
+    egui_ctx: Option<egui::Context>,
+    is_service: bool,
 ) -> Result<()> {
     let peer = conn.remote_id().to_string();
     tracing::info!("client connected: {peer}");
@@ -266,7 +301,7 @@ async fn handle_session(
         g.host_peer = Some(peer.clone());
         g.status_badge = format!("Streaming to {}...", &peer[..8.min(peer.len())]);
     }
-    egui_ctx.request_repaint();
+    request_repaint(egui_ctx.as_ref());
 
     let (mut send_stream, mut recv_stream) = conn.accept_bi().await.context("accept_bi control")?;
 
@@ -330,6 +365,11 @@ async fn handle_session(
     if is_virtual && settings.live_resize_virtual {
         if let Err(e) = vdd::set_mode(initial_display.width, initial_display.height, 60) {
             tracing::warn!("initial VDD resize failed: {e:#}");
+            if format!("{e:#}").contains("SETMODE_ACCESS_DENIED") {
+                if let Ok(mut g) = shared.lock() {
+                    g.vdd_needs_update = true;
+                }
+            }
         }
     }
 
@@ -357,6 +397,7 @@ async fn handle_session(
     let epoch = Instant::now();
     let injector = Arc::new(Mutex::new(InputInjector::default()));
     let force_keyframe = Arc::new(AtomicBool::new(true));
+    let abr_kf_reqs = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let force_resize_now = Arc::new(AtomicBool::new(false));
     let mouse_policy = Arc::new(Mutex::new(MouseModePolicy::Auto));
     let pending_resize: Arc<Mutex<Option<(DisplayRequest, Instant)>>> = Arc::new(Mutex::new(None));
@@ -376,6 +417,9 @@ async fn handle_session(
                 if last_rect_refresh.elapsed() > Duration::from_secs(1) {
                     mon_rect = monitor_rect_for_device(&target_dev);
                     last_rect_refresh = Instant::now();
+                    if is_service {
+                        crate::win::service::attach_to_input_desktop();
+                    }
                 }
                 match datagram::kind_of(&d) {
                     Ok(DatagramKind::MouseAbs) => {
@@ -398,6 +442,7 @@ async fn handle_session(
     let ctrl_task = {
         let injector = injector.clone();
         let force_keyframe = force_keyframe.clone();
+        let abr_kf_reqs = abr_kf_reqs.clone();
         let force_resize_now = force_resize_now.clone();
         let mouse_policy = mouse_policy.clone();
         let pending_resize = pending_resize.clone();
@@ -444,6 +489,7 @@ async fn handle_session(
                         }
                         ClientMsg::RequestKeyframe => {
                             force_keyframe.store(true, Ordering::Relaxed);
+                            abr_kf_reqs.fetch_add(1, Ordering::Relaxed);
                         }
                         ClientMsg::Ping { client_ts_us } => {
                             let _ = msg_tx.send(HostMsg::Pong {
@@ -486,6 +532,7 @@ async fn handle_session(
         let msg_tx = msg_tx.clone();
         let target_dev = target_device.clone();
         let egui_ctx = egui_ctx.clone();
+        let abr_kf_reqs = abr_kf_reqs.clone();
         std::thread::Builder::new()
             .name("reach-host-capture".into())
             .spawn(move || {
@@ -501,10 +548,12 @@ async fn handle_session(
                     master_stop,
                     msg_tx,
                     force_keyframe,
+                    abr_kf_reqs,
                     force_resize_now,
                     mouse_policy,
                     pending_resize,
                     egui_ctx,
+                    is_service,
                 ) {
                     tracing::error!("capture/encode loop error: {e:#}");
                     sess_stop.store(true, Ordering::Relaxed);
@@ -554,17 +603,31 @@ fn capture_encode_loop(
     master_stop: Arc<AtomicBool>,
     msg_tx: mpsc::UnboundedSender<HostMsg>,
     force_keyframe: Arc<AtomicBool>,
+    abr_kf_reqs: Arc<std::sync::atomic::AtomicU64>,
     force_resize_now: Arc<AtomicBool>,
     mouse_policy: Arc<Mutex<MouseModePolicy>>,
     pending_resize: Arc<Mutex<Option<(DisplayRequest, Instant)>>>,
-    egui_ctx: egui::Context,
+    egui_ctx: Option<egui::Context>,
+    is_service: bool,
 ) -> Result<()> {
+    if is_service {
+        crate::win::service::attach_to_input_desktop();
+    }
     let mut cap = Capturer::open(settings.capture_backend, &target_device)?;
     tracing::info!("host capturer adapter: {}", cap.adapter_name());
     if settings.gpu_priority {
         gpu_priority::raise(cap.device());
     }
     let rt = Runtime::load()?;
+    let max_bps = (settings.bitrate_mbps as u64 * 1_000_000).max(3_000_000);
+    let mut abr = AbrController::new(AbrConfig {
+        min_bps: 3_000_000,
+        max_bps,
+        initial_bps: max_bps,
+    });
+    let mut net_sim = settings.net_sim.config().map(NetImpairment::new);
+    let mut last_abr_tick = Instant::now();
+
     let (mut cur_w, mut cur_h) = cap.size();
     let mut enc = AmfEncoder::new(
         &rt,
@@ -574,7 +637,7 @@ fn capture_encode_loop(
             width: cur_w & !1,
             height: cur_h & !1,
             fps: 60,
-            bitrate: settings.bitrate_mbps as u64 * 1_000_000,
+            bitrate: abr.current_bps(),
         },
         true,
     )?;
@@ -589,6 +652,7 @@ fn capture_encode_loop(
     });
 
     let mut frame_id = 0u32;
+    let mut gen_frames = 0u64;
     let mut bits = Vec::with_capacity(512 * 1024);
     let mut dgram_buf = Vec::with_capacity(1500);
     let mut cursor = CursorTracker::new();
@@ -611,6 +675,9 @@ fn capture_encode_loop(
         if is_virtual && settings.live_resize_virtual {
             if settings.freeze_on_fullscreen && last_fs_poll.elapsed() >= Duration::from_millis(250) {
                 last_fs_poll = Instant::now();
+                if is_service {
+                    crate::win::service::attach_to_input_desktop();
+                }
                 let fs_app = crate::win::fullscreen::detect_fullscreen_on_monitor(last_rect);
                 let now_frozen = fs_app.is_some();
                 if now_frozen != resize_frozen {
@@ -623,7 +690,7 @@ fn capture_encode_loop(
                         g.host_resize_frozen = resize_frozen;
                         g.host_fullscreen_app = fs_app;
                     }
-                    egui_ctx.request_repaint();
+                    request_repaint(egui_ctx.as_ref());
                 } else if resize_frozen {
                     if let Ok(mut g) = shared.lock() {
                         if g.host_fullscreen_app != fs_app {
@@ -657,6 +724,11 @@ fn capture_encode_loop(
                     if (rw, rh) != (cur_w & !1, cur_h & !1) {
                         if let Err(e) = vdd::set_mode(rw, rh, 60) {
                             tracing::warn!("live resize to {rw}x{rh} failed: {e:#}");
+                            if format!("{e:#}").contains("SETMODE_ACCESS_DENIED") {
+                                if let Ok(mut g) = shared.lock() {
+                                    g.vdd_needs_update = true;
+                                }
+                            }
                         } else {
                             last_rect = monitor_rect_for_device(&target_device);
                         }
@@ -669,6 +741,11 @@ fn capture_encode_loop(
                     if (rw, rh) != (cur_w & !1, cur_h & !1) {
                         if let Err(e) = vdd::set_mode(rw, rh, 60) {
                             tracing::warn!("deferred resize to {rw}x{rh} failed: {e:#}");
+                            if format!("{e:#}").contains("SETMODE_ACCESS_DENIED") {
+                                if let Ok(mut g) = shared.lock() {
+                                    g.vdd_needs_update = true;
+                                }
+                            }
                         } else {
                             last_rect = monitor_rect_for_device(&target_device);
                         }
@@ -700,6 +777,27 @@ fn capture_encode_loop(
             }
         }
 
+        // Periodic ABR evaluation (queueing delay + keyframe loss requests + bufferbloat drops).
+        if settings.adaptive_bitrate && last_abr_tick.elapsed() >= Duration::from_millis(250) {
+            last_abr_tick = Instant::now();
+            let kfs = abr_kf_reqs.swap(0, Ordering::Relaxed);
+            for _ in 0..kfs {
+                abr.on_keyframe_request();
+            }
+            if let Some(rtt) = conn.paths().iter().find(|p| p.is_selected()).map(|p| p.rtt()) {
+                abr.on_rtt_ms(rtt.as_secs_f64() * 1e3);
+            }
+            if let Some(new_bps) = abr.tick(Instant::now()) {
+                enc.set_bitrate(new_bps);
+                tracing::info!(
+                    "ABR {} -> {:.1} Mbps (fec {}%)",
+                    abr.state_label(),
+                    new_bps as f64 / 1e6,
+                    abr.fec_parity_permille() as f64 / 10.0
+                );
+            }
+        }
+
         let Some(frame) = cap.acquire(16)? else {
             continue;
         };
@@ -710,6 +808,7 @@ fn capture_encode_loop(
             cur_w = fw;
             cur_h = fh;
             stream_gen = stream_gen.wrapping_add(1);
+            gen_frames = 0;
             enc = AmfEncoder::new(
                 &rt,
                 cap.device(),
@@ -718,7 +817,7 @@ fn capture_encode_loop(
                     width: cur_w,
                     height: cur_h,
                     fps: 60,
-                    bitrate: settings.bitrate_mbps as u64 * 1_000_000,
+                    bitrate: abr.current_bps(),
                 },
                 true,
             )?;
@@ -735,7 +834,8 @@ fn capture_encode_loop(
 
         let cap_ts = epoch.elapsed().as_micros() as u64;
         let t_enc0 = Instant::now();
-        let req_kf = force_keyframe.swap(false, Ordering::Relaxed);
+        // Force IDR on frame 0 and frame 4 of every stream generation so cold GPU decoders lock on cleanly.
+        let req_kf = force_keyframe.swap(false, Ordering::Relaxed) || gen_frames == 4;
         let is_kf = enc.encode_texture(&frame.texture, req_kf, &mut bits)?;
         let _ = h_enc.record(t_enc0.elapsed().as_micros().max(1) as u64);
 
@@ -744,13 +844,19 @@ fn capture_encode_loop(
         // Drop frame rather than building bufferbloat if socket send buffer is nearly full.
         if space < bits.len() + bits.len() / 5 + 4096 {
             dropped_bp += 1;
+            abr.on_backpressure_drop();
             force_keyframe.store(true, Ordering::Relaxed);
             continue;
         }
 
+        let parity_permille = if settings.adaptive_bitrate {
+            abr.fec_parity_permille()
+        } else {
+            100
+        };
         let mut pk = Packetizer::new(PacketizerConfig {
             max_datagram: max_dgram,
-            parity_permille: 100,
+            parity_permille: parity_permille as u32,
             min_parity: 1,
         })?;
         let meta = FrameMeta {
@@ -760,12 +866,19 @@ fn capture_encode_loop(
             flags: VideoFlags(if is_kf { VideoFlags::KEYFRAME } else { 0 }),
         };
         pk.packetize(&bits, meta, |d| {
+            let now = Instant::now();
+            if let Some(sim) = net_sim.as_mut() {
+                if sim.should_drop(d.len(), now) {
+                    return;
+                }
+            }
             dgram_buf.clear();
             dgram_buf.extend_from_slice(d);
             let _ = conn.send_datagram(Bytes::copy_from_slice(&dgram_buf));
             sent_bytes += d.len() as u64;
         })?;
         sent_frames += 1;
+        gen_frames += 1;
         frame_id = frame_id.wrapping_add(1);
 
         if last_report.elapsed() >= Duration::from_secs(1) {
@@ -773,15 +886,21 @@ fn capture_encode_loop(
             let mbps = sent_bytes as f64 * 8.0 / 1e6 / secs;
             let p50 = h_enc.value_at_quantile(0.5) as f64 / 1e3;
             let p99 = h_enc.value_at_quantile(0.99) as f64 / 1e3;
+            let sim_tag = net_sim
+                .as_ref()
+                .map(|s| format!(" | sim-drop {}/{}", s.dropped_loss, s.dropped_cap))
+                .unwrap_or_default();
             let line = format!(
-                "{codec:?} {cur_w}x{cur_h} ({}) | {sent_frames} fps {mbps:.1} Mbps | enc p50 {p50:.2}ms p99 {p99:.2}ms | bp-drops {dropped_bp}",
-                if enc.bgra_direct { "BGRA" } else { "NV12" }
+                "{codec:?} {cur_w}x{cur_h} ({}) | {sent_frames} fps {mbps:.1} Mbps (target {:.1}M fec {:.0}%) | enc p50 {p50:.2}ms p99 {p99:.2}ms | bp-drops {dropped_bp}{sim_tag}",
+                if enc.bgra_direct { "BGRA" } else { "NV12" },
+                abr.current_bps() as f64 / 1e6,
+                parity_permille as f64 / 10.0,
             );
             reach_log::set_section("Live Host Stream", &line);
             if let Ok(mut g) = shared.lock() {
                 g.host_stats_line = line;
             }
-            egui_ctx.request_repaint();
+            request_repaint(egui_ctx.as_ref());
             sent_frames = 0;
             dropped_bp = 0;
             sent_bytes = 0;

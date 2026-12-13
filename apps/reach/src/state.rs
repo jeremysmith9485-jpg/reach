@@ -70,12 +70,55 @@ impl MonitorEntry {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetSimPreset {
+    Off,
+    Loss2Pct,
+    StarlinkJitter,
+    Tight10Mbps,
+}
+
+impl NetSimPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off (Real Network)",
+            Self::Loss2Pct => "Simulated 2% Packet Loss",
+            Self::StarlinkJitter => "Simulated Starlink CGNAT (2% loss + 20ms jitter + 15 Mbps)",
+            Self::Tight10Mbps => "Simulated 10 Mbps Bottleneck (Tests ABR Backoff)",
+        }
+    }
+
+    pub fn config(self) -> Option<reach_net::abr::ImpairmentConfig> {
+        use reach_net::abr::ImpairmentConfig;
+        match self {
+            Self::Off => None,
+            Self::Loss2Pct => Some(ImpairmentConfig {
+                loss_permille: 20,
+                extra_latency_ms: 0,
+                bandwidth_cap_kbps: 0,
+            }),
+            Self::StarlinkJitter => Some(ImpairmentConfig {
+                loss_permille: 20,
+                extra_latency_ms: 20,
+                bandwidth_cap_kbps: 15_000,
+            }),
+            Self::Tight10Mbps => Some(ImpairmentConfig {
+                loss_permille: 10,
+                extra_latency_ms: 15,
+                bandwidth_cap_kbps: 10_000,
+            }),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct HostSettings {
     pub target_device: String,
     pub capture_backend: CaptureBackend,
     pub codec: CodecChoice,
     pub bitrate_mbps: u32,
+    pub adaptive_bitrate: bool,
+    pub net_sim: NetSimPreset,
     pub gpu_priority: bool,
     pub solo_virtual_display: bool,
     pub live_resize_virtual: bool,
@@ -90,6 +133,8 @@ impl Default for HostSettings {
             capture_backend: CaptureBackend::Wgc,
             codec: CodecChoice::Auto,
             bitrate_mbps: 30,
+            adaptive_bitrate: true,
+            net_sim: NetSimPreset::Off,
             gpu_priority: true,
             solo_virtual_display: false,
             live_resize_virtual: true,
@@ -120,7 +165,12 @@ pub struct SharedState {
     pub monitors: Vec<MonitorEntry>,
     pub vdd_installed: bool,
     pub vdd_pipe_ok: bool,
+    pub vdd_needs_update: bool,
     pub is_elevated: bool,
+
+    pub service_running: bool,
+    pub service_status: String,
+    pub service_ticket: Option<String>,
 
     #[allow(dead_code)]
     pub linux_diag_summary: String,

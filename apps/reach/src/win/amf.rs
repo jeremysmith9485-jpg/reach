@@ -424,6 +424,29 @@ impl AmfEncoder {
         })
     }
 
+    pub fn set_bitrate(&mut self, bitrate: u64) {
+        use reach_amf_sys::props::*;
+        let peak = bitrate.saturating_mul(12) / 10;
+        let vbv = (bitrate / 60).max(250_000);
+        match self.codec {
+            Codec::H264 => {
+                self.enc.try_set(AVC_TARGET_BITRATE, v_i64(bitrate as i64));
+                self.enc.try_set(AVC_PEAK_BITRATE, v_i64(peak as i64));
+                self.enc.try_set(AVC_VBV_BUFFER_SIZE, v_i64(vbv as i64));
+            }
+            Codec::Hevc => {
+                self.enc.try_set(HEVC_TARGET_BITRATE, v_i64(bitrate as i64));
+                self.enc.try_set(HEVC_PEAK_BITRATE, v_i64(peak as i64));
+                self.enc.try_set(HEVC_VBV_BUFFER_SIZE, v_i64(vbv as i64));
+            }
+            Codec::Av1 => {
+                self.enc.try_set(AV1_TARGET_BITRATE, v_i64(bitrate as i64));
+                self.enc.try_set(AV1_PEAK_BITRATE, v_i64(peak as i64));
+                self.enc.try_set(AV1_VBV_BUFFER_SIZE, v_i64(vbv as i64));
+            }
+        }
+    }
+
     pub fn encode_texture(
         &mut self,
         tex: &ID3D11Texture2D,

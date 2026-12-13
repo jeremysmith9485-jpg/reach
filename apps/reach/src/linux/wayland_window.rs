@@ -508,6 +508,7 @@ async fn run_net_client(
     let shared_dec = shared.clone();
     let ctx_dec = egui_ctx.clone();
     let rtt_dec = rtt_ms.clone();
+    let ctrl_kf = ctrl_tx.clone();
     let mut wake_dec = wake.try_clone()?;
     std::thread::Builder::new()
         .name("reach-client-decode".into())
@@ -516,6 +517,7 @@ async fn run_net_client(
             let mut hist = Histogram::<u64>::new_with_bounds(1, 10_000_000, 3).unwrap();
             let mut fps = 0u64;
             let mut last_rep = Instant::now();
+            let mut last_kf_req = Instant::now() - Duration::from_secs(1);
             while !dec_stop.load(Ordering::Relaxed) {
                 while let Ok((new_c, w, h)) = codec_rx.try_recv() {
                     if decoder.as_ref().map(|d| d.codec()) != Some(new_c) {
@@ -523,6 +525,8 @@ async fn run_net_client(
                             Ok(d) => {
                                 tracing::info!("decoder active: {} ({new_c:?} {w}x{h})", d.name());
                                 decoder = Some(d);
+                                let _ = ctrl_kf.send(ClientMsg::RequestKeyframe);
+                                last_kf_req = Instant::now();
                             }
                             Err(e) => {
                                 tracing::error!("failed to init decoder for {new_c:?}: {e:#}");
@@ -545,7 +549,13 @@ async fn run_net_client(
                                 wake_up(&mut wake_dec);
                             }
                             Ok(None) => {}
-                            Err(e) => tracing::warn!("decode error: {e:#}"),
+                            Err(e) => {
+                                tracing::warn!("decode error: {e:#}");
+                                if last_kf_req.elapsed() >= Duration::from_millis(500) {
+                                    let _ = ctrl_kf.send(ClientMsg::RequestKeyframe);
+                                    last_kf_req = Instant::now();
+                                }
+                            }
                         }
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}

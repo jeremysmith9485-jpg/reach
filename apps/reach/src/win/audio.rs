@@ -240,7 +240,7 @@ pub fn spawn_host_audio_thread(
     epoch: Instant,
     sess_stop: Arc<AtomicBool>,
     master_stop: Arc<AtomicBool>,
-    egui_ctx: egui::Context,
+    egui_ctx: Option<egui::Context>,
 ) -> JoinHandle<()> {
     std::thread::Builder::new()
         .name("reach-host-audio".into())
@@ -260,7 +260,7 @@ fn host_audio_loop(
     epoch: Instant,
     sess_stop: Arc<AtomicBool>,
     master_stop: Arc<AtomicBool>,
-    egui_ctx: egui::Context,
+    egui_ctx: Option<egui::Context>,
 ) -> Result<()> {
     let mut loopback = WasapiLoopback::open()?;
     let mut encoder = AudioOpusEncoder::new(96_000)?;
@@ -304,7 +304,9 @@ fn host_audio_loop(
             if let Ok(mut g) = shared.lock() {
                 g.host_audio_stats = line;
             }
-            egui_ctx.request_repaint();
+            if let Some(c) = egui_ctx.as_ref() {
+                c.request_repaint();
+            }
             pkts_1s = 0;
             bytes_1s = 0;
             peak = -120.0;

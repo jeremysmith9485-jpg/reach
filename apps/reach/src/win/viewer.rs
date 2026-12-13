@@ -725,6 +725,7 @@ async fn run_viewer_client(
     let fec_lost_c = fec_lost_atomic.clone();
     let apkt_c = audio_pkts_atomic.clone();
     let apeak_c = audio_peak_bits.clone();
+    let ctrl_kf = ctrl_tx.clone();
 
     let vdec_thread = std::thread::Builder::new()
         .name("reach-viewer-vdec".into())
@@ -736,6 +737,7 @@ async fn run_viewer_client(
             let mut fps = 0u64;
             let mut frame_seq = 0u64;
             let mut last_rep = Instant::now();
+            let mut last_kf_req = Instant::now() - Duration::from_secs(1);
 
             while !stop_vdec.load(Ordering::Relaxed) {
                 while let Ok((c, w, h)) = vcodec_rx.try_recv() {
@@ -750,6 +752,8 @@ async fn run_viewer_client(
                                     g.stream_size = (w, h);
                                 }
                                 dec = Some(d);
+                                let _ = ctrl_kf.send(ClientMsg::RequestKeyframe);
+                                last_kf_req = Instant::now();
                             }
                             Err(e) => {
                                 tracing::error!("viewer decoder init failed ({c:?}): {e:#}");
@@ -775,7 +779,13 @@ async fn run_viewer_client(
                                 ctx_vdec.request_repaint_of(viewer_viewport_id());
                             }
                             Ok(None) => {}
-                            Err(e) => tracing::warn!("viewer decode error: {e:#}"),
+                            Err(e) => {
+                                tracing::warn!("viewer decode error: {e:#}");
+                                if last_kf_req.elapsed() >= Duration::from_millis(500) {
+                                    let _ = ctrl_kf.send(ClientMsg::RequestKeyframe);
+                                    last_kf_req = Instant::now();
+                                }
+                            }
                         }
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}

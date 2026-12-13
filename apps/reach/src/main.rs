@@ -16,6 +16,18 @@ struct Cli {
     /// Run non-destructive system/GPU/display probes, print diagnostic report, and exit.
     #[arg(long)]
     self_check: bool,
+    /// Windows SCM service dispatcher entrypoint (do not invoke manually).
+    #[arg(long, hide = true)]
+    service_run: bool,
+    /// Interactive console session agent spawned by ReachHost service (do not invoke manually).
+    #[arg(long, hide = true)]
+    session_agent: bool,
+    /// Elevated action: install/update and start the ReachHost Windows background service.
+    #[arg(long, hide = true)]
+    service_install: bool,
+    /// Elevated action: stop and uninstall the ReachHost Windows background service.
+    #[arg(long, hide = true)]
+    service_uninstall: bool,
 }
 
 fn app_icon() -> egui::IconData {
@@ -42,6 +54,33 @@ fn app_icon() -> egui::IconData {
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+
+    #[cfg(windows)]
+    {
+        if cli.service_run {
+            return win::service::run_service_dispatcher();
+        }
+        if cli.session_agent {
+            return win::service::run_session_agent();
+        }
+        if cli.service_install {
+            unsafe {
+                let _ = windows::Win32::System::Console::AttachConsole(
+                    windows::Win32::System::Console::ATTACH_PARENT_PROCESS,
+                );
+            }
+            return win::service::run_install();
+        }
+        if cli.service_uninstall {
+            unsafe {
+                let _ = windows::Win32::System::Console::AttachConsole(
+                    windows::Win32::System::Console::ATTACH_PARENT_PROCESS,
+                );
+            }
+            return win::service::run_uninstall();
+        }
+    }
+
     reach_log::init("reach");
     let shared = state::new_shared();
 

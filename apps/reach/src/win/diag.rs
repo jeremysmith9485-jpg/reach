@@ -17,7 +17,17 @@ pub fn refresh_system_sections(shared: &SharedHandle) {
     let vdd_present = vdd::is_vdd_device_present();
     let pipe_ok = vdd::pipe_command("PING").map(|r| r.contains("PONG")).unwrap_or(false);
     let amf_ok = Runtime::load().is_ok();
+    let (svc_running, svc_status) = crate::win::service::query_service_status();
+    let svc_ticket = if svc_running {
+        crate::win::service::read_service_ticket()
+    } else {
+        None
+    };
     reach_log::set_section("Windows Audio (WASAPI)", crate::win::audio::probe_endpoint());
+    reach_log::set_section(
+        "Windows Background Service",
+        format!("ReachHost Service: {svc_status} (ticket_present={})", svc_ticket.is_some()),
+    );
 
     let mut lines = vec![
         format!("Process Elevated (Admin): {elevated}"),
@@ -36,6 +46,9 @@ pub fn refresh_system_sections(shared: &SharedHandle) {
         g.is_elevated = elevated;
         g.vdd_installed = vdd_present;
         g.vdd_pipe_ok = pipe_ok;
+        g.service_running = svc_running;
+        g.service_status = svc_status;
+        g.service_ticket = svc_ticket;
         let first_dev = monitors
             .iter()
             .find(|m| m.entry.is_virtual)
@@ -151,6 +164,92 @@ pub fn spawn_capture_benchmark(
 pub fn spawn_audio_test(shared: SharedHandle, ctx: egui::Context) {
     spawn_diag_task(shared, ctx, "Audio Capture & Opus 5ms Test (3s)", move || {
         crate::win::audio::run_audio_diagnostic(Duration::from_secs(3))
+    });
+}
+
+pub fn spawn_abr_fec_test(shared: SharedHandle, ctx: egui::Context) {
+    spawn_diag_task(shared, ctx, "Adaptive Bitrate & 2% Loss FEC Test (6s)", move || {
+        use reach_net::abr::{AbrConfig, AbrController, ImpairmentConfig, NetImpairment};
+        use reach_net::fec::{FrameMeta, Packetizer, PacketizerConfig, Reassembler};
+        use reach_proto::datagram::VideoFlags;
+
+        let mut abr = AbrController::new(AbrConfig {
+            min_bps: 3_000_000,
+            max_bps: 30_000_000,
+            initial_bps: 30_000_000,
+        });
+        let mut sim = NetImpairment::new(ImpairmentConfig {
+            loss_permille: 20, // 2% packet loss
+            extra_latency_ms: 20,
+            bandwidth_cap_kbps: 14_000,
+        });
+        let mut reasm = Reassembler::new();
+        let mut min_bps = abr.current_bps();
+        let mut max_fec = abr.fec_parity_permille();
+        let start = Instant::now();
+        let mut frames_ok = 0u64;
+        let mut last_lost = 0u64;
+        let mut last_tick = Instant::now();
+
+        for frame_id in 0..360u32 {
+            // 0..120 clean, 120..240 impaired (2% loss + 25ms queueing delay), 240..360 recovery
+            let impaired = (120..240).contains(&frame_id);
+            abr.on_rtt_ms(if impaired { 28.0 } else { 2.0 });
+
+            let target = abr.current_bps();
+            let frame_bytes = ((target / 8) / 60).clamp(4_000, 90_000) as usize;
+            let payload = vec![((frame_id & 0xFF) as u8).wrapping_add(1); frame_bytes];
+            let mut pk = Packetizer::new(PacketizerConfig {
+                max_datagram: 1160,
+                parity_permille: abr.fec_parity_permille() as u32,
+                min_parity: 1,
+            })?;
+            let meta = FrameMeta {
+                frame_id,
+                capture_ts_us: frame_id as u64 * 16_667,
+                stream_gen: 0,
+                flags: VideoFlags(if frame_id % 60 == 0 { VideoFlags::KEYFRAME } else { 0 }),
+            };
+            let now = start + Duration::from_millis(frame_id as u64 * 16);
+            pk.packetize(&payload, meta, |d| {
+                if impaired && sim.should_drop(d.len(), now) {
+                    return;
+                }
+                if let Some(reassembled) = reasm.push(d) {
+                    if reassembled.data.len() == payload.len() {
+                        frames_ok += 1;
+                    }
+                }
+            })?;
+            let st = reasm.stats();
+            if st.frames_lost > last_lost {
+                last_lost = st.frames_lost;
+                abr.on_keyframe_request();
+            }
+            if now.duration_since(last_tick) >= Duration::from_millis(250) {
+                last_tick = now;
+                let _ = abr.tick(now);
+                min_bps = min_bps.min(abr.current_bps());
+                max_fec = max_fec.max(abr.fec_parity_permille());
+            }
+        }
+
+        let st = reasm.stats();
+        let summary = format!(
+            "360 synthetic 60fps frames (2s clean -> 2s 2% loss + 14Mbps cap + 26ms delay -> 2s recovery):\n\
+             Frames OK: {frames_ok}/360 | FEC recovered: {} | Frames lost: {} | Sim dropped {} pkts (loss) + {} (cap)\n\
+             ABR bitrate: start 30.0M -> min {:.1}M -> recovered {:.1}M | max FEC parity {:.0}% -> final {:.0}%",
+            st.frames_recovered,
+            st.frames_lost,
+            sim.dropped_loss,
+            sim.dropped_cap,
+            min_bps as f64 / 1e6,
+            abr.current_bps() as f64 / 1e6,
+            max_fec as f64 / 10.0,
+            abr.fec_parity_permille() as f64 / 10.0,
+        );
+        reach_log::set_section("Network Impairment, ABR & FEC Test", &summary);
+        Ok(summary)
     });
 }
 

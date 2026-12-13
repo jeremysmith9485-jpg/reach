@@ -5,7 +5,7 @@ use reach_net::discovery::LanScanner;
 use reach_net::ticket::ConnectionTicket;
 
 #[cfg(windows)]
-use crate::state::{CaptureBackend, CodecChoice};
+use crate::state::{CaptureBackend, CodecChoice, NetSimPreset};
 use crate::state::SharedHandle;
 
 #[allow(dead_code)]
@@ -78,12 +78,21 @@ impl ReachApp {
             if let Some(virt) = g.monitors.iter().find(|m| m.is_virtual) {
                 g.host_settings.target_device = virt.device_name.clone();
             }
-            g.host_ticket.clone()
+            if g.service_running {
+                g.service_ticket.clone().or_else(|| g.host_ticket.clone())
+            } else {
+                g.host_ticket.clone()
+            }
         };
 
         if let Some(code) = ticket_opt {
             self.open_loopback_when_ready = false;
             self.launch_win_viewer_code(&code, true, ctx);
+        } else if self.shared.lock().unwrap().service_running {
+            self.clipboard_note = Some(
+                "ReachHost background service is running, wait a moment and click Refresh Displays."
+                    .into(),
+            );
         } else {
             if !self.shared.lock().unwrap().hosting {
                 let settings = self.shared.lock().unwrap().host_settings.clone();
@@ -289,7 +298,12 @@ impl ReachApp {
             ui.add_space(8.0);
 
             ui.horizontal_wrapped(|ui| {
-                if !snap.hosting {
+                if snap.service_running {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(70, 200, 110),
+                        "● ReachHost Background Service active (Login/Lock Screen/UAC supported)",
+                    );
+                } else if !snap.hosting {
                     let btn = egui::Button::new("  Start Hosting  ")
                         .fill(egui::Color32::from_rgb(45, 145, 80));
                     if ui.add(btn).clicked() {
@@ -311,7 +325,7 @@ impl ReachApp {
                     }
                 }
 
-                let lb_label = if snap.hosting {
+                let lb_label = if snap.hosting || snap.service_running {
                     "  Open Local Test Stream Window  "
                 } else {
                     "  Start & Open Local Test Stream Window  "
@@ -338,10 +352,36 @@ impl ReachApp {
                 );
             }
 
-            if let Some(ticket) = &snap.host_ticket {
+            if snap.vdd_needs_update {
+                ui.add_space(4.0);
+                ui.group(|ui| {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(245, 175, 55),
+                        "Virtual display live-resize returned SETMODE_ACCESS_DENIED because your older ReachVDD driver is still installed.",
+                    );
+                    if ui.button("Update Virtual Display Driver Now (Admin UAC)").clicked() {
+                        match crate::win::vdd::launch_driver_install_uac() {
+                            Ok(p) => {
+                                self.clipboard_note = Some(format!(
+                                    "Opened driver updater ({}). Approve UAC, wait for completion, then click Refresh Displays.",
+                                    p.display()
+                                ));
+                            }
+                            Err(e) => self.clipboard_note = Some(format!("Driver launch error: {e:#}")),
+                        }
+                    }
+                });
+            }
+
+            let shown_ticket = snap.host_ticket.as_ref().or(snap.service_ticket.as_ref());
+            if let Some(ticket) = shown_ticket {
                 ui.add_space(8.0);
                 ui.group(|ui| {
-                    ui.strong("Connection Code (for internet / manual connect):");
+                    ui.strong(if snap.service_running {
+                        "Background Service Connection Code:"
+                    } else {
+                        "Connection Code (for internet / manual connect):"
+                    });
                     ui.horizontal(|ui| {
                         let mut preview = ticket.clone();
                         ui.add(
@@ -404,7 +444,20 @@ impl ReachApp {
                         }
                     });
 
-                ui.add(egui::Slider::new(&mut s.bitrate_mbps, 5..=80).text("Mbps bitrate"));
+                ui.add(egui::Slider::new(&mut s.bitrate_mbps, 5..=80).text("Max Mbps bitrate"));
+                ui.checkbox(&mut s.adaptive_bitrate, "Adaptive Bitrate & FEC (auto-scale on congestion or packet loss)");
+                egui::ComboBox::from_label("Network Impairment Simulator")
+                    .selected_text(s.net_sim.label())
+                    .show_ui(ui, |ui| {
+                        for p in [
+                            NetSimPreset::Off,
+                            NetSimPreset::Loss2Pct,
+                            NetSimPreset::StarlinkJitter,
+                            NetSimPreset::Tight10Mbps,
+                        ] {
+                            ui.selectable_value(&mut s.net_sim, p, p.label());
+                        }
+                    });
                 ui.checkbox(&mut s.gpu_priority, "Raise GPU Scheduling Priority (recommended for games)");
                 ui.checkbox(&mut s.enable_audio, "Stream system audio (WASAPI Loopback -> Opus 5ms)");
                 ui.checkbox(&mut s.live_resize_virtual, "Live-resize Virtual Display to match client window");
@@ -578,6 +631,43 @@ impl ReachApp {
 
                     if ui.button("6. Open Local Loopback Stream Viewer").clicked() {
                         self.start_local_loopback_test(&ctx);
+                    }
+
+                    if ui.add_enabled(!busy, egui::Button::new("7. Test ABR & FEC Under 2% Loss (6s)")).clicked() {
+                        crate::win::diag::spawn_abr_fec_test(self.shared.clone(), ctx.clone());
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+            ui.group(|ui| {
+                ui.strong("Windows Background Service (Boot Auto-Start, Login Screen & UAC Support)");
+                ui.label(format!("ReachHost Service Status: {}", snap.service_status));
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Install / Update Background Service (Admin UAC)").clicked() {
+                        match crate::win::service::launch_install_uac() {
+                            Ok(()) => {
+                                self.clipboard_note = Some(
+                                    "Opened Admin service installer. Approve UAC, wait for completion, then click Refresh Displays."
+                                        .into(),
+                                );
+                            }
+                            Err(e) => self.clipboard_note = Some(format!("Service install launch failed: {e:#}")),
+                        }
+                    }
+                    if ui.button("Stop & Uninstall Background Service (Admin UAC)").clicked() {
+                        match crate::win::service::launch_uninstall_uac() {
+                            Ok(()) => {
+                                self.clipboard_note = Some(
+                                    "Opened Admin service uninstaller. Approve UAC, wait for completion, then click Refresh Displays."
+                                        .into(),
+                                );
+                            }
+                            Err(e) => self.clipboard_note = Some(format!("Service uninstall launch failed: {e:#}")),
+                        }
+                    }
+                    if ui.button("Refresh Status").clicked() {
+                        crate::win::diag::refresh_system_sections(&self.shared);
                     }
                 });
             });

@@ -6,6 +6,7 @@ pub mod fullscreen;
 pub mod gpu_priority;
 pub mod host;
 pub mod input;
+pub mod service;
 pub mod test_card;
 pub mod vdd;
 pub mod viewer;
