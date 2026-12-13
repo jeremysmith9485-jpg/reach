@@ -120,7 +120,7 @@ pub fn spawn_window(shared: SharedHandle, ctx: egui::Context, mode: WindowMode) 
         g.streaming_client = true;
         g.client_status_line = match &mode {
             WindowMode::OfflineHyprlandTest => "Offline Hyprland input test window open".into(),
-            WindowMode::LiveStream { ticket } => format!("Connecting to {}...", ticket.host_name),
+            WindowMode::LiveStream { ticket, .. } => format!("Connecting to {}...", ticket.host_name),
         };
     }
     ctx.request_repaint();
@@ -159,7 +159,7 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         WindowMode::OfflineHyprlandTest => {
             "Reach — Hyprland Input Test (G=lock Esc=unlock C=cursor Q=quit)".to_string()
         }
-        WindowMode::LiveStream { ticket } => format!("Reach — {}", ticket.host_name),
+        WindowMode::LiveStream { ticket, .. } => format!("Reach — {}", ticket.host_name),
     };
     let window = xdg.create_window(surface.clone(), WindowDecorations::ServerDefault, &qh);
     window.set_title(&title);
