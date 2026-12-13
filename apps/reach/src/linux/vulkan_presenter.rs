@@ -1412,7 +1412,8 @@ fn select_physical_device(
             .unwrap_or_default();
         let has_ext = |name: &CStr| {
             exts.iter().any(|e| {
-                unsafe { CStr::from_ptr(e.extension_name.as_ptr()) } == name
+                let ext = unsafe { CStr::from_ptr(e.extension_name.as_ptr()) };
+                ext == name
             })
         };
         if !has_ext(ash::khr::swapchain::NAME) {

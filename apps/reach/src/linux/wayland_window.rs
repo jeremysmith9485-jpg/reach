@@ -772,8 +772,8 @@ async fn run_net_client(
                         rtt_ms: rtt,
                         fec_recovered: f_rec,
                         fec_lost: f_lost,
-                        path_label: path.label.clone(),
-                        is_direct: path.is_direct,
+                        path_label: path.short_badge.clone(),
+                        is_direct: path.kind == crate::net_cfg::PathKind::Direct,
                     }));
                     wake_up(&mut wake_dec);
                     if let Ok(mut g) = shared_dec.lock() {
@@ -857,7 +857,7 @@ async fn run_net_client(
                         if datagram::kind_of(&bytes) == Ok(DatagramKind::Video) {
                             let maybe_frame = reasm.push(&bytes);
                             let stats = reasm.stats();
-                            fec_recovered.store(stats.fec_recovered, Ordering::Relaxed);
+                            fec_recovered.store(stats.frames_recovered, Ordering::Relaxed);
                             fec_lost.store(stats.frames_lost, Ordering::Relaxed);
                             if stats.frames_lost > last_lost {
                                 last_lost = stats.frames_lost;
