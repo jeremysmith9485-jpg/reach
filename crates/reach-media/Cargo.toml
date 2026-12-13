@@ -9,6 +9,7 @@ rust-version.workspace = true
 [dependencies]
 anyhow = "1"
 libloading = "0.9"
+naga = { version = "30", features = ["wgsl-in", "spv-out"] }
 openh264 = "0.9.10"
 opus-pure = "0.2.6"
 reach-nvdec-sys = { path = "../reach-nvdec-sys" }

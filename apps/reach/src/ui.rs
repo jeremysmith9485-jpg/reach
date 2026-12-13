@@ -1132,7 +1132,7 @@ impl ReachApp {
         #[cfg(target_os = "linux")]
         {
             ui.add_space(6.0);
-            ui.weak("In-stream shortcuts: Ctrl+Alt+Z = unlock mouse | Ctrl+Alt+M = cycle mouse mode | Ctrl+Alt+K = toggle Super-key forward");
+            ui.weak("In-stream shortcuts: Ctrl+Alt+S = stats overlay | Ctrl+Alt+P = Low-Lat/Smooth | Ctrl+Alt+Z = unlock mouse | Ctrl+Alt+M = cycle mouse mode | Ctrl+Alt+K = Super-key | Ctrl+Alt+R = resize");
         }
     }
 

@@ -63,13 +63,29 @@ pub fn probe_vulkan() -> String {
         Ok(e) => e,
         Err(e) => return format!("Vulkan loader (libvulkan.so.1) unavailable: {e}"),
     };
+    let inst_exts: Vec<String> = unsafe { entry.enumerate_instance_extension_properties(None) }
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|e| {
+            unsafe { CStr::from_ptr(e.extension_name.as_ptr()) }
+                .to_str()
+                .ok()
+                .map(str::to_owned)
+        })
+        .collect();
+    let has_inst = |ext: &str| inst_exts.iter().any(|x| x == ext);
+
     let app_info = vk::ApplicationInfo::default().api_version(vk::make_api_version(0, 1, 3, 0));
     let inst_info = vk::InstanceCreateInfo::default().application_info(&app_info);
     let inst = match unsafe { entry.create_instance(&inst_info, None) } {
         Ok(i) => i,
         Err(e) => return format!("vkCreateInstance failed: {e}"),
     };
-    let mut lines = Vec::new();
+    let mut lines = vec![format!(
+        "Vulkan instance extensions: surface={} wayland_surface={}",
+        has_inst("VK_KHR_surface"),
+        has_inst("VK_KHR_wayland_surface")
+    )];
     match unsafe { inst.enumerate_physical_devices() } {
         Ok(devs) => {
             lines.push(format!("Vulkan physical devices ({}):", devs.len()));
@@ -90,10 +106,12 @@ pub fn probe_vulkan() -> String {
                     .collect();
                 let has = |ext: &str| exts.iter().any(|x| x == ext);
                 lines.push(format!(
-                    "  - {name} (api {}.{}.{}) | video_decode_queue={} h265={} av1={}",
+                    "  - {name} (api {}.{}.{}) | swapchain={} ext_mem_fd={} | video_decode_queue={} h265={} av1={}",
                     vk::api_version_major(props.api_version),
                     vk::api_version_minor(props.api_version),
                     vk::api_version_patch(props.api_version),
+                    has("VK_KHR_swapchain"),
+                    has("VK_KHR_external_memory_fd"),
                     has("VK_KHR_video_decode_queue"),
                     has("VK_KHR_video_decode_h265"),
                     has("VK_KHR_video_decode_av1"),

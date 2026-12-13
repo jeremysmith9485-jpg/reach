@@ -1,4 +1,5 @@
 pub mod diag;
+pub mod vulkan_presenter;
 pub mod wayland_window;
 
 use crate::state::SharedHandle;

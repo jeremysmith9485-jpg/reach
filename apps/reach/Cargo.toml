@@ -66,7 +66,7 @@ windows = { version = "0.101.0", features = [
 ash = "0.38"
 rustix = { version = "1", features = ["event"] }
 smithay-client-toolkit = { version = "0.21.1", default-features = false }
-wayland-client = "0.31.15"
+wayland-client = { version = "0.31.15", features = ["system"] }
 wayland-protocols = { version = "0.32.13", features = ["client", "unstable", "staging"] }
 
 [lints]

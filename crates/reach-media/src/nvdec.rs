@@ -13,7 +13,9 @@ use libloading::Library;
 use reach_nvdec_sys::*;
 use reach_proto::control::Codec;
 
-use crate::{nv12_to_bgra, BgraFrame, VideoDecoder};
+use crate::{nv12_to_bgra, BgraFrame, DecodedFrame, Nv12Frame, VideoDecoder};
+#[cfg(target_os = "linux")]
+use crate::{ExternalNv12SlotDesc, GpuNv12Slot};
 
 const CUDA_SUCCESS: cudaError_enum = cudaError_enum::CUDA_SUCCESS;
 const CU_MEMORYTYPE_HOST: CUmemorytype_enum = CUmemorytype_enum::CU_MEMORYTYPE_HOST;
@@ -57,6 +59,22 @@ struct Api {
         unsafe extern "C" fn(*mut CUvideoparser, *mut CUVIDPARSERPARAMS) -> CUresult,
     cuvid_parse_video_data: unsafe extern "C" fn(CUvideoparser, *mut CUVIDSOURCEDATAPACKET) -> CUresult,
     cuvid_destroy_video_parser: unsafe extern "C" fn(CUvideoparser) -> CUresult,
+    #[cfg(target_os = "linux")]
+    cu_import_external_memory: Option<
+        unsafe extern "C" fn(*mut CUexternalMemory, *const CUDA_EXTERNAL_MEMORY_HANDLE_DESC) -> CUresult,
+    >,
+    #[cfg(target_os = "linux")]
+    cu_ext_mem_get_mapped_buffer: Option<
+        unsafe extern "C" fn(
+            *mut CUdeviceptr,
+            CUexternalMemory,
+            *const CUDA_EXTERNAL_MEMORY_BUFFER_DESC,
+        ) -> CUresult,
+    >,
+    #[cfg(target_os = "linux")]
+    cu_destroy_external_memory: Option<unsafe extern "C" fn(CUexternalMemory) -> CUresult>,
+    #[cfg(target_os = "linux")]
+    cu_ctx_synchronize: Option<unsafe extern "C" fn() -> CUresult>,
 }
 
 impl Api {
@@ -91,6 +109,17 @@ impl Api {
                 cuvid_create_video_parser: sym!(cuvid, b"cuvidCreateVideoParser\0"),
                 cuvid_parse_video_data: sym!(cuvid, b"cuvidParseVideoData\0"),
                 cuvid_destroy_video_parser: sym!(cuvid, b"cuvidDestroyVideoParser\0"),
+                #[cfg(target_os = "linux")]
+                cu_import_external_memory: cuda.get(b"cuImportExternalMemory\0").ok().map(|s| *s),
+                #[cfg(target_os = "linux")]
+                cu_ext_mem_get_mapped_buffer: cuda
+                    .get(b"cuExternalMemoryGetMappedBuffer\0")
+                    .ok()
+                    .map(|s| *s),
+                #[cfg(target_os = "linux")]
+                cu_destroy_external_memory: cuda.get(b"cuDestroyExternalMemory\0").ok().map(|s| *s),
+                #[cfg(target_os = "linux")]
+                cu_ctx_synchronize: cuda.get(b"cuCtxSynchronize\0").ok().map(|s| *s),
                 _cuda: cuda,
                 _cuvid: cuvid,
             })
@@ -227,6 +256,24 @@ pub fn probe() -> NvdecProbeReport {
     }
 }
 
+#[cfg(target_os = "linux")]
+struct CudaImportedSlot {
+    ext_mem: CUexternalMemory,
+    dev_ptr: CUdeviceptr,
+    width: u32,
+    height: u32,
+    y_stride: u32,
+    uv_offset: u64,
+    uv_stride: u32,
+}
+
+#[cfg(target_os = "linux")]
+struct CudaExternalRing {
+    generation: u64,
+    slots: Vec<CudaImportedSlot>,
+    free_slot_rx: std::sync::mpsc::Receiver<usize>,
+}
+
 struct NvState {
     api: Api,
     ctx: CUcontext,
@@ -237,8 +284,25 @@ struct NvState {
     visible_h: u32,
     y_buf: Vec<u8>,
     uv_buf: Vec<u8>,
+    want_raw: bool,
     frames: VecDeque<BgraFrame>,
+    raw_frames: VecDeque<DecodedFrame>,
+    #[cfg(target_os = "linux")]
+    ext_ring: Option<CudaExternalRing>,
     last_error: Option<String>,
+}
+
+impl NvState {
+    #[cfg(target_os = "linux")]
+    unsafe fn clear_external_ring(&mut self) {
+        if let Some(ring) = self.ext_ring.take() {
+            if let Some(destroy_fn) = self.api.cu_destroy_external_memory {
+                for slot in ring.slots {
+                    let _ = unsafe { destroy_fn(slot.ext_mem) };
+                }
+            }
+        }
+    }
 }
 
 struct CtxGuard<'a> {
@@ -303,7 +367,11 @@ impl NvdecDecoder {
                 visible_h: 0,
                 y_buf: Vec::new(),
                 uv_buf: Vec::new(),
+                want_raw: false,
                 frames: VecDeque::new(),
+                raw_frames: VecDeque::new(),
+                #[cfg(target_os = "linux")]
+                ext_ring: None,
                 last_error: None,
             });
 
@@ -335,6 +403,8 @@ impl Drop for NvdecDecoder {
     fn drop(&mut self) {
         unsafe {
             let _g = CtxGuard::push(&self.state.api, self.state.ctx);
+            #[cfg(target_os = "linux")]
+            self.state.clear_external_ring();
             if !self.parser.is_null() {
                 let _ = (self.state.api.cuvid_destroy_video_parser)(self.parser);
             }
@@ -348,16 +418,8 @@ impl Drop for NvdecDecoder {
     }
 }
 
-impl VideoDecoder for NvdecDecoder {
-    fn name(&self) -> &'static str {
-        "NVDEC (GPU)"
-    }
-
-    fn codec(&self) -> Codec {
-        self.codec
-    }
-
-    fn decode(&mut self, packet: &[u8], pts_us: u64) -> Result<Option<BgraFrame>> {
+impl NvdecDecoder {
+    fn feed_packet(&mut self, packet: &[u8], pts_us: u64) -> Result<()> {
         self.state.last_error = None;
         unsafe {
             let _g = CtxGuard::push(&self.state.api, self.state.ctx)?;
@@ -374,12 +436,121 @@ impl VideoDecoder for NvdecDecoder {
         if let Some(err) = self.state.last_error.take() {
             bail!("{err}");
         }
+        Ok(())
+    }
+}
+
+impl VideoDecoder for NvdecDecoder {
+    fn name(&self) -> &'static str {
+        "NVDEC (GPU)"
+    }
+
+    fn codec(&self) -> Codec {
+        self.codec
+    }
+
+    fn decode(&mut self, packet: &[u8], pts_us: u64) -> Result<Option<BgraFrame>> {
+        self.state.want_raw = false;
+        self.feed_packet(packet, pts_us)?;
         // Return the newest decoded frame if any (drop stale queued ones if multiple arrived).
         let mut latest = None;
         while let Some(f) = self.state.frames.pop_front() {
             latest = Some(f);
         }
         Ok(latest)
+    }
+
+    fn decode_raw(&mut self, packet: &[u8], pts_us: u64) -> Result<Option<DecodedFrame>> {
+        self.state.want_raw = true;
+        self.feed_packet(packet, pts_us)?;
+        let mut latest = None;
+        while let Some(f) = self.state.raw_frames.pop_front() {
+            latest = Some(f);
+        }
+        Ok(latest)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn configure_external_nv12(
+        &mut self,
+        generation: u64,
+        slots: Vec<ExternalNv12SlotDesc>,
+        free_slot_rx: std::sync::mpsc::Receiver<usize>,
+    ) -> Result<bool> {
+        let (Some(import_fn), Some(map_fn), Some(destroy_fn), Some(_sync_fn)) = (
+            self.state.api.cu_import_external_memory,
+            self.state.api.cu_ext_mem_get_mapped_buffer,
+            self.state.api.cu_destroy_external_memory,
+            self.state.api.cu_ctx_synchronize,
+        ) else {
+            return Ok(false);
+        };
+
+        unsafe {
+            let _g = CtxGuard::push(&self.state.api, self.state.ctx)?;
+            self.state.clear_external_ring();
+
+            let mut imported = Vec::with_capacity(slots.len());
+            let mut slot_iter = slots.into_iter();
+            while let Some(slot) = slot_iter.next() {
+                let mut h_desc: CUDA_EXTERNAL_MEMORY_HANDLE_DESC = std::mem::zeroed();
+                h_desc.type_ = CUexternalMemoryHandleType_enum::CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD;
+                h_desc.handle.fd = slot.fd;
+                h_desc.size = slot.mem_size;
+                h_desc.flags = 0;
+
+                let mut ext_mem: CUexternalMemory = null_mut();
+                if let Err(e) = cu_ok(import_fn(&mut ext_mem, &h_desc), "cuImportExternalMemory") {
+                    for prev in imported {
+                        let _ = destroy_fn(prev.ext_mem);
+                    }
+                    // Close un-imported FDs so none leak (`slot.fd` failed import, so close it + rest).
+                    use std::os::fd::FromRawFd;
+                    drop(std::os::fd::OwnedFd::from_raw_fd(slot.fd));
+                    for rem in slot_iter {
+                        drop(std::os::fd::OwnedFd::from_raw_fd(rem.fd));
+                    }
+                    return Err(e);
+                }
+
+                let mut b_desc: CUDA_EXTERNAL_MEMORY_BUFFER_DESC = std::mem::zeroed();
+                b_desc.offset = 0;
+                b_desc.size = slot.mem_size;
+                b_desc.flags = 0;
+                let mut dev_ptr: CUdeviceptr = 0;
+                if let Err(e) = cu_ok(
+                    map_fn(&mut dev_ptr, ext_mem, &b_desc),
+                    "cuExternalMemoryGetMappedBuffer",
+                ) {
+                    let _ = destroy_fn(ext_mem);
+                    for prev in imported {
+                        let _ = destroy_fn(prev.ext_mem);
+                    }
+                    use std::os::fd::FromRawFd;
+                    for rem in slot_iter {
+                        drop(std::os::fd::OwnedFd::from_raw_fd(rem.fd));
+                    }
+                    return Err(e);
+                }
+
+                imported.push(CudaImportedSlot {
+                    ext_mem,
+                    dev_ptr,
+                    width: slot.width,
+                    height: slot.height,
+                    y_stride: slot.y_stride,
+                    uv_offset: slot.uv_offset,
+                    uv_stride: slot.uv_stride,
+                });
+            }
+
+            self.state.ext_ring = Some(CudaExternalRing {
+                generation,
+                slots: imported,
+                free_slot_rx,
+            });
+        }
+        Ok(true)
     }
 }
 
@@ -499,6 +670,67 @@ unsafe extern "C" fn display_callback(user: *mut c_void, disp: *mut CUVIDPARSERD
         let w = state.visible_w as usize;
         let h = state.visible_h as usize;
         let uv_h = h / 2;
+
+        #[cfg(target_os = "linux")]
+        if state.want_raw {
+            if let (Some(ring), Some(sync_fn)) =
+                (state.ext_ring.as_ref(), state.api.cu_ctx_synchronize)
+            {
+                if let Ok(slot_idx) = ring.free_slot_rx.try_recv() {
+                    if let Some(slot) = ring.slots.get(slot_idx) {
+                        if slot.width == state.visible_w && slot.height == state.visible_h {
+                            let mut cp_y: CUDA_MEMCPY2D = std::mem::zeroed();
+                            cp_y.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+                            cp_y.srcDevice = dev_ptr;
+                            cp_y.srcPitch = pitch as usize;
+                            cp_y.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+                            cp_y.dstDevice = slot.dev_ptr;
+                            cp_y.dstPitch = slot.y_stride as usize;
+                            cp_y.WidthInBytes = w;
+                            cp_y.Height = h;
+
+                            let mut cp_uv: CUDA_MEMCPY2D = std::mem::zeroed();
+                            cp_uv.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+                            cp_uv.srcDevice = dev_ptr + (pitch as u64 * state.coded_h as u64);
+                            cp_uv.srcPitch = pitch as usize;
+                            cp_uv.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+                            cp_uv.dstDevice = slot.dev_ptr + slot.uv_offset;
+                            cp_uv.dstPitch = slot.uv_stride as usize;
+                            cp_uv.WidthInBytes = w;
+                            cp_uv.Height = uv_h;
+
+                            let r1 = (state.api.cu_memcpy_2d)(&cp_y);
+                            let r2 = (state.api.cu_memcpy_2d)(&cp_uv);
+                            let r3 = if r1 == CUDA_SUCCESS && r2 == CUDA_SUCCESS {
+                                sync_fn()
+                            } else {
+                                CUDA_SUCCESS
+                            };
+                            let _ = (state.api.cuvid_unmap_video_frame64)(state.decoder, dev_ptr);
+
+                            if r1 == CUDA_SUCCESS && r2 == CUDA_SUCCESS && r3 == CUDA_SUCCESS {
+                                state.raw_frames.push_back(DecodedFrame::GpuNv12(GpuNv12Slot {
+                                    slot_index: slot_idx,
+                                    generation: ring.generation,
+                                    width: slot.width,
+                                    height: slot.height,
+                                    y_stride: slot.y_stride,
+                                    uv_offset: slot.uv_offset,
+                                    uv_stride: slot.uv_stride,
+                                }));
+                                return 1;
+                            }
+                            state.last_error = Some(format!(
+                                "D2D cuMemcpy2D_v2/sync failed: {}/{}/{}",
+                                r1.0, r2.0, r3.0
+                            ));
+                            return 0;
+                        }
+                    }
+                }
+            }
+        }
+
         state.y_buf.resize(w * h, 0);
         state.uv_buf.resize(w * uv_h, 0);
 
@@ -529,6 +761,18 @@ unsafe extern "C" fn display_callback(user: *mut c_void, disp: *mut CUVIDPARSERD
         if r1 != CUDA_SUCCESS || r2 != CUDA_SUCCESS {
             state.last_error = Some(format!("cuMemcpy2D_v2 failed: {}/{}", r1.0, r2.0));
             return 0;
+        }
+
+        if state.want_raw {
+            state.raw_frames.push_back(DecodedFrame::Nv12(Nv12Frame {
+                width: state.visible_w,
+                height: state.visible_h,
+                y_stride: state.visible_w,
+                uv_stride: state.visible_w,
+                y: state.y_buf.clone(),
+                uv: state.uv_buf.clone(),
+            }));
+            return 1;
         }
 
         match nv12_to_bgra(

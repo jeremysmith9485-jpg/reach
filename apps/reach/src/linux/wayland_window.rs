@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -12,7 +12,8 @@ use eframe::egui;
 use hdrhistogram::Histogram;
 use iroh::{EndpointAddr, EndpointId, RelayUrl, TransportAddr};
 use reach_input::{evdev_to_hid, HID_LEFT_META, HID_RIGHT_META};
-use reach_media::{nvdec, BgraFrame, VideoDecoder};
+use reach_media::presenter_assets::{render_stats_overlay, OverlaySurface, StatsOverlayData};
+use reach_media::{nvdec, DecodedFrame, ExternalNv12SlotDesc, VideoDecoder};
 use reach_net::fec::Reassembler;
 use reach_net::hosts::{PerHostSettings, PresentationMode};
 use reach_net::ticket::ConnectionTicket;
@@ -45,7 +46,7 @@ use smithay_client_toolkit::shm::slot::{Buffer, SlotPool};
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
-use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 use wayland_protocols::wp::fractional_scale::v1::client::{
     wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
 };
@@ -58,12 +59,15 @@ use wayland_protocols::wp::tearing_control::v1::client::{
 };
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 
+use super::vulkan_presenter::{close_external_slot_fds, VulkanPresenter};
 use crate::state::SharedHandle;
 
 // Linux evdev keycodes (linux/input-event-codes.h)
 const KEY_ESC: u32 = 1;
 const KEY_Q: u32 = 16;
 const KEY_R: u32 = 19;
+const KEY_P: u32 = 25;
+const KEY_S: u32 = 31;
 const KEY_C: u32 = 46;
 const KEY_G: u32 = 34;
 const KEY_K: u32 = 37;
@@ -88,8 +92,26 @@ pub enum WindowMode {
     LiveStream { ticket: ConnectionTicket, prefs: PerHostSettings },
 }
 
+#[derive(Clone, Default)]
+struct LinuxStreamStats {
+    fps: u32,
+    decoder_name: String,
+    codec_label: String,
+    video_w: u32,
+    video_h: u32,
+    dec_p50_ms: f64,
+    dec_p99_ms: f64,
+    rtt_ms: f64,
+    fec_recovered: u64,
+    fec_lost: u64,
+    path_label: String,
+    is_direct: bool,
+}
+
 enum NetToWayland {
-    Frame(BgraFrame),
+    Frame(DecodedFrame),
+    Stats(LinuxStreamStats),
+    ExternalMemRejected,
     HostMsg(HostMsg),
     Status(String),
     Closed(String),
@@ -99,6 +121,11 @@ enum WaylandToNet {
     Ctrl(ClientMsg),
     MouseAbs(MouseAbs),
     MouseRel(MouseRel),
+    OfferExternalNv12 {
+        generation: u64,
+        slots: Vec<ExternalNv12SlotDesc>,
+        free_slot_rx: mpsc::Receiver<usize>,
+    },
 }
 
 #[derive(Clone)]
@@ -184,15 +211,46 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
 
     let fractional = fractional_mgr.as_ref().map(|m| m.get_fractional_scale(&surface, &qh, ()));
     let viewport = viewporter.as_ref().map(|v| v.get_viewport(&surface, &qh, ()));
-    if let Some(m) = &tearing_mgr {
+    let tearing_control = tearing_mgr.as_ref().map(|m| {
         let t = m.get_tearing_control(&surface, &qh, ());
         let hint = match presentation_mode {
             PresentationMode::LowestLatency => wp_tearing_control_v1::PresentationHint::Async,
             PresentationMode::Smooth => wp_tearing_control_v1::PresentationHint::Vsync,
         };
         t.set_presentation_hint(hint);
-    }
+        t
+    });
     window.commit();
+
+    let vulkan = if matches!(mode, WindowMode::LiveStream { .. }) {
+        match VulkanPresenter::new(
+            conn.backend().display_ptr().cast(),
+            surface.id().as_ptr().cast(),
+            1280,
+            720,
+            presentation_mode,
+        ) {
+            Ok(vk) => {
+                let info = format!(
+                    "Vulkan presenter ready: {} | present_mode={} | ext_mem_fd={}",
+                    vk.gpu_name(),
+                    vk.present_mode_label(),
+                    vk.supports_external_memory()
+                );
+                tracing::info!("{info}");
+                reach_log::set_section("Linux Vulkan Presenter", &info);
+                Some(vk)
+            }
+            Err(e) => {
+                let msg = format!("Vulkan unavailable, using wl_shm fallback: {e:#}");
+                tracing::warn!("{msg}");
+                reach_log::set_section("Linux Vulkan Presenter", &msg);
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let cursor_surface = compositor.create_surface(&qh);
     let pool = SlotPool::new(16 << 20, &shm)?;
@@ -251,7 +309,17 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         constraints_state: PointerConstraintsState::bind(&globals, &qh),
         window,
         viewport,
+        tearing_control,
         _fractional: fractional,
+        vulkan,
+        presentation_mode,
+        overlay_enabled: true,
+        overlay_dirty: true,
+        overlay_surface: None,
+        latest_stats: LinuxStreamStats::default(),
+        resize_frozen: false,
+        last_ext_ring_dims: None,
+        ext_ring_failed: false,
         pool,
         cursor_pool,
         current_buffer: None,
@@ -294,12 +362,28 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
     };
 
     while !app.exit {
-        // Drain network messages first.
+        // Drain network messages first (coalescing queued video frames to newest).
+        let mut got_frame = false;
         while let Ok(ev) = to_wl_rx.try_recv() {
             match ev {
                 NetToWayland::Frame(frame) => {
-                    app.latest_frame = Some(frame);
-                    app.draw_live(&qh);
+                    if let Some(DecodedFrame::GpuNv12(prev)) = app.latest_frame.replace(frame) {
+                        if let Some(vk) = app.vulkan.as_ref() {
+                            vk.release_external_slot(prev.generation, prev.slot_index);
+                        }
+                    }
+                    got_frame = true;
+                }
+                NetToWayland::Stats(st) => {
+                    app.latest_stats = st;
+                    app.overlay_dirty = true;
+                    got_frame = true;
+                }
+                NetToWayland::ExternalMemRejected => {
+                    app.ext_ring_failed = true;
+                    if let Some(vk) = app.vulkan.as_mut() {
+                        vk.drop_external_ring();
+                    }
                 }
                 NetToWayland::HostMsg(msg) => app.on_host_msg(msg, &qh),
                 NetToWayland::Status(s) => {
@@ -316,6 +400,9 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
                     app.exit = true;
                 }
             }
+        }
+        if got_frame && app.is_live {
+            app.draw_live(&qh);
         }
 
         // Send debounced live resize after drag stops (250ms).
@@ -388,6 +475,8 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
     if let Some(t) = net_thread {
         let _ = t.join();
     }
+    // Wayland/Vulkan invariant: destroy VkSurfaceKHR before wl_surface/wl_display.
+    app.vulkan = None;
     Ok(())
 }
 
@@ -474,13 +563,18 @@ async fn run_net_client(
     send_stream.write_all(&wire).await?;
 
     let epoch = Instant::now();
-    let rtt_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let rtt_ms = Arc::new(AtomicU64::new(0));
+    let fec_recovered = Arc::new(AtomicU64::new(0));
+    let fec_lost = Arc::new(AtomicU64::new(0));
+    let (ext_offer_tx, ext_offer_rx) =
+        mpsc::channel::<(u64, Vec<ExternalNv12SlotDesc>, mpsc::Receiver<usize>)>();
 
     // Outbound input/control thread (blocking on mpsc::Receiver -> tokio channel).
     let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<ClientMsg>();
     let input_stop = stop.clone();
     let conn_in = conn.clone();
     let ctrl_tx_clone = ctrl_tx.clone();
+    let ext_offer_tx_in = ext_offer_tx.clone();
     std::thread::Builder::new()
         .name("reach-client-input-tx".into())
         .spawn(move || {
@@ -500,9 +594,19 @@ async fn run_net_client(
                         m.encode(&mut dgram);
                         let _ = conn_in.send_datagram(Bytes::copy_from_slice(&dgram));
                     }
+                    Ok(WaylandToNet::OfferExternalNv12 { generation, slots, free_slot_rx }) => {
+                        if let Err(mpsc::SendError((_gen, rejected, _rx))) =
+                            ext_offer_tx_in.send((generation, slots, free_slot_rx))
+                        {
+                            close_external_slot_fds(rejected);
+                        }
+                    }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
+            }
+            while let Ok(WaylandToNet::OfferExternalNv12 { slots, .. }) = from_wl.try_recv() {
+                close_external_slot_fds(slots);
             }
         })?;
 
@@ -543,6 +647,8 @@ async fn run_net_client(
     let shared_dec = shared.clone();
     let ctx_dec = egui_ctx.clone();
     let rtt_dec = rtt_ms.clone();
+    let fec_rec_dec = fec_recovered.clone();
+    let fec_lost_dec = fec_lost.clone();
     let ctrl_kf = ctrl_tx.clone();
     let conn_dec = conn.clone();
     let mut wake_dec = wake.try_clone()?;
@@ -550,17 +656,23 @@ async fn run_net_client(
         .name("reach-client-decode".into())
         .spawn(move || {
             let mut decoder: Option<Box<dyn VideoDecoder>> = None;
+            let mut active_codec: Option<Codec> = None;
+            let mut last_dims = (0u32, 0u32);
+            let mut pending_ext: Option<(u64, Vec<ExternalNv12SlotDesc>, mpsc::Receiver<usize>)> =
+                None;
             let mut hist = Histogram::<u64>::new_with_bounds(1, 10_000_000, 3).unwrap();
             let mut fps = 0u64;
             let mut last_rep = Instant::now();
             let mut last_kf_req = Instant::now() - Duration::from_secs(1);
             while !dec_stop.load(Ordering::Relaxed) {
                 while let Ok((new_c, w, h)) = codec_rx.try_recv() {
+                    last_dims = (w, h);
                     if decoder.as_ref().map(|d| d.codec()) != Some(new_c) {
                         match reach_media::create_decoder_with_size(new_c, w, h) {
                             Ok(d) => {
                                 tracing::info!("decoder active: {} ({new_c:?} {w}x{h})", d.name());
                                 decoder = Some(d);
+                                active_codec = Some(new_c);
                                 let _ = ctrl_kf.send(ClientMsg::RequestKeyframe);
                                 last_kf_req = Instant::now();
                             }
@@ -573,15 +685,48 @@ async fn run_net_client(
                         }
                     }
                 }
+                while let Ok((gen_id, slots, free_rx)) = ext_offer_rx.try_recv() {
+                    if let Some((_g, old_slots, _rx)) = pending_ext.replace((gen_id, slots, free_rx))
+                    {
+                        close_external_slot_fds(old_slots);
+                    }
+                }
+                if let (Some(dec), Some((gen_id, slots, free_rx))) =
+                    (decoder.as_mut(), pending_ext.take())
+                {
+                    match dec.configure_external_nv12(gen_id, slots, free_rx) {
+                        Ok(true) => {
+                            tracing::info!(
+                                "CUDA<->Vulkan external NV12 zero-copy active (gen {gen_id})"
+                            );
+                        }
+                        Ok(false) => {
+                            tracing::info!(
+                                "Decoder {} declined CUDA external NV12; using GPU NV12 upload",
+                                dec.name()
+                            );
+                            let _ = to_wl_dec.send(NetToWayland::ExternalMemRejected);
+                            wake_up(&mut wake_dec);
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "CUDA external NV12 import failed, falling back to GPU NV12 upload: {e:#}"
+                            );
+                            let _ = to_wl_dec.send(NetToWayland::ExternalMemRejected);
+                            wake_up(&mut wake_dec);
+                        }
+                    }
+                }
                 match frame_rx.recv_timeout(Duration::from_millis(50)) {
                     Ok((data, pts_us)) => {
                         let Some(dec) = decoder.as_mut() else { continue };
                         let t0 = Instant::now();
-                        match dec.decode(&data, pts_us) {
-                            Ok(Some(bgra)) => {
+                        match dec.decode_raw(&data, pts_us) {
+                            Ok(Some(raw)) => {
+                                last_dims = (raw.width(), raw.height());
                                 let _ = hist.record(t0.elapsed().as_micros().max(1) as u64);
                                 fps += 1;
-                                let _ = to_wl_dec.send(NetToWayland::Frame(bgra));
+                                let _ = to_wl_dec.send(NetToWayland::Frame(raw));
                                 wake_up(&mut wake_dec);
                             }
                             Ok(None) => {}
@@ -602,12 +747,35 @@ async fn run_net_client(
                     let p50 = hist.value_at_quantile(0.5) as f64 / 1e3;
                     let p99 = hist.value_at_quantile(0.99) as f64 / 1e3;
                     let rtt = rtt_dec.load(Ordering::Relaxed) as f64 / 1e3;
+                    let f_rec = fec_rec_dec.load(Ordering::Relaxed);
+                    let f_lost = fec_lost_dec.load(Ordering::Relaxed);
                     let path = crate::net_cfg::describe_connection_path(&conn_dec);
+                    let codec_label = match active_codec {
+                        Some(Codec::Av1) => "AV1",
+                        Some(Codec::Hevc) => "HEVC",
+                        Some(Codec::H264) => "H264",
+                        None => "--",
+                    };
                     let line = format!(
-                        "[{}] {dec_name} | {fps} fps | dec p50 {p50:.2}ms p99 {p99:.2}ms | rtt {rtt:.1}ms",
-                        path.label
+                        "[{}] {dec_name} {codec_label} {}x{} | {fps} fps | dec p50 {p50:.2}ms p99 {p99:.2}ms | rtt {rtt:.1}ms | fec {f_rec}/{f_lost}",
+                        path.label, last_dims.0, last_dims.1
                     );
                     reach_log::set_section("Live Client Stream", &line);
+                    let _ = to_wl_dec.send(NetToWayland::Stats(LinuxStreamStats {
+                        fps: fps as u32,
+                        decoder_name: dec_name.into(),
+                        codec_label: codec_label.into(),
+                        video_w: last_dims.0,
+                        video_h: last_dims.1,
+                        dec_p50_ms: p50,
+                        dec_p99_ms: p99,
+                        rtt_ms: rtt,
+                        fec_recovered: f_rec,
+                        fec_lost: f_lost,
+                        path_label: path.label.clone(),
+                        is_direct: path.is_direct,
+                    }));
+                    wake_up(&mut wake_dec);
                     if let Ok(mut g) = shared_dec.lock() {
                         g.client_path = path;
                         g.client_status_line = line;
@@ -617,6 +785,12 @@ async fn run_net_client(
                     hist.reset();
                     last_rep = Instant::now();
                 }
+            }
+            if let Some((_g, slots, _rx)) = pending_ext {
+                close_external_slot_fds(slots);
+            }
+            while let Ok((_g, slots, _rx)) = ext_offer_rx.try_recv() {
+                close_external_slot_fds(slots);
             }
         })?;
 
@@ -681,12 +855,15 @@ async fn run_net_client(
                 match d {
                     Ok(bytes) => {
                         if datagram::kind_of(&bytes) == Ok(DatagramKind::Video) {
-                            if let Some(frame) = reasm.push(&bytes) {
-                                let stats = reasm.stats();
-                                if stats.frames_lost > last_lost {
-                                    last_lost = stats.frames_lost;
-                                    let _ = ctrl_tx.send(ClientMsg::RequestKeyframe);
-                                }
+                            let maybe_frame = reasm.push(&bytes);
+                            let stats = reasm.stats();
+                            fec_recovered.store(stats.fec_recovered, Ordering::Relaxed);
+                            fec_lost.store(stats.frames_lost, Ordering::Relaxed);
+                            if stats.frames_lost > last_lost {
+                                last_lost = stats.frames_lost;
+                                let _ = ctrl_tx.send(ClientMsg::RequestKeyframe);
+                            }
+                            if let Some(frame) = maybe_frame {
                                 let _ = frame_tx.send((frame.data, frame.capture_ts_us));
                             }
                         }
@@ -730,7 +907,17 @@ struct App {
     constraints_state: PointerConstraintsState,
     window: Window,
     viewport: Option<wp_viewport::WpViewport>,
+    tearing_control: Option<wp_tearing_control_v1::WpTearingControlV1>,
     _fractional: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
+    vulkan: Option<VulkanPresenter>,
+    presentation_mode: PresentationMode,
+    overlay_enabled: bool,
+    overlay_dirty: bool,
+    overlay_surface: Option<OverlaySurface>,
+    latest_stats: LinuxStreamStats,
+    resize_frozen: bool,
+    last_ext_ring_dims: Option<(u32, u32)>,
+    ext_ring_failed: bool,
     pool: SlotPool,
     cursor_pool: SlotPool,
     current_buffer: Option<Buffer>,
@@ -763,7 +950,7 @@ struct App {
     rel_rem: (f64, f64),
     last_resize_sent: Option<DisplayRequest>,
     last_size_change: Option<Instant>,
-    latest_frame: Option<BgraFrame>,
+    latest_frame: Option<DecodedFrame>,
     offline_rel: OfflineRelStats,
     offline_abs_events: u64,
     last_offline_report: Instant,
@@ -823,9 +1010,15 @@ impl App {
                     MouseModePolicy::ForceRelative => true,
                 };
                 self.set_pointer_lock(want, qh);
+                self.overlay_dirty = true;
             }
             HostMsg::ResizeFrozen(frozen) => {
                 tracing::info!("host resize_frozen={frozen}");
+                self.resize_frozen = frozen;
+                self.overlay_dirty = true;
+                if self.is_live {
+                    self.draw_live(qh);
+                }
             }
             _ => {}
         }
@@ -921,12 +1114,179 @@ impl App {
         }
     }
 
+    fn build_overlay_data(&self, color_path: &str) -> StatsOverlayData {
+        let mouse_label = if self.pointer_lock_wanted {
+            if self.locked_active {
+                "Relative (LOCKED)"
+            } else {
+                "Relative (pending)"
+            }
+        } else {
+            "Absolute"
+        };
+        let (presenter_label, present_mode_label) = match &self.vulkan {
+            Some(vk) => ("Vulkan".to_string(), vk.present_mode_label().to_string()),
+            None => (
+                "wl_shm".to_string(),
+                match self.presentation_mode {
+                    PresentationMode::LowestLatency => "ASYNC",
+                    PresentationMode::Smooth => "VSYNC",
+                }
+                .to_string(),
+            ),
+        };
+        StatsOverlayData {
+            path_label: if self.latest_stats.path_label.is_empty() {
+                "CONNECTING".into()
+            } else {
+                self.latest_stats.path_label.clone()
+            },
+            is_direct: self.latest_stats.is_direct,
+            presenter_label,
+            present_mode_label,
+            low_latency_mode: self.presentation_mode == PresentationMode::LowestLatency,
+            color_path_label: color_path.into(),
+            decoder_name: if self.latest_stats.decoder_name.is_empty() {
+                "init".into()
+            } else {
+                self.latest_stats.decoder_name.clone()
+            },
+            codec_label: if self.latest_stats.codec_label.is_empty() {
+                "--".into()
+            } else {
+                self.latest_stats.codec_label.clone()
+            },
+            width: self.latest_stats.video_w,
+            height: self.latest_stats.video_h,
+            fps: self.latest_stats.fps,
+            dec_p50_ms: self.latest_stats.dec_p50_ms,
+            dec_p99_ms: self.latest_stats.dec_p99_ms,
+            rtt_ms: self.latest_stats.rtt_ms,
+            fec_recovered: self.latest_stats.fec_recovered,
+            fec_lost: self.latest_stats.fec_lost,
+            mouse_mode_label: mouse_label.into(),
+            resize_frozen: self.resize_frozen,
+        }
+    }
+
+    fn toggle_presentation_mode(&mut self, qh: &QueueHandle<Self>) {
+        self.presentation_mode = match self.presentation_mode {
+            PresentationMode::LowestLatency => PresentationMode::Smooth,
+            PresentationMode::Smooth => PresentationMode::LowestLatency,
+        };
+        if let Some(tc) = &self.tearing_control {
+            let hint = match self.presentation_mode {
+                PresentationMode::LowestLatency => wp_tearing_control_v1::PresentationHint::Async,
+                PresentationMode::Smooth => wp_tearing_control_v1::PresentationHint::Vsync,
+            };
+            tc.set_presentation_hint(hint);
+        }
+        if let Some(vk) = self.vulkan.as_mut() {
+            if let Err(e) = vk.set_presentation_mode(self.presentation_mode) {
+                tracing::warn!("Vulkan set_presentation_mode failed: {e:#}");
+            }
+        }
+        self.overlay_dirty = true;
+        tracing::info!("Ctrl+Alt+P: presentation_mode={:?}", self.presentation_mode);
+        if self.is_live {
+            self.draw_live(qh);
+        }
+    }
+
     fn draw_live(&mut self, _qh: &QueueHandle<Self>) {
         if !self.configured {
             return;
         }
         let Some(frame) = self.latest_frame.as_ref() else {
             return;
+        };
+
+        if let Some(vk) = self.vulkan.as_mut() {
+            let dims = (frame.width().max(2), frame.height().max(2));
+            if !self.ext_ring_failed
+                && matches!(frame, DecodedFrame::Nv12(_))
+                && vk.supports_external_memory()
+                && self.last_ext_ring_dims != Some(dims)
+            {
+                self.last_ext_ring_dims = Some(dims);
+                match vk.allocate_external_nv12_ring(dims.0, dims.1) {
+                    Ok(Some(alloc)) => {
+                        if let Some(tx) = &self.to_net {
+                            if let Err(mpsc::SendError(WaylandToNet::OfferExternalNv12 {
+                                slots, ..
+                            })) = tx.send(WaylandToNet::OfferExternalNv12 {
+                                generation: alloc.generation,
+                                slots: alloc.slots,
+                                free_slot_rx: alloc.free_rx,
+                            }) {
+                                close_external_slot_fds(slots);
+                            }
+                        } else {
+                            close_external_slot_fds(alloc.slots);
+                        }
+                    }
+                    Ok(None) => self.ext_ring_failed = true,
+                    Err(e) => {
+                        tracing::warn!("external NV12 ring allocation failed: {e:#}");
+                        self.ext_ring_failed = true;
+                    }
+                }
+            }
+
+            let color_path = match frame {
+                DecodedFrame::GpuNv12(_) => "NV12 Zero-Copy",
+                DecodedFrame::Nv12(_) => "NV12 GPU",
+                DecodedFrame::Bgra(_) => "BGRA GPU",
+            };
+            let ov_dirty = self.overlay_dirty;
+            if self.overlay_enabled && (self.overlay_dirty || self.overlay_surface.is_none()) {
+                let data = self.build_overlay_data(color_path);
+                self.overlay_surface = Some(render_stats_overlay(&data));
+                self.overlay_dirty = false;
+            } else {
+                self.overlay_dirty = false;
+            }
+            let ov_ref = if self.overlay_enabled {
+                self.overlay_surface.as_ref()
+            } else {
+                None
+            };
+
+            let (phys_w, phys_h) = self.physical();
+            if let Some(vp) = &self.viewport {
+                vp.set_destination(self.logical.0 as i32, self.logical.1 as i32);
+            }
+            match self.vulkan.as_mut().expect("vk").present_frame(
+                frame,
+                phys_w,
+                phys_h,
+                self.resize_frozen,
+                ov_ref,
+                ov_dirty,
+            ) {
+                Ok(()) => return,
+                Err(e) => {
+                    tracing::error!("Vulkan present failed, dropping to wl_shm fallback: {e:#}");
+                    self.vulkan = None;
+                }
+            }
+        }
+
+        // Software wl_shm fallback (only used if Vulkan is unavailable or failed).
+        let converted;
+        let frame = match frame {
+            DecodedFrame::Bgra(b) => b,
+            DecodedFrame::Nv12(nv) => match nv.to_bgra() {
+                Ok(b) => {
+                    converted = b;
+                    &converted
+                }
+                Err(e) => {
+                    tracing::warn!("wl_shm NV12->BGRA conversion failed: {e:#}");
+                    return;
+                }
+            },
+            DecodedFrame::GpuNv12(_) => return,
         };
         let (w, h) = (frame.width.max(2), frame.height.max(2));
         let stride = w as i32 * 4;
@@ -1215,6 +1575,19 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
 
                 if down && app.held_ctrl && app.held_alt {
                     match key {
+                        KEY_S => {
+                            app.overlay_enabled = !app.overlay_enabled;
+                            app.overlay_dirty = true;
+                            tracing::info!("Ctrl+Alt+S: stats overlay={}", app.overlay_enabled);
+                            if app.is_live {
+                                app.draw_live(qh);
+                            }
+                            return;
+                        }
+                        KEY_P => {
+                            app.toggle_presentation_mode(qh);
+                            return;
+                        }
                         KEY_Z => {
                             app.policy = if app.pointer_lock_wanted {
                                 MouseModePolicy::ForceAbsolute
@@ -1222,6 +1595,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                                 MouseModePolicy::Auto
                             };
                             app.set_pointer_lock(false, qh);
+                            app.overlay_dirty = true;
                             app.send_ctrl(ClientMsg::SetMouseModePolicy(app.policy));
                             tracing::info!("Ctrl+Alt+Z: pointer unlocked, policy={:?}", app.policy);
                             return;
@@ -1237,6 +1611,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                                 MouseModePolicy::ForceRelative => app.set_pointer_lock(true, qh),
                                 MouseModePolicy::Auto => {}
                             }
+                            app.overlay_dirty = true;
                             app.send_ctrl(ClientMsg::SetMouseModePolicy(app.policy));
                             tracing::info!("Ctrl+Alt+M: policy={:?}", app.policy);
                             return;

@@ -5,6 +5,7 @@ pub mod amf_dec;
 pub mod audio;
 pub mod h264_sw;
 pub mod nvdec;
+pub mod presenter_assets;
 
 use anyhow::Result;
 use reach_proto::control::Codec;
@@ -39,11 +40,110 @@ impl BgraFrame {
     }
 }
 
+/// Decoded frame in semi-planar NV12 4:2:0 format (BT.709 limited range).
+///
+/// Used on Linux so GPU presenters upload 1.5 bytes/px directly and convert YUV->RGB in shaders.
+#[derive(Clone)]
+pub struct Nv12Frame {
+    pub width: u32,
+    pub height: u32,
+    pub y_stride: u32,
+    pub uv_stride: u32,
+    pub y: Vec<u8>,
+    pub uv: Vec<u8>,
+}
+
+impl Nv12Frame {
+    /// Convert this NV12 frame into tightly-packed little-endian BGRA8.
+    pub fn to_bgra(&self) -> Result<BgraFrame> {
+        nv12_to_bgra(&self.y, self.y_stride, &self.uv, self.uv_stride, self.width, self.height)
+    }
+}
+
+/// Metadata identifying a decoded NV12 frame sitting directly inside a shared CUDA/Vulkan GPU slot.
+#[derive(Debug, Clone, Copy)]
+pub struct GpuNv12Slot {
+    pub slot_index: usize,
+    pub generation: u64,
+    pub width: u32,
+    pub height: u32,
+    pub y_stride: u32,
+    pub uv_offset: u64,
+    pub uv_stride: u32,
+}
+
+/// Decoded video frame yielded by [`VideoDecoder::decode_raw`].
+#[derive(Clone)]
+pub enum DecodedFrame {
+    Bgra(BgraFrame),
+    Nv12(Nv12Frame),
+    GpuNv12(GpuNv12Slot),
+}
+
+impl DecodedFrame {
+    pub fn width(&self) -> u32 {
+        match self {
+            Self::Bgra(f) => f.width,
+            Self::Nv12(f) => f.width,
+            Self::GpuNv12(s) => s.width,
+        }
+    }
+
+    pub fn height(&self) -> u32 {
+        match self {
+            Self::Bgra(f) => f.height,
+            Self::Nv12(f) => f.height,
+            Self::GpuNv12(s) => s.height,
+        }
+    }
+
+    pub fn into_bgra(self) -> Result<BgraFrame> {
+        match self {
+            Self::Bgra(f) => Ok(f),
+            Self::Nv12(f) => f.to_bgra(),
+            Self::GpuNv12(_) => {
+                anyhow::bail!("cannot convert GPU-resident GpuNv12 frame directly to CPU BgraFrame")
+            }
+        }
+    }
+}
+
+/// Exported Vulkan opaque-FD buffer target offered to a Linux GPU decoder for zero-copy writes.
+#[cfg(target_os = "linux")]
+pub struct ExternalNv12SlotDesc {
+    pub slot_index: usize,
+    pub fd: i32,
+    pub mem_size: u64,
+    pub width: u32,
+    pub height: u32,
+    pub y_stride: u32,
+    pub uv_offset: u64,
+    pub uv_stride: u32,
+}
+
 pub trait VideoDecoder: Send {
     fn name(&self) -> &'static str;
     fn codec(&self) -> Codec;
     /// Feed one complete encoded frame (Annex B for H.264/HEVC, OBU for AV1).
     fn decode(&mut self, packet: &[u8], pts_us: u64) -> Result<Option<BgraFrame>>;
+
+    /// Decode and return a raw native frame (`GpuNv12` / `Nv12` / `Bgra`) when supported.
+    fn decode_raw(&mut self, packet: &[u8], pts_us: u64) -> Result<Option<DecodedFrame>> {
+        Ok(self.decode(packet, pts_us)?.map(DecodedFrame::Bgra))
+    }
+
+    /// Register exported Vulkan opaque-FD buffers so NVDEC copies decoded NV12 device-to-device.
+    ///
+    /// Returns `Ok(true)` if imported and active, `Ok(false)` if unsupported (caller closes FDs).
+    #[cfg(target_os = "linux")]
+    fn configure_external_nv12(
+        &mut self,
+        _generation: u64,
+        _slots: Vec<ExternalNv12SlotDesc>,
+        _free_slot_rx: std::sync::mpsc::Receiver<usize>,
+    ) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// Create the best available decoder for `codec`, hinting stream dimensions for AMF.
@@ -148,5 +248,24 @@ mod tests {
         // Alpha should be 255 and RGB near 0.
         assert_eq!(frame.data[3], 255);
         assert!(frame.data[0] <= 2 && frame.data[1] <= 2 && frame.data[2] <= 2);
+    }
+
+    #[test]
+    fn nv12_frame_to_bgra_roundtrip() {
+        let (w, h) = (32u32, 16u32);
+        let nv12 = Nv12Frame {
+            width: w,
+            height: h,
+            y_stride: w,
+            uv_stride: w,
+            y: vec![235u8; (w * h) as usize], // white in limited range
+            uv: vec![128u8; (w * h / 2) as usize],
+        };
+        let dec = DecodedFrame::Nv12(nv12);
+        assert_eq!(dec.width(), w);
+        assert_eq!(dec.height(), h);
+        let bgra = dec.into_bgra().unwrap();
+        assert_eq!(bgra.data[3], 255);
+        assert!(bgra.data[0] >= 253 && bgra.data[1] >= 253 && bgra.data[2] >= 253);
     }
 }
