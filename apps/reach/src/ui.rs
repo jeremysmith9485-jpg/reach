@@ -1275,6 +1275,10 @@ impl ReachApp {
                     if ui.add_enabled(!busy, egui::Button::new("13. Test Drop-to-Window (CF_HDROP) & Lazy Clipboard File Pull")).clicked() {
                         crate::win::diag::spawn_lazy_clip_drop_test(self.shared.clone(), ctx.clone());
                     }
+
+                    if ui.add_enabled(!busy, egui::Button::new("14. Test Drag-Out Catcher & Remote OLE Drop Engine")).clicked() {
+                        crate::win::diag::spawn_ole_dnd_test(self.shared.clone(), ctx.clone());
+                    }
                 });
             });
 

@@ -550,7 +550,46 @@ impl WinViewerController {
                         );
                     }
                     if !dropped_files.is_empty() {
-                        if let Some(ftx) =
+                        if !snap.is_local_loopback {
+                            if let Some(mgr) =
+                                shared_c.lock().ok().and_then(|sg| sg.file_mgr.clone())
+                            {
+                                if let Some((offer_id, entries)) =
+                                    mgr.clipboard().register_local_file_offer(&dropped_files)
+                                {
+                                    let pos = vctx
+                                        .input(|i| i.pointer.latest_pos())
+                                        .unwrap_or_else(|| draw_rect.center());
+                                    let nx = ((pos.x - draw_rect.left())
+                                        / draw_rect.width().max(1.0))
+                                    .clamp(0.0, 1.0);
+                                    let ny = ((pos.y - draw_rect.top())
+                                        / draw_rect.height().max(1.0))
+                                    .clamp(0.0, 1.0);
+                                    let x_norm = (nx * 65535.0) as u16;
+                                    let y_norm = (ny * 65535.0) as u16;
+                                    let files = entries
+                                        .into_iter()
+                                        .map(|e| reach_proto::control::DragFileMeta {
+                                            id: e.id,
+                                            name: e.name,
+                                            size: e.size,
+                                            modified_unix: e.modified_unix,
+                                        })
+                                        .collect();
+                                    let _ = to_net.send(ToNet::Ctrl(ClientMsg::DragInEnter {
+                                        offer_id,
+                                        files,
+                                        x_norm,
+                                        y_norm,
+                                    }));
+                                    let _ = to_net.send(ToNet::Ctrl(ClientMsg::DragInDrop {
+                                        x_norm,
+                                        y_norm,
+                                    }));
+                                }
+                            }
+                        } else if let Some(ftx) =
                             shared_c.lock().ok().and_then(|sg| sg.client_file_tx.clone())
                         {
                             for path in dropped_files {

@@ -3,6 +3,7 @@ pub mod audio;
 pub mod capture;
 pub mod clip_files;
 pub mod diag;
+pub mod dnd;
 pub mod fullscreen;
 pub mod gpu_priority;
 pub mod host;

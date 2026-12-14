@@ -888,14 +888,15 @@ async fn handle_session(
         (settings.bitrate_mbps as u64 * 1_000_000).max(3_000_000),
     ));
     let client_live_resize = Arc::new(AtomicBool::new(settings.live_resize_virtual));
-    let file_bridge = shared
+    let (file_bridge, dnd_bridge) = match shared
         .lock()
         .ok()
         .and_then(|g| g.file_mgr.clone())
-        .map(|mgr| {
+    {
+        Some(mgr) => {
             mgr.clipboard().set_enabled(settings.allow_clipboard);
             let (tx, bridge) = crate::net_cfg::FileSessionBridge::start(
-                mgr,
+                Arc::clone(&mgr),
                 conn.clone(),
                 sess_stop.clone(),
                 egui_ctx.clone(),
@@ -904,8 +905,22 @@ async fn handle_session(
             if let Ok(mut g) = shared.lock() {
                 g.host_file_tx = Some(tx);
             }
-            bridge
-        });
+            let dnd = if !is_service {
+                crate::win::dnd::HostDndBridge::start(
+                    mgr,
+                    conn.clone(),
+                    msg_tx.clone(),
+                    sess_stop.clone(),
+                    tokio::runtime::Handle::current(),
+                )
+                .map(Arc::new)
+            } else {
+                None
+            };
+            (Some(bridge), dnd)
+        }
+        None => (None, None),
+    };
 
     // Spawn datagram reader task (mouse abs/rel).
     let dgram_task = {
@@ -958,6 +973,8 @@ async fn handle_session(
         let client_max_bps = client_max_bps.clone();
         let client_live_resize = client_live_resize.clone();
         let host_live_resize = settings.live_resize_virtual;
+        let target_dev_ctrl = target_device.clone();
+        let dnd_ctrl = dnd_bridge.clone();
         tokio::spawn(async move {
             let mut buf = [0u8; 8192];
             while !sess_stop.load(Ordering::Relaxed) && !master_stop.load(Ordering::Relaxed) {
@@ -1022,6 +1039,58 @@ async fn handle_session(
                                 client_ts_us,
                                 host_ts_us: epoch.elapsed().as_micros() as u64,
                             });
+                        }
+                        ClientMsg::DragInEnter { offer_id, files, x_norm, y_norm } => {
+                            if let Some(dnd) = &dnd_ctrl {
+                                let r = monitor_rect_for_device(&target_dev_ctrl);
+                                dnd.on_drag_in_enter(
+                                    offer_id,
+                                    files,
+                                    x_norm,
+                                    y_norm,
+                                    (r.left, r.top, r.right, r.bottom),
+                                );
+                            }
+                        }
+                        ClientMsg::DragInMove { x_norm, y_norm } => {
+                            if let Some(dnd) = &dnd_ctrl {
+                                let r = monitor_rect_for_device(&target_dev_ctrl);
+                                dnd.on_drag_in_move(
+                                    x_norm,
+                                    y_norm,
+                                    (r.left, r.top, r.right, r.bottom),
+                                );
+                            }
+                        }
+                        ClientMsg::DragInDrop { x_norm, y_norm } => {
+                            if let Some(dnd) = &dnd_ctrl {
+                                let r = monitor_rect_for_device(&target_dev_ctrl);
+                                dnd.on_drag_in_drop(
+                                    x_norm,
+                                    y_norm,
+                                    (r.left, r.top, r.right, r.bottom),
+                                );
+                            }
+                        }
+                        ClientMsg::DragInLeave => {
+                            if let Some(dnd) = &dnd_ctrl {
+                                dnd.on_drag_in_leave();
+                            }
+                        }
+                        ClientMsg::DragOutProbe { x_norm, y_norm } => {
+                            if let Some(dnd) = &dnd_ctrl {
+                                let r = monitor_rect_for_device(&target_dev_ctrl);
+                                dnd.on_drag_out_probe(
+                                    x_norm,
+                                    y_norm,
+                                    (r.left, r.top, r.right, r.bottom),
+                                );
+                            }
+                        }
+                        ClientMsg::DragOutCancel => {
+                            if let Some(dnd) = &dnd_ctrl {
+                                dnd.on_drag_out_cancel();
+                            }
                         }
                         ClientMsg::Goodbye => {
                             sess_stop.store(true, Ordering::Relaxed);
@@ -1112,6 +1181,9 @@ async fn handle_session(
     ctrl_task.abort();
     let _ = tokio::time::timeout(Duration::from_millis(350), writer_task).await;
     conn.close(0u32.into(), b"session ended");
+    if let Some(dnd) = dnd_bridge {
+        let _ = tokio::task::spawn_blocking(move || dnd.stop()).await;
+    }
     if let Some(fb) = file_bridge {
         fb.stop();
     }

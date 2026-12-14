@@ -383,16 +383,16 @@ impl ClipboardSyncManager {
         self.remote_file_offer.lock().unwrap().clone()
     }
 
-    /// Inspect `paths` and, if clipboard sync is enabled and the canonical file-list digest is new,
-    /// register them for lazy `RCFL` pull and return `(canonical_hash, offer_id, entries)` to advertise.
-    pub fn prepare_local_file_offer(
-        &self,
-        paths: &[PathBuf],
-    ) -> Option<([u8; 32], u64, Vec<ClipboardFileEntry>)> {
-        let (hash, items) = inspect_files_for_clipboard(paths)?;
-        if !self.mark_local_and_check_send(hash, None) {
-            return None;
+    /// Update the active remote lazy file offer (used by drag-out offers and UI status).
+    pub fn set_remote_file_offer(&self, offer_id: u64, files: Vec<ClipboardFileEntry>) {
+        if files.is_empty() {
+            *self.remote_file_offer.lock().unwrap() = None;
+        } else {
+            *self.remote_file_offer.lock().unwrap() = Some(RemoteFileOffer { offer_id, files });
         }
+    }
+
+    fn store_offer_items(&self, items: Vec<(ClipboardFileEntry, PathBuf)>) -> (u64, Vec<ClipboardFileEntry>) {
         let offer_id = self.next_offer_id.fetch_add(1, Ordering::Relaxed);
         let mut entries = Vec::with_capacity(items.len());
         let mut file_ids = Vec::with_capacity(items.len());
@@ -413,7 +413,30 @@ impl ClipboardSyncManager {
                 }
             }
         }
+        (offer_id, entries)
+    }
+
+    /// Inspect `paths` and, if clipboard sync is enabled and the canonical file-list digest is new,
+    /// register them for lazy `RCFL` pull and return `(canonical_hash, offer_id, entries)` to advertise.
+    pub fn prepare_local_file_offer(
+        &self,
+        paths: &[PathBuf],
+    ) -> Option<([u8; 32], u64, Vec<ClipboardFileEntry>)> {
+        let (hash, items) = inspect_files_for_clipboard(paths)?;
+        if !self.mark_local_and_check_send(hash, None) {
+            return None;
+        }
+        let (offer_id, entries) = self.store_offer_items(items);
         Some((hash, offer_id, entries))
+    }
+
+    /// Register local files for lazy `RCFL` pull during drag-and-drop without modifying clipboard `known_hashes`.
+    pub fn register_local_file_offer(
+        &self,
+        paths: &[PathBuf],
+    ) -> Option<(u64, Vec<ClipboardFileEntry>)> {
+        let (_hash, items) = inspect_files_for_clipboard(paths)?;
+        Some(self.store_offer_items(items))
     }
 
     /// Remember `canonical_hash` (and optional `secondary_hash`, e.g. PNG digest) to prevent echoes.
@@ -1170,6 +1193,66 @@ mod tests {
             .unwrap();
         assert_eq!(pulled_again, pulled);
         assert_eq!(cli_mgr.clipboard().status().lazy_pulls_completed, 1);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = tokio::join!(t1, t2);
+        cli_conn.close(0u32.into(), b"done");
+        srv_conn.close(0u32.into(), b"done");
+        ep_cli.close().await;
+        ep_srv.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn register_local_file_offer_serves_lazy_pull_without_touching_clipboard_hashes() {
+        let root = std::env::temp_dir().join(format!(
+            "reach-dnd-offer-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let src_dir = root.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let file = src_dir.join("dragged.txt");
+        let payload = b"ole dnd lazy file bytes";
+        std::fs::write(&file, payload).unwrap();
+
+        let (ep_srv, ep_cli, srv_conn, cli_conn) = connect_pair().await;
+        let stop = Arc::new(AtomicBool::new(false));
+        let srv_mgr = Arc::new(FileTransferManager::new(root.join("srv_inbox")));
+        let cli_mgr = Arc::new(FileTransferManager::new(root.join("cli_inbox")));
+
+        let t1 = srv_mgr.spawn_accept_loop(srv_conn.clone(), stop.clone());
+        let t2 = cli_mgr.spawn_accept_loop(cli_conn.clone(), stop.clone());
+
+        let (offer_id, entries) = srv_mgr
+            .clipboard()
+            .register_local_file_offer(std::slice::from_ref(&file))
+            .expect("register_local_file_offer");
+        assert_eq!(entries.len(), 1);
+        cli_mgr.clipboard().set_remote_file_offer(offer_id, entries.clone());
+        assert_eq!(cli_mgr.clipboard().status().remote_file_count, 1);
+
+        // Clipboard known_hashes must NOT have been mutated by register_local_file_offer,
+        // so a subsequent regular clipboard copy of the same file still triggers prepare_local_file_offer.
+        let clip_check = srv_mgr
+            .clipboard()
+            .prepare_local_file_offer(std::slice::from_ref(&file));
+        assert!(clip_check.is_some());
+
+        let pulled = cli_mgr
+            .clipboard()
+            .fetch_remote_file_to_cache(
+                &cli_conn,
+                offer_id,
+                entries[0].id,
+                &entries[0].name,
+                &cli_mgr.clip_cache_dir(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&pulled).unwrap(), payload);
 
         stop.store(true, Ordering::Relaxed);
         let _ = tokio::join!(t1, t2);

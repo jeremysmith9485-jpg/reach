@@ -1498,6 +1498,248 @@ async fn run_lazy_clip_drop_diag() -> Result<String> {
     ))
 }
 
+pub fn spawn_ole_dnd_test(shared: SharedHandle, ctx: egui::Context) {
+    spawn_diag_task(
+        shared,
+        ctx,
+        "14. Drag-Out Catcher & Remote OLE Drop Test",
+        run_ole_dnd_diag,
+    );
+}
+
+fn run_ole_dnd_diag() -> Result<String> {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    use anyhow::Context;
+    use iroh::{Endpoint, EndpointAddr, RelayMode, TransportAddr};
+    use reach_files::FileTransferManager;
+    use windows::Win32::Foundation::{
+        DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DV_E_FORMATETC, S_OK,
+    };
+    use windows::Win32::System::Com::{
+        DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL, TYMED_ISTREAM,
+    };
+    use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+    use windows::Win32::System::Ole::{
+        OleInitialize, OleUninitialize, ReleaseStgMedium, RevokeDragDrop, CF_HDROP, DROPEFFECT,
+        DROPEFFECT_NONE, IDropTarget, IDropTarget_Impl,
+    };
+    use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
+    use windows::Win32::UI::Shell::{CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORW, HDROP};
+    use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+    use crate::win::clip_files::extract_paths_from_hdrop;
+    use crate::win::dnd::{
+        build_remote_drag_data_object, create_and_register_catcher_window, DragInState,
+    };
+
+    #[windows_core::implement(IDropTarget)]
+    struct DummyCatcher;
+    #[allow(non_snake_case)]
+    impl IDropTarget_Impl for DummyCatcher_Impl {
+        fn DragEnter(
+            &self,
+            _: windows_core::Ref<windows::Win32::System::Com::IDataObject>,
+            _: MODIFIERKEYS_FLAGS,
+            _: &windows::Win32::Foundation::POINTL,
+            pdweffect: *mut DROPEFFECT,
+        ) -> windows_core::Result<()> {
+            if !pdweffect.is_null() {
+                unsafe { *pdweffect = DROPEFFECT_NONE };
+            }
+            Ok(())
+        }
+        fn DragOver(
+            &self,
+            _: MODIFIERKEYS_FLAGS,
+            _: &windows::Win32::Foundation::POINTL,
+            pdweffect: *mut DROPEFFECT,
+        ) -> windows_core::Result<()> {
+            if !pdweffect.is_null() {
+                unsafe { *pdweffect = DROPEFFECT_NONE };
+            }
+            Ok(())
+        }
+        fn DragLeave(&self) -> windows_core::Result<()> {
+            Ok(())
+        }
+        fn Drop(
+            &self,
+            _: windows_core::Ref<windows::Win32::System::Com::IDataObject>,
+            _: MODIFIERKEYS_FLAGS,
+            _: &windows::Win32::Foundation::POINTL,
+            pdweffect: *mut DROPEFFECT,
+        ) -> windows_core::Result<()> {
+            if !pdweffect.is_null() {
+                unsafe { *pdweffect = DROPEFFECT_NONE };
+            }
+            Ok(())
+        }
+    }
+
+    // 1. Verify RemoteDropSource state machine
+    let st = Arc::new(DragInState::new());
+    st.begin();
+    anyhow::ensure!(st.eval_continue(false, false) == S_OK);
+    st.request_drop();
+    anyhow::ensure!(st.eval_continue(false, false) == DRAGDROP_S_DROP);
+    st.begin();
+    anyhow::ensure!(st.eval_continue(true, false) == DRAGDROP_S_CANCEL);
+
+    // 2. Verify STA catcher window creation + RegisterDragDrop + RevokeDragDrop lifecycle
+    let ole_ok = unsafe { OleInitialize(None).is_ok() };
+    anyhow::ensure!(ole_ok, "OleInitialize failed in diag STA");
+    let res = (|| -> Result<String> {
+        let dummy: IDropTarget = DummyCatcher.into();
+        let hwnd = create_and_register_catcher_window(&dummy)?;
+        unsafe {
+            let _ = RevokeDragDrop(hwnd);
+            let _ = DestroyWindow(hwnd);
+        }
+
+        // 3. Verify RemoteDragDataObject lazy RCFL pull over real iroh QUIC (FileDescriptorW, FileContents IStream, CF_HDROP)
+        let rt = tokio::runtime::Runtime::new()?;
+        let root = std::env::temp_dir().join(format!(
+            "reach-ole-dnd-diag-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let src_dir = root.join("src");
+        std::fs::create_dir_all(&src_dir)?;
+        let src_file = src_dir.join("remote_app_drop.bin");
+        let payload = vec![0x7Eu8; 192 * 1024 + 5];
+        std::fs::write(&src_file, &payload)?;
+
+        let (srv_mgr, _cli_mgr, srv_conn, cli_conn, ep_srv, ep_cli, stop, t_srv, t_cli, offer_id, entries) =
+            rt.block_on(async {
+                const ALPN: &[u8] = b"reach-ole-dnd-diag/1";
+                let ep_srv = Endpoint::builder(iroh::endpoint::presets::N0)
+                    .relay_mode(RelayMode::Disabled)
+                    .alpns(vec![ALPN.to_vec()])
+                    .bind()
+                    .await?;
+                let ep_cli = Endpoint::builder(iroh::endpoint::presets::N0)
+                    .relay_mode(RelayMode::Disabled)
+                    .alpns(vec![ALPN.to_vec()])
+                    .bind()
+                    .await?;
+                let addr = EndpointAddr::from_parts(
+                    ep_srv.id(),
+                    ep_srv.addr().ip_addrs().copied().map(TransportAddr::Ip),
+                );
+                let (srv_conn, cli_conn) = tokio::join!(
+                    async { ep_srv.accept().await.unwrap().await.unwrap() },
+                    async { ep_cli.connect(addr, ALPN).await.unwrap() }
+                );
+                let stop = Arc::new(AtomicBool::new(false));
+                let srv_mgr = Arc::new(FileTransferManager::new(root.join("srv_inbox")));
+                let cli_mgr = Arc::new(FileTransferManager::new(root.join("cli_inbox")));
+                let t_srv = srv_mgr.spawn_accept_loop(srv_conn.clone(), stop.clone());
+                let t_cli = cli_mgr.spawn_accept_loop(cli_conn.clone(), stop.clone());
+                let (offer_id, entries) = cli_mgr
+                    .clipboard()
+                    .register_local_file_offer(std::slice::from_ref(&src_file))
+                    .context("register_local_file_offer")?;
+                anyhow::Ok((
+                    srv_mgr, cli_mgr, srv_conn, cli_conn, ep_srv, ep_cli, stop, t_srv, t_cli,
+                    offer_id, entries,
+                ))
+            })?;
+
+        let data_obj = build_remote_drag_data_object(
+            offer_id,
+            entries,
+            Arc::clone(&srv_mgr),
+            srv_conn.clone(),
+            Arc::clone(&st),
+            rt.handle().clone(),
+        );
+        let cf_desc = unsafe { RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW) } as u16;
+        let cf_cont = unsafe { RegisterClipboardFormatW(CFSTR_FILECONTENTS) } as u16;
+        let fmt_desc = FORMATETC {
+            cfFormat: cf_desc,
+            ptd: std::ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL.0 as u32,
+        };
+        let fmt_cont = FORMATETC {
+            cfFormat: cf_cont,
+            ptd: std::ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: 0,
+            tymed: TYMED_ISTREAM.0 as u32,
+        };
+        let fmt_hdrop = FORMATETC {
+            cfFormat: CF_HDROP.0 as u16,
+            ptd: std::ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL.0 as u32,
+        };
+        let fmt_bad = FORMATETC {
+            cfFormat: 1,
+            ptd: std::ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL.0 as u32,
+        };
+
+        unsafe {
+            anyhow::ensure!(data_obj.QueryGetData(&fmt_desc) == S_OK);
+            anyhow::ensure!(data_obj.QueryGetData(&fmt_cont) == S_OK);
+            anyhow::ensure!(data_obj.QueryGetData(&fmt_hdrop) == S_OK);
+            anyhow::ensure!(data_obj.QueryGetData(&fmt_bad) == DV_E_FORMATETC);
+
+            // Descriptor first: 0 payload bytes pulled yet
+            let mut m_desc = data_obj.GetData(&fmt_desc)?;
+            ReleaseStgMedium(&mut m_desc);
+            anyhow::ensure!(srv_mgr.clipboard().status().lazy_pulls_completed == 0);
+
+            // FileContents IStream pull over RCFL
+            let mut m_cont = data_obj.GetData(&fmt_cont)?;
+            anyhow::ensure!((m_cont.tymed & (TYMED_ISTREAM.0 as u32)) != 0);
+            ReleaseStgMedium(&mut m_cont);
+            anyhow::ensure!(srv_mgr.clipboard().status().lazy_pulls_completed == 1);
+
+            // CF_HDROP cache hit + valid DROPFILES path
+            let mut m_drop = data_obj.GetData(&fmt_hdrop)?;
+            let paths = extract_paths_from_hdrop(
+                HDROP(m_drop.u.hGlobal.0),
+                &srv_mgr.clip_cache_dir(),
+            );
+            ReleaseStgMedium(&mut m_drop);
+            anyhow::ensure!(paths.len() == 1 && std::fs::read(&paths[0])? == payload);
+        }
+
+        rt.block_on(async {
+            stop.store(true, Ordering::Relaxed);
+            let _ = tokio::join!(t_srv, t_cli);
+            cli_conn.close(0u32.into(), b"done");
+            srv_conn.close(0u32.into(), b"done");
+            ep_cli.close().await;
+            ep_srv.close().await;
+        });
+        let _ = std::fs::remove_dir_all(&root);
+
+        Ok(format!(
+            "3/3 OLE Drag-and-Drop & Catcher checks PASSED:\n\
+             1. RemoteDropSource state machine (S_OK / DRAGDROP_S_DROP / DRAGDROP_S_CANCEL) OK\n\
+             2. Topmost invisible layered IDropTarget catcher RegisterDragDrop/RevokeDragDrop OK\n\
+             3. RemoteDragDataObject lazy RCFL pull ({} B) via CFSTR_FILECONTENTS + CF_HDROP cache hit OK",
+            payload.len()
+        ))
+    })();
+    unsafe {
+        OleUninitialize();
+    }
+    res
+}
+
 fn spawn_diag_task<F>(shared: SharedHandle, ctx: egui::Context, label: &'static str, f: F)
 where
     F: FnOnce() -> Result<String> + Send + 'static,

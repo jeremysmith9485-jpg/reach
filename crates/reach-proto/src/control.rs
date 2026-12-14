@@ -62,6 +62,15 @@ pub enum MouseModePolicy {
     ForceRelative,
 }
 
+/// Metadata for a single file offered over a remote drag-and-drop session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DragFileMeta {
+    pub id: u64,
+    pub name: String,
+    pub size: u64,
+    pub modified_unix: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientMsg {
     Hello { version: u16, caps: ClientCaps, display: DisplayRequest },
@@ -88,6 +97,23 @@ pub enum ClientMsg {
     StatusProbe,
     /// Optional per-host client preferences (max bitrate cap + live resize toggle).
     SetStreamPrefs { max_bitrate_mbps: u32, live_resize: bool },
+    /// Dragged local files entered the remote viewer surface -> start host OLE DoDragDrop.
+    DragInEnter {
+        offer_id: u64,
+        files: Vec<DragFileMeta>,
+        x_norm: u16,
+        y_norm: u16,
+    },
+    /// Pointer moved during an active remote drag-in session.
+    DragInMove { x_norm: u16, y_norm: u16 },
+    /// Dragged files dropped onto the remote window at `(x_norm, y_norm)`.
+    DragInDrop { x_norm: u16, y_norm: u16 },
+    /// Dragged pointer left the remote window or cancelled.
+    DragInLeave,
+    /// Pointer left client window while left mouse button was held -> check host OLE drag-out.
+    DragOutProbe { x_norm: u16, y_norm: u16 },
+    /// Client finished or cancelled the dragged-out session.
+    DragOutCancel,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +140,13 @@ pub enum HostMsg {
     StatusReply { host_name: String, busy_with_peer: bool, paired: bool },
     /// Host detected focus entering or leaving an editable text field (triggers mobile soft keyboard).
     TextInputFocus { active: bool, seq: u32 },
+    /// Host OLE catcher captured a drag-out of the remote desktop window -> start client wl_data_source.
+    DragOutOffer {
+        offer_id: u64,
+        files: Vec<DragFileMeta>,
+    },
+    /// Host DoDragDrop target feedback (whether the target app under pointer accepts the drop).
+    DragInState { accepted: bool },
 }
 
 #[derive(Debug)]
@@ -304,5 +337,55 @@ mod tests {
         encode_frame(&text_focus, &mut wire).unwrap();
         hdec.push(&wire);
         assert_eq!(hdec.next::<HostMsg>().unwrap(), Some(text_focus));
+    }
+
+    #[test]
+    fn drag_and_drop_messages_roundtrip() {
+        let sample = vec![DragFileMeta {
+            id: 1,
+            name: "asset.png".into(),
+            size: 12345,
+            modified_unix: 1_700_000_000,
+        }];
+        let cmsgs = vec![
+            ClientMsg::DragInEnter {
+                offer_id: 9,
+                files: sample.clone(),
+                x_norm: 32768,
+                y_norm: 16384,
+            },
+            ClientMsg::DragInMove { x_norm: 33000, y_norm: 16500 },
+            ClientMsg::DragInDrop { x_norm: 33100, y_norm: 16600 },
+            ClientMsg::DragInLeave,
+            ClientMsg::DragOutProbe { x_norm: 65500, y_norm: 32000 },
+            ClientMsg::DragOutCancel,
+        ];
+        let mut wire = Vec::new();
+        for m in &cmsgs {
+            encode_frame(m, &mut wire).unwrap();
+        }
+        let mut dec = FrameDecoder::new();
+        dec.push(&wire);
+        let mut cout = Vec::new();
+        while let Some(m) = dec.next::<ClientMsg>().unwrap() {
+            cout.push(m);
+        }
+        assert_eq!(cout, cmsgs);
+
+        let hmsgs = vec![
+            HostMsg::DragOutOffer { offer_id: 42, files: sample },
+            HostMsg::DragInState { accepted: true },
+        ];
+        wire.clear();
+        for m in &hmsgs {
+            encode_frame(m, &mut wire).unwrap();
+        }
+        let mut hdec = FrameDecoder::new();
+        hdec.push(&wire);
+        let mut hout = Vec::new();
+        while let Some(m) = hdec.next::<HostMsg>().unwrap() {
+            hout.push(m);
+        }
+        assert_eq!(hout, hmsgs);
     }
 }

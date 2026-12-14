@@ -58,21 +58,12 @@ pub fn pump_sta_messages() {
     }
 }
 
-/// Read local filesystem paths from Windows `CF_HDROP`, ignoring Reach's own `.clip_cache` staging dir.
-pub fn read_windows_clipboard_hdrop(cache_dir: &Path) -> Option<Vec<PathBuf>> {
+/// Extract regular filesystem paths from an `HDROP`, ignoring Reach's `.clip_cache` directory.
+pub fn extract_paths_from_hdrop(hdrop: HDROP, cache_dir: &Path) -> Vec<PathBuf> {
     unsafe {
-        if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_err() {
-            return None;
-        }
-        if OpenClipboard(None).is_err() {
-            return None;
-        }
-        let _guard = ClipboardGuard;
-        let handle = GetClipboardData(CF_HDROP.0 as u32).ok()?;
-        let hdrop = HDROP(handle.0);
         let count = DragQueryFileW(hdrop, u32::MAX, None);
         if count == 0 {
-            return None;
+            return Vec::new();
         }
         let capped = count.min(reach_files::MAX_CLIPBOARD_FILE_COUNT as u32);
         let mut out = Vec::with_capacity(capped as usize);
@@ -92,6 +83,22 @@ pub fn read_windows_clipboard_hdrop(cache_dir: &Path) -> Option<Vec<PathBuf>> {
                 out.push(p);
             }
         }
+        out
+    }
+}
+
+/// Read local filesystem paths from Windows `CF_HDROP`, ignoring Reach's own `.clip_cache` staging dir.
+pub fn read_windows_clipboard_hdrop(cache_dir: &Path) -> Option<Vec<PathBuf>> {
+    unsafe {
+        if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_err() {
+            return None;
+        }
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+        let _guard = ClipboardGuard;
+        let handle = GetClipboardData(CF_HDROP.0 as u32).ok()?;
+        let out = extract_paths_from_hdrop(HDROP(handle.0), cache_dir);
         if out.is_empty() {
             None
         } else {
@@ -100,11 +107,11 @@ pub fn read_windows_clipboard_hdrop(cache_dir: &Path) -> Option<Vec<PathBuf>> {
     }
 }
 
-/// Stage real local files (e.g. received in Inbox after a `WindowDrop`) onto the Windows `CF_HDROP` clipboard.
-pub fn set_windows_clipboard_hdrop(paths: &[PathBuf]) -> Result<()> {
+/// Build raw `DROPFILES` + double-NUL UTF-16LE byte block for `CF_HDROP` clipboard or `IDataObject`.
+pub fn build_hdrop_bytes(paths: &[PathBuf]) -> Result<Vec<u8>> {
     let existing: Vec<&PathBuf> = paths.iter().filter(|p| p.is_file()).collect();
     if existing.is_empty() {
-        bail!("no existing files to place on CF_HDROP clipboard");
+        bail!("no existing files to place in DROPFILES block");
     }
 
     let mut utf16_paths: Vec<u16> = Vec::new();
@@ -122,13 +129,20 @@ pub fn set_windows_clipboard_hdrop(paths: &[PathBuf]) -> Result<()> {
     };
 
     let mut bytes = Vec::with_capacity(size_of::<DROPFILES>() + utf16_paths.len() * 2);
-    let hdr_slice =
-        unsafe { std::slice::from_raw_parts((&header as *const DROPFILES).cast::<u8>(), size_of::<DROPFILES>()) };
+    let hdr_slice = unsafe {
+        std::slice::from_raw_parts((&header as *const DROPFILES).cast::<u8>(), size_of::<DROPFILES>())
+    };
     bytes.extend_from_slice(hdr_slice);
-    let data_slice =
-        unsafe { std::slice::from_raw_parts(utf16_paths.as_ptr().cast::<u8>(), utf16_paths.len() * 2) };
+    let data_slice = unsafe {
+        std::slice::from_raw_parts(utf16_paths.as_ptr().cast::<u8>(), utf16_paths.len() * 2)
+    };
     bytes.extend_from_slice(data_slice);
+    Ok(bytes)
+}
 
+/// Stage real local files (e.g. received in Inbox after a `WindowDrop`) onto the Windows `CF_HDROP` clipboard.
+pub fn set_windows_clipboard_hdrop(paths: &[PathBuf]) -> Result<()> {
+    let bytes = build_hdrop_bytes(paths)?;
     let hmem = alloc_hglobal(&bytes).context("allocate DROPFILES HGLOBAL")?;
     unsafe {
         if let Err(e) = OpenClipboard(Some(HWND::default())) {
@@ -194,7 +208,7 @@ pub fn build_file_group_descriptor_bytes(files: &[ClipboardFileEntry]) -> Vec<u8
     out
 }
 
-fn alloc_hglobal(bytes: &[u8]) -> Result<HGLOBAL> {
+pub(crate) fn alloc_hglobal(bytes: &[u8]) -> Result<HGLOBAL> {
     unsafe {
         let hmem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len().max(1))
             .context("GlobalAlloc failed")?;

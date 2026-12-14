@@ -11,7 +11,10 @@ use bytes::Bytes;
 use eframe::egui;
 use hdrhistogram::Histogram;
 use iroh::{EndpointAddr, EndpointId, RelayUrl, TransportAddr};
-use reach_files::{FileTransferPurpose, parse_uri_list};
+use reach_files::{
+    format_gnome_copied_files, format_uri_list, parse_uri_list, ClipboardFileEntry,
+    FileTransferPurpose,
+};
 use reach_input::{evdev_to_hid, HID_LEFT_META, HID_RIGHT_META};
 use reach_media::presenter_assets::{render_stats_overlay, OverlaySurface, StatsOverlayData};
 use reach_media::{nvdec, DecodedFrame, ExternalNv12SlotDesc, VideoDecoder};
@@ -19,14 +22,15 @@ use reach_net::fec::Reassembler;
 use reach_net::hosts::{PerHostSettings, PresentationMode};
 use reach_net::ticket::ConnectionTicket;
 use reach_proto::control::{
-    encode_frame, ClientCaps, ClientMsg, Codec, DisplayRequest, FrameDecoder, HostMsg,
-    MouseButton, MouseMode, MouseModePolicy,
+    encode_frame, ClientCaps, ClientMsg, Codec, DisplayRequest, DragFileMeta, FrameDecoder,
+    HostMsg, MouseButton, MouseMode, MouseModePolicy,
 };
 use reach_proto::datagram::{self, DatagramKind, MouseAbs, MouseRel};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use smithay_client_toolkit::data_device_manager::data_device::{DataDevice, DataDeviceData, DataDeviceHandler};
 use smithay_client_toolkit::data_device_manager::data_offer::{DataOfferHandler, DragOffer};
-use smithay_client_toolkit::data_device_manager::DataDeviceManagerState;
+use smithay_client_toolkit::data_device_manager::data_source::{DataSourceHandler, DragSource};
+use smithay_client_toolkit::data_device_manager::{DataDeviceManagerState, WritePipe};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
 use smithay_client_toolkit::delegate_registry;
 use smithay_client_toolkit::globals::ProvidesBoundGlobal;
@@ -50,8 +54,9 @@ use smithay_client_toolkit::shm::slot::{Buffer, SlotPool};
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{
-    wl_data_device::WlDataDevice, wl_data_device_manager::DndAction, wl_keyboard, wl_output,
-    wl_pointer, wl_seat, wl_shm, wl_surface,
+    wl_data_device::WlDataDevice, wl_data_device_manager::DndAction,
+    wl_data_source::WlDataSource, wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm,
+    wl_surface,
 };
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 use wayland_protocols::wp::fractional_scale::v1::client::{
@@ -122,6 +127,12 @@ enum NetToWayland {
     Stats(LinuxStreamStats),
     ExternalMemRejected,
     DropFilesParsed(Vec<std::path::PathBuf>),
+    DragInPrepared {
+        offer_id: u64,
+        files: Vec<DragFileMeta>,
+        x_norm: u16,
+        y_norm: u16,
+    },
     HostMsg(HostMsg),
     Status(String),
     Closed(String),
@@ -132,11 +143,24 @@ enum WaylandToNet {
     MouseAbs(MouseAbs),
     MouseRel(MouseRel),
     DropFiles(Vec<std::path::PathBuf>),
+    PullDragOutFiles {
+        offer_id: u64,
+        files: Vec<ClipboardFileEntry>,
+        mime_type: String,
+        pipe: WritePipe,
+    },
     OfferExternalNv12 {
         generation: u64,
         slots: Vec<ExternalNv12SlotDesc>,
         free_slot_rx: mpsc::Receiver<usize>,
     },
+}
+
+struct ActiveDragOut {
+    source: DragSource,
+    offer_id: u64,
+    files: Vec<ClipboardFileEntry>,
+    dropped: bool,
 }
 
 #[derive(Clone)]
@@ -325,6 +349,15 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         data_device_mgr,
         data_device: None,
         pending_drop_offer: None,
+        active_drag_out: None,
+        left_button_down: false,
+        last_press_serial: 0,
+        last_abs_norm: (32768, 32768),
+        drag_in_offer_active: false,
+        drag_in_active: false,
+        drag_in_accepted: false,
+        drag_in_last_norm: (32768, 32768),
+        drag_in_last_move: Instant::now(),
         to_wl_self,
         wake_tx: wake_self,
         relative_state: RelativePointerState::bind(&globals, &qh),
@@ -423,6 +456,21 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
                                 format!("Dropped {count} file(s) -> sending to host Inbox & CF_HDROP");
                         }
                         egui_ctx.request_repaint();
+                    }
+                }
+                NetToWayland::DragInPrepared { offer_id, files, x_norm, y_norm } => {
+                    if app.is_live && app.drag_in_offer_active {
+                        app.drag_in_active = true;
+                        app.drag_in_last_move = Instant::now();
+                        let (nx, ny) = app.drag_in_last_norm;
+                        let send_x = if (x_norm, y_norm) != (nx, ny) { nx } else { x_norm };
+                        let send_y = if (x_norm, y_norm) != (nx, ny) { ny } else { y_norm };
+                        app.send_ctrl(ClientMsg::DragInEnter {
+                            offer_id,
+                            files,
+                            x_norm: send_x,
+                            y_norm: send_y,
+                        });
                     }
                 }
                 NetToWayland::HostMsg(msg) => app.on_host_msg(msg, &qh),
@@ -575,11 +623,8 @@ async fn run_net_client(
     let conn = ep.connect(target, reach_proto::ALPN).await.context("connect to host")?;
     let _ = to_wl.send(NetToWayland::Status(format!("Connected to {}", ticket.host_name)));
 
-    let (file_bridge, client_file_tx) = match shared
-        .lock()
-        .ok()
-        .and_then(|g| g.file_mgr.clone())
-    {
+    let net_file_mgr = shared.lock().ok().and_then(|g| g.file_mgr.clone());
+    let (file_bridge, client_file_tx) = match net_file_mgr.clone() {
         Some(mgr) => {
             mgr.set_allow_incoming(prefs.allow_files);
             mgr.clipboard().set_enabled(prefs.allow_clipboard);
@@ -641,6 +686,8 @@ async fn run_net_client(
     let ctrl_tx_clone = ctrl_tx.clone();
     let ext_offer_tx_in = ext_offer_tx.clone();
     let file_tx_in = client_file_tx;
+    let pull_mgr = net_file_mgr;
+    let pull_rt = tokio::runtime::Handle::current();
     std::thread::Builder::new()
         .name("reach-client-input-tx".into())
         .spawn(move || {
@@ -668,6 +715,52 @@ async fn run_net_client(
                                     purpose: FileTransferPurpose::WindowDrop,
                                 });
                             }
+                        }
+                    }
+                    Ok(WaylandToNet::PullDragOutFiles {
+                        offer_id,
+                        files,
+                        mime_type,
+                        mut pipe,
+                    }) => {
+                        if let Some(mgr) = pull_mgr.clone() {
+                            let conn_p = conn_in.clone();
+                            let cache_dir = mgr.clip_cache_dir();
+                            pull_rt.spawn(async move {
+                                let mut local_paths = Vec::with_capacity(files.len());
+                                for entry in &files {
+                                    match mgr
+                                        .clipboard()
+                                        .fetch_remote_file_to_cache(
+                                            &conn_p,
+                                            offer_id,
+                                            entry.id,
+                                            &entry.name,
+                                            &cache_dir,
+                                        )
+                                        .await
+                                    {
+                                        Ok(p) => local_paths.push(p),
+                                        Err(e) => {
+                                            tracing::warn!(
+                                                "Wayland drag-out lazy pull failed ({}): {e:#}",
+                                                entry.name
+                                            );
+                                            return;
+                                        }
+                                    }
+                                }
+                                let payload = if mime_type == "x-special/gnome-copied-files" {
+                                    format_gnome_copied_files(&local_paths)
+                                } else {
+                                    format_uri_list(&local_paths)
+                                };
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    let _ = pipe.write_all(payload.as_bytes());
+                                    let _ = pipe.flush();
+                                })
+                                .await;
+                            });
                         }
                     }
                     Ok(WaylandToNet::OfferExternalNv12 { generation, slots, free_slot_rx }) => {
@@ -1043,6 +1136,15 @@ struct App {
     data_device_mgr: Option<DataDeviceManagerState>,
     data_device: Option<DataDevice>,
     pending_drop_offer: Option<DragOffer>,
+    active_drag_out: Option<ActiveDragOut>,
+    left_button_down: bool,
+    last_press_serial: u32,
+    last_abs_norm: (u16, u16),
+    drag_in_offer_active: bool,
+    drag_in_active: bool,
+    drag_in_accepted: bool,
+    drag_in_last_norm: (u16, u16),
+    drag_in_last_move: Instant,
     to_wl_self: mpsc::Sender<NetToWayland>,
     wake_tx: UnixStream,
     relative_state: RelativePointerState,
@@ -1115,6 +1217,12 @@ impl App {
         }
     }
 
+    fn norm_from_surface(&self, x: f64, y: f64) -> (u16, u16) {
+        let nx = (x / self.logical.0.max(1) as f64).clamp(0.0, 1.0);
+        let ny = (y / self.logical.1.max(1) as f64).clamp(0.0, 1.0);
+        ((nx * 65535.0) as u16, (ny * 65535.0) as u16)
+    }
+
     fn on_host_msg(&mut self, msg: HostMsg, qh: &QueueHandle<Self>) {
         match msg {
             HostMsg::Welcome { host_name, .. } => {
@@ -1161,6 +1269,39 @@ impl App {
                 self.overlay_dirty = true;
                 if self.is_live {
                     self.draw_live(qh);
+                }
+            }
+            HostMsg::DragInState { accepted } => {
+                self.drag_in_accepted = accepted;
+            }
+            HostMsg::DragOutOffer { offer_id, files } => {
+                let entries: Vec<ClipboardFileEntry> = files
+                    .into_iter()
+                    .map(|f| ClipboardFileEntry {
+                        id: f.id,
+                        name: f.name,
+                        size: f.size,
+                        modified_unix: f.modified_unix,
+                    })
+                    .collect();
+                if let Some(mgr) = self.shared.lock().ok().and_then(|g| g.file_mgr.clone()) {
+                    mgr.clipboard().set_remote_file_offer(offer_id, entries.clone());
+                }
+                if let (Some(ddm), Some(dev)) = (&self.data_device_mgr, &self.data_device) {
+                    let src = ddm.create_drag_and_drop_source(
+                        qh,
+                        ["text/uri-list", "x-special/gnome-copied-files"],
+                        DndAction::Copy,
+                    );
+                    src.start_drag(dev, self.window.wl_surface(), None, self.last_press_serial);
+                    self.active_drag_out = Some(ActiveDragOut {
+                        source: src,
+                        offer_id,
+                        files: entries,
+                        dropped: false,
+                    });
+                    self.left_button_down = false;
+                    tracing::info!("Wayland started wl_data_source drag-out (offer_id={offer_id})");
                 }
             }
             _ => {}
@@ -1583,36 +1724,95 @@ impl DataDeviceHandler for App {
         _: &Connection,
         _: &QueueHandle<Self>,
         data_device: &WlDataDevice,
-        _x: f64,
-        _y: f64,
+        x: f64,
+        y: f64,
         _: &wl_surface::WlSurface,
     ) {
         if !self.is_live {
             return;
         }
-        if let Some(offer) = data_device.data::<DataDeviceData>().and_then(|d| d.drag_offer()) {
-            let has_uri_list = offer.with_mime_types(|m| m.iter().any(|t| t == "text/uri-list"));
-            if has_uri_list {
-                offer.set_actions(DndAction::Copy, DndAction::Copy);
-                offer.accept_mime_type(offer.serial, Some("text/uri-list".into()));
-            } else {
-                offer.accept_mime_type(offer.serial, None);
-            }
+        let Some(offer) = data_device.data::<DataDeviceData>().and_then(|d| d.drag_offer()) else {
+            return;
+        };
+        let has_uri_list = offer.with_mime_types(|m| m.iter().any(|t| t == "text/uri-list"));
+        if !has_uri_list {
+            offer.accept_mime_type(offer.serial, None);
+            return;
+        }
+        offer.set_actions(DndAction::Copy, DndAction::Copy);
+        offer.accept_mime_type(offer.serial, Some("text/uri-list".into()));
+        let (x_norm, y_norm) = self.norm_from_surface(x, y);
+        self.drag_in_offer_active = true;
+        self.drag_in_active = false;
+        self.drag_in_last_norm = (x_norm, y_norm);
+
+        // Preemptively inspect text/uri-list on enter so we can drive remote OLE DoDragDrop on host.
+        if let Ok(mut pipe) = offer.receive("text/uri-list".into()) {
+            let shared_c = self.shared.clone();
+            let tx = self.to_wl_self.clone();
+            let mut wake = self.wake_tx.try_clone().ok();
+            std::thread::Builder::new()
+                .name("reach-wl-dragin-prep".into())
+                .spawn(move || {
+                    let mut raw = String::new();
+                    let _ = pipe.read_to_string(&mut raw);
+                    let paths: Vec<std::path::PathBuf> =
+                        parse_uri_list(&raw).into_iter().filter(|p| p.is_file()).collect();
+                    if paths.is_empty() {
+                        return;
+                    }
+                    let mgr_opt = shared_c.lock().ok().and_then(|g| g.file_mgr.clone());
+                    if let Some(mgr) = mgr_opt {
+                        if let Some((offer_id, entries)) = mgr.clipboard().register_local_file_offer(&paths) {
+                            let files = entries
+                                .into_iter()
+                                .map(|e| DragFileMeta {
+                                    id: e.id,
+                                    name: e.name,
+                                    size: e.size,
+                                    modified_unix: e.modified_unix,
+                                })
+                                .collect();
+                            let _ = tx.send(NetToWayland::DragInPrepared {
+                                offer_id,
+                                files,
+                                x_norm,
+                                y_norm,
+                            });
+                            if let Some(w) = wake.as_mut() {
+                                let _ = w.write_all(&[1]);
+                            }
+                        }
+                    }
+                })
+                .ok();
         }
     }
 
-    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {
+        self.drag_in_offer_active = false;
+        if self.drag_in_active {
+            self.drag_in_active = false;
+            self.send_ctrl(ClientMsg::DragInLeave);
+        }
+    }
 
     fn motion(
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
         data_device: &WlDataDevice,
-        _x: f64,
-        _y: f64,
+        x: f64,
+        y: f64,
     ) {
         if !self.is_live {
             return;
+        }
+        let (x_norm, y_norm) = self.norm_from_surface(x, y);
+        self.drag_in_last_norm = (x_norm, y_norm);
+        if self.drag_in_active && self.drag_in_last_move.elapsed() >= Duration::from_millis(12) {
+            self.drag_in_last_move = Instant::now();
+            self.send_ctrl(ClientMsg::DragInMove { x_norm, y_norm });
         }
         if let Some(offer) = data_device.data::<DataDeviceData>().and_then(|d| d.drag_offer()) {
             let has_uri_list = offer.with_mime_types(|m| m.iter().any(|t| t == "text/uri-list"));
@@ -1629,9 +1829,20 @@ impl DataDeviceHandler for App {
         if !self.is_live {
             return;
         }
+        self.drag_in_offer_active = false;
         let Some(offer) = data_device.data::<DataDeviceData>().and_then(|d| d.drag_offer()) else {
             return;
         };
+        if self.drag_in_active {
+            self.drag_in_active = false;
+            let (x_norm, y_norm) = self.drag_in_last_norm;
+            self.send_ctrl(ClientMsg::DragInDrop { x_norm, y_norm });
+            offer.finish();
+            offer.destroy();
+            return;
+        }
+
+        // Fallback to post-drop WindowDrop if source app refused pre-drop uri-list inspection.
         let Ok(mut pipe) = offer.receive("text/uri-list".into()) else {
             offer.finish();
             offer.destroy();
@@ -1679,6 +1890,64 @@ impl DataOfferHandler for App {
     }
 }
 
+impl DataSourceHandler for App {
+    fn accept_mime(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, _: Option<String>) {}
+
+    fn send_request(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        source: &WlDataSource,
+        mime: String,
+        pipe: WritePipe,
+    ) {
+        if let Some(active) = &self.active_drag_out {
+            if active.source.inner() == source {
+                if let Some(tx) = &self.to_net {
+                    let _ = tx.send(WaylandToNet::PullDragOutFiles {
+                        offer_id: active.offer_id,
+                        files: active.files.clone(),
+                        mime_type: mime,
+                        pipe,
+                    });
+                }
+            }
+        }
+    }
+
+    fn cancelled(&mut self, _: &Connection, _: &QueueHandle<Self>, source: &WlDataSource) {
+        if self
+            .active_drag_out
+            .as_ref()
+            .is_some_and(|a| a.source.inner() == source)
+        {
+            self.active_drag_out = None;
+            self.send_ctrl(ClientMsg::DragOutCancel);
+        }
+    }
+
+    fn dnd_dropped(&mut self, _: &Connection, _: &QueueHandle<Self>, source: &WlDataSource) {
+        if let Some(active) = &mut self.active_drag_out {
+            if active.source.inner() == source {
+                active.dropped = true;
+            }
+        }
+    }
+
+    fn dnd_finished(&mut self, _: &Connection, _: &QueueHandle<Self>, source: &WlDataSource) {
+        if self
+            .active_drag_out
+            .as_ref()
+            .is_some_and(|a| a.source.inner() == source)
+        {
+            self.active_drag_out = None;
+            self.send_ctrl(ClientMsg::DragOutCancel);
+        }
+    }
+
+    fn action(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, _: DndAction) {}
+}
+
 impl PointerHandler for App {
     fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
         for ev in events {
@@ -1687,19 +1956,26 @@ impl PointerHandler for App {
                     self.enter_serial = serial;
                     self.apply_cursor();
                 }
-                PointerEventKind::Leave { .. } => {}
+                PointerEventKind::Leave { .. } => {
+                    if self.is_live && self.left_button_down && !self.pointer_lock_wanted {
+                        let (x_norm, y_norm) = self.last_abs_norm;
+                        self.send_ctrl(ClientMsg::DragOutProbe { x_norm, y_norm });
+                    }
+                    self.left_button_down = false;
+                }
                 PointerEventKind::Motion { .. } => {
                     if !self.pointer_lock_wanted {
                         self.offline_abs_events += 1;
                         if self.is_live {
-                            let nx = (ev.position.0 / self.logical.0.max(1) as f64).clamp(0.0, 1.0);
-                            let ny = (ev.position.1 / self.logical.1.max(1) as f64).clamp(0.0, 1.0);
+                            let (x_norm, y_norm) =
+                                self.norm_from_surface(ev.position.0, ev.position.1);
+                            self.last_abs_norm = (x_norm, y_norm);
                             self.abs_seq = self.abs_seq.wrapping_add(1);
                             if let Some(tx) = &self.to_net {
                                 let _ = tx.send(WaylandToNet::MouseAbs(MouseAbs {
                                     seq: self.abs_seq,
-                                    x: (nx * 65535.0) as u16,
-                                    y: (ny * 65535.0) as u16,
+                                    x: x_norm,
+                                    y: y_norm,
                                 }));
                             }
                         } else if self.last_offline_report.elapsed() >= Duration::from_secs(1) {
@@ -1716,8 +1992,15 @@ impl PointerHandler for App {
                         }
                     }
                 }
-                PointerEventKind::Press { button, .. } | PointerEventKind::Release { button, .. } => {
+                PointerEventKind::Press { button, serial, .. }
+                | PointerEventKind::Release { button, serial, .. } => {
                     let down = matches!(ev.kind, PointerEventKind::Press { .. });
+                    if button == BTN_LEFT {
+                        self.left_button_down = down;
+                        if down {
+                            self.last_press_serial = serial;
+                        }
+                    }
                     let btn = match button {
                         BTN_LEFT => Some(MouseButton::Left),
                         BTN_RIGHT => Some(MouseButton::Right),
