@@ -138,6 +138,15 @@ pub fn hid_to_win_scancode(hid_usage: u16) -> Option<(u16, bool)> {
     KEY_MAP.iter().find(|&&(_, hid, _, _)| hid == hid_usage).map(|&(_, _, sc, ext)| (sc, ext))
 }
 
+/// Convert a Windows PS/2 Set 1 `(scancode, is_extended)` from `WM_KEYDOWN`/`WM_KEYUP` (`lParam`)
+/// to a USB HID Keyboard/Keypad Page (0x07) usage.
+pub fn win_scancode_to_hid(scancode: u16, extended: bool) -> Option<u16> {
+    KEY_MAP
+        .iter()
+        .find(|&&(_, _, sc, ext)| sc == scancode && ext == extended)
+        .map(|&(_, hid, _, _)| hid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,6 +173,32 @@ mod tests {
         assert_eq!(hid_to_win_scancode(evdev_to_hid(28).unwrap()), Some((0x1C, false))); // Enter
         assert_eq!(hid_to_win_scancode(evdev_to_hid(57).unwrap()), Some((0x39, false))); // Space
         assert_eq!(hid_to_win_scancode(evdev_to_hid(88).unwrap()), Some((0x58, false))); // F12
+    }
+
+    #[test]
+    fn win_scancode_to_hid_roundtrips_all_entries() {
+        // Every entry in KEY_MAP has a unique (win_scancode, win_extended) pair.
+        for &(_, hid, sc, ext) in KEY_MAP {
+            assert_eq!(
+                win_scancode_to_hid(sc, ext),
+                Some(hid),
+                "roundtrip failed for sc=0x{sc:02X} ext={ext}"
+            );
+        }
+        // Extended vs non-extended disambiguation (Arrow Up vs Numpad 8)
+        assert_eq!(win_scancode_to_hid(0x48, true), Some(0x52)); // Up Arrow
+        assert_eq!(win_scancode_to_hid(0x48, false), Some(0x60)); // KP 8
+        // Left vs Right Ctrl/Alt/Shift/Win
+        assert_eq!(win_scancode_to_hid(0x1D, false), Some(0xE0)); // LeftCtrl
+        assert_eq!(win_scancode_to_hid(0x1D, true), Some(0xE4)); // RightCtrl
+        assert_eq!(win_scancode_to_hid(0x38, false), Some(0xE2)); // LeftAlt
+        assert_eq!(win_scancode_to_hid(0x38, true), Some(0xE6)); // RightAlt
+        assert_eq!(win_scancode_to_hid(0x2A, false), Some(0xE1)); // LeftShift
+        assert_eq!(win_scancode_to_hid(0x36, false), Some(0xE5)); // RightShift
+        assert_eq!(win_scancode_to_hid(0x5B, true), Some(0xE3)); // LeftWin
+        assert_eq!(win_scancode_to_hid(0x5C, true), Some(0xE7)); // RightWin
+        // Unknown scancode
+        assert_eq!(win_scancode_to_hid(0xFF, false), None);
     }
 
     #[test]

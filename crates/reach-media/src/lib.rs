@@ -4,8 +4,17 @@
 pub mod amf_dec;
 pub mod audio;
 pub mod h264_sw;
+#[cfg(windows)]
+pub mod mf_dec;
 pub mod nvdec;
 pub mod presenter_assets;
+
+#[cfg(windows)]
+use windows::core::Interface;
+#[cfg(windows)]
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
+#[cfg(windows)]
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 
 use anyhow::Result;
 use reach_proto::control::Codec;
@@ -72,12 +81,27 @@ pub struct GpuNv12Slot {
     pub uv_stride: u32,
 }
 
+/// Decoded NV12 frame resident directly on a Windows `ID3D11Texture2D`.
+#[cfg(windows)]
+#[derive(Clone)]
+pub struct D3D11Nv12Frame {
+    pub texture: ID3D11Texture2D,
+    pub subresource_index: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[cfg(windows)]
+unsafe impl Send for D3D11Nv12Frame {}
+
 /// Decoded video frame yielded by [`VideoDecoder::decode_raw`].
 #[derive(Clone)]
 pub enum DecodedFrame {
     Bgra(BgraFrame),
     Nv12(Nv12Frame),
     GpuNv12(GpuNv12Slot),
+    #[cfg(windows)]
+    D3D11Nv12(D3D11Nv12Frame),
 }
 
 impl DecodedFrame {
@@ -86,6 +110,8 @@ impl DecodedFrame {
             Self::Bgra(f) => f.width,
             Self::Nv12(f) => f.width,
             Self::GpuNv12(s) => s.width,
+            #[cfg(windows)]
+            Self::D3D11Nv12(f) => f.width,
         }
     }
 
@@ -94,6 +120,8 @@ impl DecodedFrame {
             Self::Bgra(f) => f.height,
             Self::Nv12(f) => f.height,
             Self::GpuNv12(s) => s.height,
+            #[cfg(windows)]
+            Self::D3D11Nv12(f) => f.height,
         }
     }
 
@@ -103,6 +131,10 @@ impl DecodedFrame {
             Self::Nv12(f) => f.to_bgra(),
             Self::GpuNv12(_) => {
                 anyhow::bail!("cannot convert GPU-resident GpuNv12 frame directly to CPU BgraFrame")
+            }
+            #[cfg(windows)]
+            Self::D3D11Nv12(_) => {
+                anyhow::bail!("cannot convert GPU-resident D3D11Nv12 frame directly to CPU BgraFrame")
             }
         }
     }
@@ -146,27 +178,56 @@ pub trait VideoDecoder: Send {
     }
 }
 
-/// Create the best available decoder for `codec`, hinting stream dimensions for AMF.
-pub fn create_decoder_with_size(
+/// Create the best available Windows decoder sharing `d3d11_device` when supplied.
+#[cfg(windows)]
+pub fn create_decoder_with_d3d11(
     codec: Codec,
     width: u32,
     height: u32,
+    d3d11_device: Option<ID3D11Device>,
 ) -> Result<Box<dyn VideoDecoder>> {
+    let vendor_id = d3d11_device.as_ref().and_then(|dev| unsafe {
+        let dxgi_dev = dev.cast::<IDXGIDevice>().ok()?;
+        let adapter = dxgi_dev.GetAdapter().ok()?;
+        let desc = adapter.GetDesc().ok()?;
+        Some(desc.VendorId)
+    });
+
+    // Prefer AMD AMF zero-copy on AMD GPUs before trying nvcuvid.dll.
+    if vendor_id == Some(0x1002) {
+        if let Some(dev) = d3d11_device.clone() {
+            match amf_dec::AmfDecoder::new_with_device(codec, width, height, dev) {
+                Ok(dec) => return Ok(Box::new(dec)),
+                Err(e) => tracing::debug!("AMF zero-copy init failed for {codec:?}: {e:#}"),
+            }
+        }
+    }
+
     match nvdec::NvdecDecoder::new(codec) {
         Ok(dec) => return Ok(Box::new(dec)),
         Err(e) => {
             tracing::debug!("NVDEC unavailable for {codec:?}: {e:#}");
         }
     }
-    #[cfg(windows)]
-    match amf_dec::AmfDecoder::new(codec, width, height) {
-        Ok(dec) => return Ok(Box::new(dec)),
-        Err(e) => {
-            tracing::warn!("AMF decoder unavailable for {codec:?}: {e:#}");
+
+    if let Some(dev) = d3d11_device.clone() {
+        match amf_dec::AmfDecoder::new_with_device(codec, width, height, dev) {
+            Ok(dec) => return Ok(Box::new(dec)),
+            Err(e) => tracing::debug!("AMF zero-copy unavailable for {codec:?}: {e:#}"),
+        }
+    } else {
+        match amf_dec::AmfDecoder::new(codec, width, height) {
+            Ok(dec) => return Ok(Box::new(dec)),
+            Err(e) => tracing::debug!("AMF decoder unavailable for {codec:?}: {e:#}"),
         }
     }
-    #[cfg(not(windows))]
-    let _ = (width, height);
+
+    match mf_dec::MfD3D11Decoder::new(codec, width, height, d3d11_device) {
+        Ok(dec) => return Ok(Box::new(dec)),
+        Err(e) => {
+            tracing::warn!("Windows D3D11VA/MF decoder unavailable for {codec:?}: {e:#}");
+        }
+    }
 
     if codec == Codec::H264 {
         let dec = h264_sw::OpenH264Decoder::new()?;
@@ -178,7 +239,37 @@ pub fn create_decoder_with_size(
     )
 }
 
-/// Create the best available decoder for `codec` (NVDEC -> AMF -> OpenH264 fallback).
+/// Create the best available decoder for `codec`, hinting stream dimensions for AMF/MF.
+pub fn create_decoder_with_size(
+    codec: Codec,
+    width: u32,
+    height: u32,
+) -> Result<Box<dyn VideoDecoder>> {
+    #[cfg(windows)]
+    {
+        return create_decoder_with_d3d11(codec, width, height, None);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (width, height);
+        match nvdec::NvdecDecoder::new(codec) {
+            Ok(dec) => return Ok(Box::new(dec)),
+            Err(e) => {
+                tracing::debug!("NVDEC unavailable for {codec:?}: {e:#}");
+            }
+        }
+        if codec == Codec::H264 {
+            let dec = h264_sw::OpenH264Decoder::new()?;
+            tracing::info!("using software OpenH264 fallback decoder");
+            return Ok(Box::new(dec));
+        }
+        anyhow::bail!(
+            "no hardware or software decoder available for {codec:?} (fallback only supports H264)"
+        )
+    }
+}
+
+/// Create the best available decoder for `codec` (NVDEC -> AMF -> MF D3D11VA -> OpenH264 fallback).
 pub fn create_decoder(codec: Codec) -> Result<Box<dyn VideoDecoder>> {
     create_decoder_with_size(codec, 1920, 1080)
 }
@@ -187,13 +278,13 @@ pub fn create_decoder(codec: Codec) -> Result<Box<dyn VideoDecoder>> {
 pub fn supported_client_codecs() -> Vec<Codec> {
     let nv = nvdec::probe();
     #[cfg(windows)]
-    let amf = amf_dec::supported_codecs();
+    let (amf, mf) = (amf_dec::supported_codecs(), mf_dec::supported_codecs());
     #[cfg(not(windows))]
-    let amf: Vec<Codec> = Vec::new();
+    let (amf, mf): (Vec<Codec>, Vec<Codec>) = (Vec::new(), Vec::new());
 
     let mut codecs = Vec::new();
     for c in [Codec::Av1, Codec::Hevc, Codec::H264] {
-        if nv.supports(c) || amf.contains(&c) || c == Codec::H264 {
+        if nv.supports(c) || amf.contains(&c) || mf.contains(&c) || c == Codec::H264 {
             codecs.push(c);
         }
     }

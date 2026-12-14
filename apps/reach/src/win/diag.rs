@@ -59,6 +59,8 @@ pub fn refresh_system_sections(shared: &SharedHandle) {
     reach_log::set_section("Windows Virtual Microphone", &vmic_probe.summary);
     let vigem_probe = crate::win::gamepad::probe_vigem();
     reach_log::set_section("Windows Virtual Gamepad (ViGEmBus)", &vigem_probe.summary);
+    let d3d_probe = crate::win::d3d11_presenter::probe_d3d11_presenter();
+    reach_log::set_section("Windows D3D11 Flip-Model & D3D11VA", &d3d_probe.summary);
     reach_log::set_section(
         "Windows Background Service",
         format!("ReachHost Service: {svc_status} (ticket_present={})", svc_ticket.is_some()),
@@ -81,6 +83,7 @@ pub fn refresh_system_sections(shared: &SharedHandle) {
         g.is_elevated = elevated;
         g.vdd_installed = vdd_present;
         g.vdd_pipe_ok = pipe_ok;
+        g.d3d11_presenter_status = d3d_probe.summary;
         g.vigem_available = vigem_probe.available;
         g.vigem_status = vigem_probe.summary;
         g.virtual_mic_available = vmic_probe.available;
@@ -2210,6 +2213,244 @@ fn run_mic_pipeline_diag(shared: &SharedHandle) -> Result<String> {
          - {}",
         vmic_probe.summary
     ))
+}
+
+pub fn spawn_d3d11_presenter_test(shared: SharedHandle, ctx: egui::Context) {
+    spawn_diag_task(
+        shared.clone(),
+        ctx,
+        "17. Test D3D11 Flip-Model Presenter & Hardware Decode (4s)",
+        move || {
+            let summary = run_d3d11_presenter_diag()?;
+            reach_log::set_section("D3D11 Flip-Model Presenter Test", &summary);
+            refresh_system_sections(&shared);
+            Ok(summary)
+        },
+    );
+}
+
+pub(crate) fn run_d3d11_presenter_diag() -> Result<String> {
+    use anyhow::Context;
+    use reach_media::presenter_assets::{render_stats_overlay, StatsOverlayData};
+    use reach_media::{create_decoder_with_d3d11, DecodedFrame, Nv12Frame};
+    use reach_net::hosts::PresentationMode;
+    use windows::core::w;
+    use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_BIND_SHADER_RESOURCE, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC,
+        D3D11_USAGE_DEFAULT,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW,
+        RegisterClassExW, TranslateMessage, MSG, PM_REMOVE, WINDOW_EX_STYLE, WNDCLASSEXW,
+        WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    };
+
+    unsafe extern "system" fn diag_wnd_proc(
+        hwnd: windows::Win32::Foundation::HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    let probe = crate::win::d3d11_presenter::probe_d3d11_presenter();
+    let hinst = unsafe { HINSTANCE(GetModuleHandleW(None)?.0) };
+    let cls = w!("ReachD3D11DiagWindow");
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(diag_wnd_proc),
+        hInstance: hinst,
+        lpszClassName: cls,
+        ..Default::default()
+    };
+    unsafe {
+        RegisterClassExW(&wc);
+    }
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            cls,
+            w!("Reach D3D11 Flip-Model Diagnostic (Auto-Closing)"),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            32,
+            32,
+            640,
+            360,
+            None,
+            None,
+            Some(hinst),
+            None,
+        )
+        .context("CreateWindowExW diag window")?
+    };
+
+    let res = (|| -> Result<String> {
+        let mut presenter =
+            crate::win::d3d11_presenter::D3D11Presenter::new(hwnd, 640, 360, PresentationMode::LowestLatency)?;
+        let dev = presenter.device();
+        let (w, h) = (1280u32, 720u32);
+
+        // Build animated BGRA test texture on presenter.device() and run AMF encode -> hardware decode if available.
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                let bar = ((x / 80) + (y / 80)) & 1 == 0;
+                bgra[idx] = if bar { 210 } else { 45 };
+                bgra[idx + 1] = ((y * 255) / h) as u8;
+                bgra[idx + 2] = ((x * 255) / w) as u8;
+                bgra[idx + 3] = 255;
+            }
+        }
+        let tex_desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let sub = D3D11_SUBRESOURCE_DATA {
+            pSysMem: bgra.as_ptr().cast(),
+            SysMemPitch: w * 4,
+            SysMemSlicePitch: 0,
+        };
+        let mut src_tex = None;
+        unsafe {
+            dev.CreateTexture2D(&tex_desc, Some(&sub), Some(&mut src_tex))
+                .context("CreateTexture2D synthetic pattern")?;
+        }
+        let src_tex = src_tex.context("null src_tex")?;
+
+        let mut dec_hist = Histogram::<u64>::new_with_bounds(1, 10_000_000, 3)?;
+        let mut pres_hist = Histogram::<u64>::new_with_bounds(1, 10_000_000, 3)?;
+        let mut dec_name = String::from("Synthetic NV12");
+        let mut codec_label = String::from("NV12");
+        let mut color_path = String::new();
+        let mut bits = Vec::new();
+        let mut decoded_count = 0u32;
+
+        let mut enc_dec = Runtime::load().ok().and_then(|rt| {
+            for codec in [Codec::Hevc, Codec::H264] {
+                if let Ok(enc) = AmfEncoder::new(
+                    &rt,
+                    &dev,
+                    &EncoderConfig {
+                        codec,
+                        width: w,
+                        height: h,
+                        fps: 60,
+                        bitrate: 15_000_000,
+                    },
+                    true,
+                ) {
+                    if let Ok(dec) = create_decoder_with_d3d11(codec, w, h, Some(dev.clone())) {
+                        return Some((codec, enc, dec));
+                    }
+                }
+            }
+            None
+        });
+
+        let ov = render_stats_overlay(&StatsOverlayData {
+            path_label: "DIRECT".into(),
+            is_direct: true,
+            presenter_label: "D3D11".into(),
+            present_mode_label: presenter.present_mode_label().into(),
+            low_latency_mode: true,
+            color_path_label: "NV12 D3D11".into(),
+            decoder_name: enc_dec
+                .as_ref()
+                .map(|(_, _, d)| d.name())
+                .unwrap_or("Synthetic")
+                .into(),
+            codec_label: enc_dec
+                .as_ref()
+                .map(|(c, _, _)| format!("{c:?}").to_uppercase())
+                .unwrap_or_else(|| "NV12".into()),
+            width: w,
+            height: h,
+            fps: 60,
+            dec_p50_ms: 0.4,
+            dec_p99_ms: 0.9,
+            rtt_ms: 0.3,
+            audio_label: "48kHz Opus 5ms".into(),
+            mouse_mode_label: "Abs".into(),
+            ..Default::default()
+        });
+        presenter.update_overlay(&ov)?;
+
+        let synthetic_nv12 = Nv12Frame {
+            width: w,
+            height: h,
+            y_stride: w,
+            uv_stride: w,
+            y: vec![120u8; (w * h) as usize],
+            uv: vec![128u8; (w * h / 2) as usize],
+        };
+
+        for i in 0..70u32 {
+            if i == 60 {
+                presenter.set_presentation_mode(PresentationMode::Smooth);
+            }
+            unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            let raw_frame = if let Some((c, enc, dec)) = enc_dec.as_mut() {
+                dec_name = dec.name().to_string();
+                codec_label = format!("{c:?}");
+                enc.encode_texture(&src_tex, i == 0, &mut bits)?;
+                let td0 = Instant::now();
+                if let Some(rf) = dec.decode_raw(&bits, (i as u64) * 16_667)? {
+                    let _ = dec_hist.record(td0.elapsed().as_micros().max(1) as u64);
+                    decoded_count += 1;
+                    rf
+                } else {
+                    continue;
+                }
+            } else {
+                DecodedFrame::Nv12(synthetic_nv12.clone())
+            };
+
+            presenter.upload_frame(&raw_frame)?;
+            color_path = presenter.color_path_label().to_string();
+            let pres_ms = presenter.present(true, true)?;
+            let _ = pres_hist.record((pres_ms * 1000.0).max(1.0) as u64);
+        }
+
+        presenter.resize(960, 540)?;
+        let _ = presenter.present(true, true)?;
+
+        let dp50 = dec_hist.value_at_quantile(0.5) as f64 / 1e3;
+        let dp99 = dec_hist.value_at_quantile(0.99) as f64 / 1e3;
+        let pp50 = pres_hist.value_at_quantile(0.5) as f64 / 1e3;
+        let pp99 = pres_hist.value_at_quantile(0.99) as f64 / 1e3;
+
+        Ok(format!(
+            "D3D11 Flip-Model Presenter & Hardware Decode: PASS\n\
+             - {}\n\
+             - Pipeline: {codec_label} -> {dec_name} ({color_path}), {decoded_count} HW frames decoded\n\
+             - Decode p50/p99: {dp50:.2}/{dp99:.2} ms | Flip Present (60 Tearing + 10 VSync + Resize) p50/p99: {pp50:.2}/{pp99:.2} ms",
+            probe.summary
+        ))
+    })();
+
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+    res
 }
 
 fn spawn_diag_task<F>(shared: SharedHandle, ctx: egui::Context, label: &'static str, f: F)

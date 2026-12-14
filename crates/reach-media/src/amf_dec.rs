@@ -14,10 +14,11 @@ use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_1;
 use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
-use crate::{nv12_to_bgra, BgraFrame, VideoDecoder};
+use crate::{nv12_to_bgra, BgraFrame, D3D11Nv12Frame, DecodedFrame, Nv12Frame, VideoDecoder};
 
 macro_rules! vcall {
     ($obj:expr, $method:ident $(, $arg:expr)*) => {{
@@ -162,16 +163,46 @@ pub struct AmfDecoder {
     height: u32,
     comp: OwnedComponent,
     ctx: OwnedContext,
-    _d3d11: ID3D11Device,
+    d3d11: ID3D11Device,
+    d3d11_ctx: ID3D11DeviceContext,
+    zero_copy_d3d11: bool,
+    dx11_ring: [Option<ID3D11Texture2D>; 2],
+    dx11_ring_idx: usize,
 }
 
 unsafe impl Send for AmfDecoder {}
 
 impl AmfDecoder {
     pub fn new(codec: Codec, width: u32, height: u32) -> Result<Self> {
+        let d3d11 = create_d3d11_device()?;
+        Self::init_internal(codec, width, height, d3d11, false)
+    }
+
+    /// Initialize AMF hardware decoder sharing `shared_device` for zero-copy D3D11 NV12 output.
+    pub fn new_with_device(
+        codec: Codec,
+        width: u32,
+        height: u32,
+        shared_device: ID3D11Device,
+    ) -> Result<Self> {
+        unsafe {
+            if let Ok(mt) = shared_device.cast::<ID3D11Multithread>() {
+                let _ = mt.SetMultithreadProtected(true);
+            }
+        }
+        Self::init_internal(codec, width, height, shared_device, true)
+    }
+
+    fn init_internal(
+        codec: Codec,
+        width: u32,
+        height: u32,
+        d3d11: ID3D11Device,
+        zero_copy_d3d11: bool,
+    ) -> Result<Self> {
         let w = (width & !1).max(64);
         let h = (height & !1).max(64);
-        let d3d11 = create_d3d11_device()?;
+        let d3d11_ctx = unsafe { d3d11.GetImmediateContext().context("GetImmediateContext")? };
         let factory = load_amf_factory()?;
 
         unsafe {
@@ -207,12 +238,62 @@ impl AmfDecoder {
                 "Decoder Init",
             )?;
 
-            tracing::info!("AMF hardware decoder initialized ({codec:?} {w}x{h})");
-            Ok(Self { codec, width: w, height: h, comp, ctx, _d3d11: d3d11 })
+            tracing::info!(
+                "AMF hardware decoder initialized ({codec:?} {w}x{h}, zero_copy_d3d11={zero_copy_d3d11})"
+            );
+            Ok(Self {
+                codec,
+                width: w,
+                height: h,
+                comp,
+                ctx,
+                d3d11,
+                d3d11_ctx,
+                zero_copy_d3d11,
+                dx11_ring: [None, None],
+                dx11_ring_idx: 0,
+            })
         }
     }
 
-    fn try_query_frame(&mut self) -> Result<Option<BgraFrame>> {
+    fn ensure_dx11_ring_tex(&mut self, w: u32, h: u32) -> Result<ID3D11Texture2D> {
+        let slot = self.dx11_ring_idx % self.dx11_ring.len();
+        self.dx11_ring_idx = self.dx11_ring_idx.wrapping_add(1);
+        let recreate = match &self.dx11_ring[slot] {
+            Some(tex) => unsafe {
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                tex.GetDesc(&mut desc);
+                desc.Width != w || desc.Height != h
+            },
+            None => true,
+        };
+        if recreate {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut tex = None;
+            unsafe {
+                self.d3d11
+                    .CreateTexture2D(&desc, None, Some(&mut tex))
+                    .context("CreateTexture2D AMF NV12 SRV")?;
+            }
+            self.dx11_ring[slot] = tex;
+        }
+        self.dx11_ring[slot]
+            .clone()
+            .context("AMF D3D11 NV12 ring texture missing")
+    }
+
+    fn try_query_raw_frame(&mut self, allow_d3d11: bool) -> Result<Option<DecodedFrame>> {
         unsafe {
             let mut data_ptr = null_mut();
             let r = vcall!(self.comp.0.as_ptr(), QueryOutput, &mut data_ptr);
@@ -232,6 +313,67 @@ impl AmfDecoder {
                 return Ok(None);
             };
             let data = OwnedData(nn_data);
+
+            // Fast path: keep AMF output in AMF_MEMORY_DX11 and CopySubresourceRegion on GPU.
+            if allow_d3d11 && self.zero_copy_d3d11 {
+                let mut surf_ptr: *mut c_void = null_mut();
+                let iface: *mut AMFInterface = data.0.as_ptr().cast();
+                if vcall!(iface, QueryInterface, &iid::AMF_SURFACE, &mut surf_ptr)
+                    == AMF_RESULT::AMF_OK
+                {
+                    if let Some(nn_surf) = NonNull::new(surf_ptr.cast::<AMFSurface>()) {
+                        let surf = OwnedSurface(nn_surf);
+                        let p0 = vcall!(surf.0.as_ptr(), GetPlaneAt, 0);
+                        if !p0.is_null() {
+                            let nat = vcall!(p0, GetNative);
+                            let y_w = vcall!(p0, GetWidth).max(0) as u32;
+                            let y_h = vcall!(p0, GetHeight).max(0) as u32;
+                            let off_x = vcall!(p0, GetOffsetX).max(0) as u32;
+                            let off_y = vcall!(p0, GetOffsetY).max(0) as u32;
+                            if !nat.is_null() {
+                                if let Some(src_tex) = ID3D11Texture2D::from_raw_borrowed(&nat) {
+                                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                                    src_tex.GetDesc(&mut desc);
+                                    let w = (y_w & !1).max(2);
+                                    let h = (y_h & !1).max(2);
+                                    if desc.Format == DXGI_FORMAT_NV12
+                                        && desc.ArraySize == 1
+                                        && off_x + w <= desc.Width
+                                        && off_y + h <= desc.Height
+                                    {
+                                        let dst_tex = self.ensure_dx11_ring_tex(w, h)?;
+                                        let src_box = D3D11_BOX {
+                                            left: off_x,
+                                            top: off_y,
+                                            front: 0,
+                                            right: off_x + w,
+                                            bottom: off_y + h,
+                                            back: 1,
+                                        };
+                                        self.d3d11_ctx.CopySubresourceRegion(
+                                            &dst_tex,
+                                            0,
+                                            0,
+                                            0,
+                                            0,
+                                            src_tex,
+                                            0,
+                                            Some(&src_box),
+                                        );
+                                        return Ok(Some(DecodedFrame::D3D11Nv12(D3D11Nv12Frame {
+                                            texture: dst_tex,
+                                            subresource_index: 0,
+                                            width: w,
+                                            height: h,
+                                        })));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             let conv = vcall!(data.0.as_ptr(), Convert, AMF_MEMORY_TYPE::AMF_MEMORY_HOST);
             if conv != AMF_RESULT::AMF_OK {
                 bail!("AMFSurface Convert(HOST) failed: AMF_RESULT {}", conv.0);
@@ -271,27 +413,30 @@ impl AmfDecoder {
             let w = (y_w & !1).max(2);
             let h = (y_h.min(uv_h.saturating_mul(2)) & !1).max(2);
 
+            let y_len = y_pitch * h as usize;
+            let uv_len = uv_pitch * (h as usize / 2);
             let y_ptr = y_nat.add(y_off_y * y_pitch + y_off_x);
             let uv_ptr = uv_nat.add(uv_off_y * uv_pitch + uv_off_x);
-            let y_slice = std::slice::from_raw_parts(y_ptr, y_pitch * h as usize);
-            let uv_slice = std::slice::from_raw_parts(uv_ptr, uv_pitch * (h as usize / 2));
+            let y_slice = std::slice::from_raw_parts(y_ptr, y_len);
+            let uv_slice = std::slice::from_raw_parts(uv_ptr, uv_len);
 
-            let bgra = nv12_to_bgra(y_slice, y_pitch as u32, uv_slice, uv_pitch as u32, w, h)?;
-            Ok(Some(bgra))
+            Ok(Some(DecodedFrame::Nv12(Nv12Frame {
+                width: w,
+                height: h,
+                y_stride: y_pitch as u32,
+                uv_stride: uv_pitch as u32,
+                y: y_slice.to_vec(),
+                uv: uv_slice.to_vec(),
+            })))
         }
     }
-}
 
-impl VideoDecoder for AmfDecoder {
-    fn name(&self) -> &'static str {
-        "AMD AMF (GPU)"
-    }
-
-    fn codec(&self) -> Codec {
-        self.codec
-    }
-
-    fn decode(&mut self, packet: &[u8], pts_us: u64) -> Result<Option<BgraFrame>> {
+    fn decode_internal(
+        &mut self,
+        packet: &[u8],
+        pts_us: u64,
+        allow_d3d11: bool,
+    ) -> Result<Option<DecodedFrame>> {
         if packet.is_empty() {
             return Ok(None);
         }
@@ -315,7 +460,7 @@ impl VideoDecoder for AmfDecoder {
             std::ptr::copy_nonoverlapping(packet.as_ptr(), dst, packet.len());
             vcall!(buf.0.as_ptr(), SetPts, pts_us as i64);
 
-            let mut latest: Option<BgraFrame> = None;
+            let mut latest: Option<DecodedFrame> = None;
             let data_ptr: *mut AMFData = buf.0.as_ptr().cast();
             let submit_deadline = Instant::now() + Duration::from_millis(20);
             loop {
@@ -325,7 +470,7 @@ impl VideoDecoder for AmfDecoder {
                 } else if r == AMF_RESULT::AMF_INPUT_FULL
                     || r == AMF_RESULT::AMF_DECODER_NO_FREE_SURFACES
                 {
-                    if let Ok(Some(f)) = self.try_query_frame() {
+                    if let Ok(Some(f)) = self.try_query_raw_frame(allow_d3d11) {
                         latest = Some(f);
                     }
                     if Instant::now() >= submit_deadline {
@@ -349,7 +494,7 @@ impl VideoDecoder for AmfDecoder {
             let spin_end = query_start + Duration::from_millis(5);
             let query_deadline = query_start + Duration::from_millis(20);
             loop {
-                match self.try_query_frame()? {
+                match self.try_query_raw_frame(allow_d3d11)? {
                     Some(f) => latest = Some(f),
                     None => {
                         if latest.is_some() || Instant::now() >= query_deadline {
@@ -365,6 +510,42 @@ impl VideoDecoder for AmfDecoder {
             }
 
             Ok(latest)
+        }
+    }
+}
+
+impl VideoDecoder for AmfDecoder {
+    fn name(&self) -> &'static str {
+        if self.zero_copy_d3d11 {
+            "AMD AMF (D3D11 Zero-Copy)"
+        } else {
+            "AMD AMF (GPU)"
+        }
+    }
+
+    fn codec(&self) -> Codec {
+        self.codec
+    }
+
+    fn decode_raw(&mut self, packet: &[u8], pts_us: u64) -> Result<Option<DecodedFrame>> {
+        self.decode_internal(packet, pts_us, true)
+    }
+
+    fn decode(&mut self, packet: &[u8], pts_us: u64) -> Result<Option<BgraFrame>> {
+        let Some(frame) = self.decode_internal(packet, pts_us, false)? else {
+            return Ok(None);
+        };
+        match frame {
+            DecodedFrame::Nv12(nv) => Ok(Some(nv12_to_bgra(
+                &nv.y,
+                nv.y_stride,
+                &nv.uv,
+                nv.uv_stride,
+                nv.width,
+                nv.height,
+            )?)),
+            DecodedFrame::Bgra(b) => Ok(Some(b)),
+            DecodedFrame::D3D11Nv12(_) | DecodedFrame::GpuNv12(_) => Ok(None),
         }
     }
 }

@@ -1244,10 +1244,10 @@ impl ReachApp {
         ui.add_space(8.0);
         self.ui_relay_config_box(ui, &snap);
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             ui.add_space(6.0);
-            ui.weak("In-stream shortcuts: Ctrl+Alt+S = stats overlay | Ctrl+Alt+P = Low-Lat/Smooth | Ctrl+Alt+Z = unlock mouse | Ctrl+Alt+M = cycle mouse mode | Ctrl+Alt+K = Super-key | Ctrl+Alt+R = resize | Ctrl+Alt+A = mute | Ctrl+Alt+V = mic");
+            ui.weak("In-stream shortcuts: Ctrl+Alt+S = stats overlay | Ctrl+Alt+P = Low-Lat/Smooth | Ctrl+Alt+Z = pause input | Ctrl+Alt+I = toggle input | Ctrl+Alt+A = mute | Ctrl+Alt+R = resize | Ctrl+Alt+V = mic (Linux)");
         }
     }
 
@@ -1268,6 +1268,11 @@ impl ReachApp {
                     if snap.vdd_pipe_ok { "Ready" } else { "Not Responding" },
                     if snap.is_elevated { "Yes" } else { "No (normal user)" }
                 ));
+                ui.label(if snap.d3d11_presenter_status.is_empty() {
+                    "D3D11 Flip-Model & D3D11VA: Checking..."
+                } else {
+                    snap.d3d11_presenter_status.as_str()
+                });
                 ui.label(format!(
                     "Virtual Gamepad Driver (ViGEmBus): {}",
                     if snap.vigem_available { "Installed & Ready" } else { "Not Installed (needed on Host for controller forwarding)" }
@@ -1363,6 +1368,10 @@ impl ReachApp {
 
                     if ui.add_enabled(!busy, egui::Button::new("16. Test Client Mic -> Host Virtual Mic Pipeline (4s)")).clicked() {
                         crate::win::diag::spawn_mic_pipeline_test(self.shared.clone(), ctx.clone());
+                    }
+
+                    if ui.add_enabled(!busy, egui::Button::new("17. Test D3D11 Flip-Model Presenter & Hardware Decode (4s)")).clicked() {
+                        crate::win::diag::spawn_d3d11_presenter_test(self.shared.clone(), ctx.clone());
                     }
                 });
             });

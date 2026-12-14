@@ -32,6 +32,9 @@ struct Cli {
     /// Elevated action: stop and uninstall the ReachHost Windows background service.
     #[arg(long, hide = true)]
     service_uninstall: bool,
+    /// Run D3D11 Flip-Model Presenter & hardware decode diagnostic, print result, and exit.
+    #[arg(long, hide = true)]
+    diag_d3d11: bool,
 }
 
 fn app_icon() -> egui::IconData {
@@ -82,6 +85,16 @@ fn main() -> anyhow::Result<()> {
                 );
             }
             return win::service::run_uninstall();
+        }
+        if cli.diag_d3d11 {
+            unsafe {
+                let _ = windows::Win32::System::Console::AttachConsole(
+                    windows::Win32::System::Console::ATTACH_PARENT_PROCESS,
+                );
+            }
+            let report = win::diag::run_d3d11_presenter_diag()?;
+            println!("{report}");
+            return Ok(());
         }
     }
 

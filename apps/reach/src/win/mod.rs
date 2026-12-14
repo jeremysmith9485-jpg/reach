@@ -2,6 +2,7 @@ pub mod amf;
 pub mod audio;
 pub mod capture;
 pub mod clip_files;
+pub mod d3d11_presenter;
 pub mod diag;
 pub mod dnd;
 pub mod fullscreen;
