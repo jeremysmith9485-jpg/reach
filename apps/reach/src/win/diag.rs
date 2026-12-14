@@ -801,7 +801,7 @@ fn run_bench_phase(
     use_priority: bool,
     dur: Duration,
 ) -> Result<String> {
-    let mut cap = Capturer::open(backend, target_device)?;
+    let mut cap = Capturer::open(backend, target_device, true)?;
     let prio_msg = if use_priority {
         gpu_priority::raise(cap.device())
     } else {

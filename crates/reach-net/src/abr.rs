@@ -106,7 +106,7 @@ impl AbrController {
     pub fn tick(&mut self, now: Instant) -> Option<u64> {
         let qdelay = self.queue_delay_ms();
         let loss_signal = self.bp_drops_window > 0 || self.kf_reqs_window > 0;
-        let delay_signal = qdelay > 15.0;
+        let delay_signal = qdelay > 30.0;
 
         if loss_signal || delay_signal {
             if now.duration_since(self.last_decrease) >= Duration::from_millis(900) {
@@ -131,7 +131,7 @@ impl AbrController {
         // Healthy path: hold briefly after backoff, then probe upward every ~1s.
         if now.duration_since(self.last_decrease) >= Duration::from_secs(2)
             && now.duration_since(self.last_increase) >= Duration::from_secs(1)
-            && qdelay < 6.0
+            && qdelay < 15.0
         {
             self.last_increase = now;
             self.fec_parity_permille = self.fec_parity_permille.saturating_sub(25).max(100);

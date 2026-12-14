@@ -212,6 +212,8 @@ struct CoreState {
 struct VideoQueueInner {
     frames: VecDeque<EncodedVideoFrame>,
     last_gen: Option<u32>,
+    last_enqueued_frame_id: Option<u32>,
+    need_keyframe: bool,
     closed: bool,
 }
 
@@ -224,39 +226,61 @@ impl VideoFrameQueue {
     fn new() -> Self {
         Self {
             inner: Mutex::new(VideoQueueInner {
-                frames: VecDeque::with_capacity(4),
+                frames: VecDeque::with_capacity(16),
                 last_gen: None,
+                last_enqueued_frame_id: None,
+                need_keyframe: true,
                 closed: false,
             }),
             cv: Condvar::new(),
         }
     }
 
-    fn push(&self, frame: EncodedVideoFrame) {
+    fn mark_need_keyframe(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.need_keyframe = true;
+            g.last_enqueued_frame_id = None;
+            g.frames.clear();
+        }
+    }
+
+    /// Push a reassembled frame onto the decode queue without ever corrupting the P-frame chain.
+    /// Returns `true` when the caller should ask the host for a fresh keyframe.
+    fn push(&self, frame: EncodedVideoFrame) -> bool {
         let Ok(mut g) = self.inner.lock() else {
-            return;
+            return false;
         };
         if g.closed {
-            return;
+            return false;
         }
         let gen_changed = g.last_gen.is_some_and(|prev| prev != frame.stream_gen);
         g.last_gen = Some(frame.stream_gen);
-        if frame.is_keyframe || gen_changed {
+        if gen_changed {
             g.frames.clear();
-        } else {
-            while g.frames.len() >= 2 {
-                if let Some(pos) = g.frames.iter().position(|f| !f.is_keyframe) {
-                    g.frames.remove(pos);
-                } else {
-                    break;
-                }
-            }
-            if g.frames.len() >= 2 {
-                let _ = g.frames.pop_front();
-            }
+            g.last_enqueued_frame_id = None;
+            g.need_keyframe = !frame.is_keyframe;
         }
+        if frame.is_keyframe {
+            g.frames.clear();
+            g.need_keyframe = false;
+            g.last_enqueued_frame_id = Some(frame.frame_id);
+            g.frames.push_back(frame);
+            self.cv.notify_one();
+            return false;
+        }
+        let contiguous = g
+            .last_enqueued_frame_id
+            .is_some_and(|prev| frame.frame_id == prev.wrapping_add(1));
+        if g.need_keyframe || !contiguous || g.frames.len() >= 16 {
+            g.need_keyframe = true;
+            g.last_enqueued_frame_id = None;
+            g.frames.clear();
+            return true;
+        }
+        g.last_enqueued_frame_id = Some(frame.frame_id);
         g.frames.push_back(frame);
         self.cv.notify_one();
+        false
     }
 
     fn poll(&self, timeout_ms: u32) -> Option<EncodedVideoFrame> {
@@ -1084,8 +1108,11 @@ async fn run_android_session(
     let mut reasm = Reassembler::new();
     let mut last_lost = 0u64;
     let mut rx_frames_window = 0u32;
-    let mut current_width = init_display.width;
-    let mut current_height = init_display.height;
+    let mut current_width = 0u32;
+    let mut current_height = 0u32;
+    let mut stream_started = false;
+    let mut saw_prestart_video = false;
+    let mut last_kf_request = Instant::now() - Duration::from_secs(5);
     let mut audio_out = aaudio::AAudioOutput::new(settings.audio_enabled, audio_muted);
 
     let mut ping_tick = tokio::time::interval(Duration::from_secs(1));
@@ -1181,6 +1208,13 @@ async fn run_android_session(
                                     current_codec = codec;
                                     current_width = width;
                                     current_height = height;
+                                    stream_started = true;
+                                    video_queue.mark_need_keyframe();
+                                    if saw_prestart_video {
+                                        saw_prestart_video = false;
+                                        last_kf_request = Instant::now();
+                                        let _ = ctrl_tx.send(ClientMsg::RequestKeyframe);
+                                    }
                                     let c_label = match codec {
                                         Codec::Av1 => "AV1",
                                         Codec::Hevc => "HEVC",
@@ -1255,36 +1289,54 @@ async fn run_android_session(
                         match datagram::kind_of(&bytes) {
                             Ok(DatagramKind::Video) => {
                                 if let Some(frame) = reasm.push(&bytes) {
-                                    rx_frames_window = rx_frames_window.saturating_add(1);
-                                    let is_keyframe = frame.flags.keyframe();
-                                    let payload = if is_keyframe {
-                                        sps_rewrite::rewrite_annex_b_low_latency(
-                                            current_codec,
-                                            &frame.data,
-                                        )
+                                    if !stream_started || current_width == 0 || current_height == 0 {
+                                        saw_prestart_video = true;
                                     } else {
-                                        frame.data
-                                    };
-                                    let codec_key = match current_codec {
-                                        Codec::Av1 => "av1",
-                                        Codec::Hevc => "hevc",
-                                        Codec::H264 => "h264",
-                                    };
-                                    video_queue.push(EncodedVideoFrame {
-                                        codec: codec_key.into(),
-                                        width: current_width,
-                                        height: current_height,
-                                        stream_gen: frame.stream_gen as u32,
-                                        frame_id: frame.frame_id,
-                                        capture_ts_us: frame.capture_ts_us,
-                                        is_keyframe,
-                                        data: payload,
-                                    });
+                                        rx_frames_window = rx_frames_window.saturating_add(1);
+                                        let is_keyframe = frame.flags.keyframe();
+                                        let payload = if is_keyframe {
+                                            sps_rewrite::rewrite_annex_b_low_latency(
+                                                current_codec,
+                                                &frame.data,
+                                            )
+                                        } else {
+                                            frame.data
+                                        };
+                                        let codec_key = match current_codec {
+                                            Codec::Av1 => "av1",
+                                            Codec::Hevc => "hevc",
+                                            Codec::H264 => "h264",
+                                        };
+                                        let frame_id = frame.frame_id;
+                                        let needs_kf = video_queue.push(EncodedVideoFrame {
+                                            codec: codec_key.into(),
+                                            width: current_width,
+                                            height: current_height,
+                                            stream_gen: frame.stream_gen as u32,
+                                            frame_id,
+                                            capture_ts_us: frame.capture_ts_us,
+                                            is_keyframe,
+                                            data: payload,
+                                        });
+                                        if needs_kf
+                                            && last_kf_request.elapsed() >= Duration::from_millis(300)
+                                        {
+                                            last_kf_request = Instant::now();
+                                            tracing::warn!(
+                                                "Android video queue waiting for keyframe (dropped/gapped at frame_id={frame_id})"
+                                            );
+                                            let _ = ctrl_tx.send(ClientMsg::RequestKeyframe);
+                                        }
+                                    }
                                 }
                                 let stats = reasm.stats();
                                 if stats.frames_lost > last_lost {
                                     last_lost = stats.frames_lost;
-                                    let _ = ctrl_tx.send(ClientMsg::RequestKeyframe);
+                                    video_queue.mark_need_keyframe();
+                                    if last_kf_request.elapsed() >= Duration::from_millis(300) {
+                                        last_kf_request = Instant::now();
+                                        let _ = ctrl_tx.send(ClientMsg::RequestKeyframe);
+                                    }
                                 }
                             }
                             Ok(DatagramKind::Audio) if settings.audio_enabled => {
@@ -1774,5 +1826,47 @@ mod tests {
             (tiny.width, tiny.height, tiny.scale_permille, tiny.refresh_mhz),
             (640, 480, 1000, 30_000)
         );
+    }
+
+    #[test]
+    fn video_frame_queue_never_delivers_broken_pframe_chain() {
+        let mk = |frame_id: u32, is_keyframe: bool| EncodedVideoFrame {
+            codec: "av1".into(),
+            width: 1920,
+            height: 1080,
+            stream_gen: 1,
+            frame_id,
+            capture_ts_us: frame_id as u64 * 16_666,
+            is_keyframe,
+            data: vec![1, 2, 3],
+        };
+
+        let q = VideoFrameQueue::new();
+        // P-frame before initial keyframe is rejected and asks for keyframe.
+        assert!(q.push(mk(1, false)));
+        assert!(q.poll(5).is_none());
+
+        // Keyframe followed by contiguous P-frames are accepted.
+        assert!(!q.push(mk(10, true)));
+        assert!(!q.push(mk(11, false)));
+        assert!(!q.push(mk(12, false)));
+        assert_eq!(q.poll(5).unwrap().frame_id, 10);
+        assert_eq!(q.poll(5).unwrap().frame_id, 11);
+        assert_eq!(q.poll(5).unwrap().frame_id, 12);
+
+        // Gap in frame_id (missing 13) triggers keyframe gate and blocks 15 until IDR 16.
+        assert!(q.push(mk(14, false)));
+        assert!(q.push(mk(15, false)));
+        assert!(q.poll(5).is_none());
+        assert!(!q.push(mk(16, true)));
+        assert_eq!(q.poll(5).unwrap().frame_id, 16);
+
+        // Overflow past capacity (16) drops queue & demands keyframe instead of silent P-drop.
+        assert!(!q.push(mk(20, true)));
+        for id in 21..=35 {
+            assert!(!q.push(mk(id, false)));
+        }
+        assert!(q.push(mk(36, false)));
+        assert!(q.poll(5).is_none());
     }
 }

@@ -1054,6 +1054,7 @@ async fn handle_session(
                     pending_resize,
                     client_max_bps,
                     client_live_resize,
+                    !caps.cursor_forwarding,
                     egui_ctx,
                     is_service,
                 ) {
@@ -1112,13 +1113,14 @@ fn capture_encode_loop(
     pending_resize: Arc<Mutex<Option<(DisplayRequest, Instant)>>>,
     client_max_bps: Arc<AtomicU64>,
     client_live_resize: Arc<AtomicBool>,
+    capture_cursor: bool,
     egui_ctx: Option<egui::Context>,
     is_service: bool,
 ) -> Result<()> {
     if is_service {
         crate::win::service::attach_to_input_desktop();
     }
-    let mut cap = Capturer::open(settings.capture_backend, &target_device)?;
+    let mut cap = Capturer::open(settings.capture_backend, &target_device, capture_cursor)?;
     tracing::info!("host capturer adapter: {}", cap.adapter_name());
     if settings.gpu_priority {
         gpu_priority::raise(cap.device());

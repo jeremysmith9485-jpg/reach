@@ -260,7 +260,8 @@ fn create_encoder_with_fmt(
     input: AMF_SURFACE_FORMAT,
 ) -> Result<Component> {
     use reach_amf_sys::props::*;
-    let vbv = (cfg.bitrate / cfg.fps.max(1) as u64) as i64;
+    let vbv = (cfg.bitrate / 8).max(1_500_000) as i64;
+    let peak = (cfg.bitrate.saturating_mul(12) / 10) as i64;
     match cfg.codec {
         Codec::H264 => {
             let e = rt.component(ctx, VIDEO_ENCODER_AVC)?;
@@ -280,9 +281,9 @@ fn create_encoder_with_fmt(
                 v_i64(AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_ENUM::AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_CBR.0 as i64),
             );
             e.try_set(AVC_TARGET_BITRATE, v_i64(cfg.bitrate as i64));
-            e.try_set(AVC_PEAK_BITRATE, v_i64(cfg.bitrate as i64));
+            e.try_set(AVC_PEAK_BITRATE, v_i64(peak));
             e.try_set(AVC_VBV_BUFFER_SIZE, v_i64(vbv));
-            e.try_set(AVC_ENFORCE_HRD, v_bool(true));
+            e.try_set(AVC_ENFORCE_HRD, v_bool(false));
             e.try_set(AVC_FILLER_DATA_ENABLE, v_bool(false));
             e.try_set(AVC_PREENCODE_ENABLE, v_i64(0));
             e.try_set(AVC_B_PIC_PATTERN, v_i64(0));
@@ -311,9 +312,9 @@ fn create_encoder_with_fmt(
                 v_i64(AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_ENUM::AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_CBR.0 as i64),
             );
             e.try_set(HEVC_TARGET_BITRATE, v_i64(cfg.bitrate as i64));
-            e.try_set(HEVC_PEAK_BITRATE, v_i64(cfg.bitrate as i64));
+            e.try_set(HEVC_PEAK_BITRATE, v_i64(peak));
             e.try_set(HEVC_VBV_BUFFER_SIZE, v_i64(vbv));
-            e.try_set(HEVC_ENFORCE_HRD, v_bool(true));
+            e.try_set(HEVC_ENFORCE_HRD, v_bool(false));
             e.try_set(HEVC_FILLER_DATA_ENABLE, v_bool(false));
             e.try_set(HEVC_PREENCODE_ENABLE, v_bool(false));
             e.try_set(HEVC_GOP_SIZE, v_i64(0));
@@ -353,9 +354,9 @@ fn create_encoder_with_fmt(
                 v_i64(AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_ENUM::AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_CBR.0 as i64),
             );
             e.try_set(AV1_TARGET_BITRATE, v_i64(cfg.bitrate as i64));
-            e.try_set(AV1_PEAK_BITRATE, v_i64(cfg.bitrate as i64));
+            e.try_set(AV1_PEAK_BITRATE, v_i64(peak));
             e.try_set(AV1_VBV_BUFFER_SIZE, v_i64(vbv));
-            e.try_set(AV1_ENFORCE_HRD, v_bool(true));
+            e.try_set(AV1_ENFORCE_HRD, v_bool(false));
             e.try_set(AV1_FILLER_DATA, v_bool(false));
             e.try_set(AV1_GOP_SIZE, v_i64(0));
             e.try_set(
@@ -427,7 +428,7 @@ impl AmfEncoder {
     pub fn set_bitrate(&mut self, bitrate: u64) {
         use reach_amf_sys::props::*;
         let peak = bitrate.saturating_mul(12) / 10;
-        let vbv = (bitrate / 60).max(250_000);
+        let vbv = (bitrate / 8).max(1_500_000);
         match self.codec {
             Codec::H264 => {
                 self.enc.try_set(AVC_TARGET_BITRATE, v_i64(bitrate as i64));

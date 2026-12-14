@@ -148,6 +148,7 @@ fun SessionScreen(
     var mousePolicy by remember { mutableStateOf("auto") }
     var showKeysBar by remember { mutableStateOf(false) }
     var pointerCaptured by remember { mutableStateOf(false) }
+    var hasRenderedVideo by remember(ticketCode) { mutableStateOf(false) }
     var inputViewRef by remember { mutableStateOf<ReachInputOverlayView?>(null) }
 
     val latchedMods = remember { mutableStateMapOf<UInt, Boolean>() }
@@ -220,6 +221,9 @@ fun SessionScreen(
             if (s.state != "idle") {
                 snapshot = s
                 audioMuted = s.audioMuted
+                if (s.decodeFps > 0u || s.rxFps > 0u) {
+                    hasRenderedVideo = true
+                }
             }
             delay(250)
         }
@@ -405,7 +409,7 @@ fun SessionScreen(
 
             val showConnectingCard = snap == null ||
                 snap.state != "streaming" ||
-                (snap.decodeFps == 0u && snap.rxFps == 0u)
+                !hasRenderedVideo
 
             if (showConnectingCard) {
                 Card(

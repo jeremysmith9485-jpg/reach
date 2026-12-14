@@ -108,7 +108,7 @@ pub struct WgcCapturer {
 }
 
 impl WgcCapturer {
-    pub fn new(target_device_name: &str) -> Result<Self> {
+    pub fn new(target_device_name: &str, capture_cursor: bool) -> Result<Self> {
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             // Ignore RPC_E_CHANGED_MODE if eframe already initialized COM as STA on this thread.
@@ -142,7 +142,7 @@ impl WgcCapturer {
         )
         .context("Direct3D11CaptureFramePool::CreateFreeThreaded")?;
         let session = pool.CreateCaptureSession(&item).context("CreateCaptureSession")?;
-        let _ = session.SetIsCursorCaptureEnabled(false);
+        let _ = session.SetIsCursorCaptureEnabled(capture_cursor);
         let _ = session.SetIsBorderRequired(false);
         session.StartCapture().context("StartCapture")?;
 
@@ -417,9 +417,15 @@ pub enum Capturer {
 
 #[allow(dead_code)]
 impl Capturer {
-    pub fn open(backend: CaptureBackend, target_device_name: &str) -> Result<Self> {
+    pub fn open(
+        backend: CaptureBackend,
+        target_device_name: &str,
+        capture_cursor: bool,
+    ) -> Result<Self> {
         match backend {
-            CaptureBackend::Wgc => Ok(Self::Wgc(WgcCapturer::new(target_device_name)?)),
+            CaptureBackend::Wgc => {
+                Ok(Self::Wgc(WgcCapturer::new(target_device_name, capture_cursor)?))
+            }
             CaptureBackend::Dda => Ok(Self::Dda(DdaCapturer::new(target_device_name)?)),
         }
     }

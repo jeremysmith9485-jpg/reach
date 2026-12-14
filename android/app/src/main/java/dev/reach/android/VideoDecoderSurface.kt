@@ -45,7 +45,6 @@ fun VideoDecoderSurface(
         contentAlignment = Alignment.Center,
     ) {
         val childModifier = if (
-            resizeFrozen &&
             curW > 0 &&
             curH > 0 &&
             maxWidth.value > 0f &&
@@ -286,6 +285,7 @@ private class LowLatencyVideoDecoder(private val surface: Surface) {
             codec.reset()
             codec.configure(buildFormat(mime, cfg.width, cfg.height, includeVendorKeys = false), surface, null, 0)
         }
+        runCatching { codec.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT) }
         codec.start()
 
         activeCodec = codec
@@ -307,22 +307,42 @@ private class LowLatencyVideoDecoder(private val surface: Surface) {
         }
     }
 
+    private fun triggerKeyframeRequest() {
+        val nowMs = System.currentTimeMillis()
+        if (nowMs - lastKfReqMs >= 300L) {
+            lastKfReqMs = nowMs
+            requestKeyframe()
+        }
+    }
+
     private fun feedFrame(codec: MediaCodec, frame: EncodedVideoFrame) {
         val inIdx = try {
-            codec.dequeueInputBuffer(10_000)
+            codec.dequeueInputBuffer(25_000)
         } catch (t: Throwable) {
             logInfo("MediaCodec dequeueInputBuffer failed: ${t.message}")
             releaseCodec()
+            awaitingKeyframe = true
+            triggerKeyframeRequest()
             return
         }
-        if (inIdx < 0) return
+        if (inIdx < 0) {
+            awaitingKeyframe = true
+            triggerKeyframeRequest()
+            return
+        }
 
-        val buf = codec.getInputBuffer(inIdx) ?: return
+        val buf = codec.getInputBuffer(inIdx) ?: run {
+            awaitingKeyframe = true
+            triggerKeyframeRequest()
+            return
+        }
         buf.clear()
         val payload = frame.data
         if (payload.size > buf.remaining()) {
-            // Reconfigure / drop oversized packet safely instead of BufferOverflowException.
+            logInfo("MediaCodec input buffer too small (${buf.remaining()} < ${payload.size}); resetting for keyframe")
             codec.queueInputBuffer(inIdx, 0, 0, 0L, 0)
+            awaitingKeyframe = true
+            triggerKeyframeRequest()
             return
         }
         buf.put(payload)
@@ -339,6 +359,8 @@ private class LowLatencyVideoDecoder(private val surface: Surface) {
         } catch (t: Throwable) {
             logInfo("MediaCodec queueInputBuffer failed: ${t.message}")
             releaseCodec()
+            awaitingKeyframe = true
+            triggerKeyframeRequest()
         }
     }
 

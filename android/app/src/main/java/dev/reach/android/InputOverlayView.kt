@@ -634,7 +634,7 @@ class ReachInputOverlayView(context: Context) : View(context) {
     private fun viewCoordsToNormalized(px: Float, py: Float): Pair<Float, Float> {
         val vw = width.toFloat().coerceAtLeast(1f)
         val vh = height.toFloat().coerceAtLeast(1f)
-        if (!resizeFrozen || streamWidth <= 0 || streamHeight <= 0) {
+        if (streamWidth <= 0 || streamHeight <= 0) {
             return (px / vw).coerceIn(0f, 1f) to (py / vh).coerceIn(0f, 1f)
         }
         val viewRatio = vw / vh
