@@ -1,6 +1,8 @@
 package dev.reach.android
 
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
@@ -78,9 +80,13 @@ import uniffi.reach_android.setRelayUrl
 import uniffi.reach_android.updateHostSettings
 
 class MainActivity : ComponentActivity() {
+    private val sharedUrisState = mutableStateOf<List<Uri>>(emptyList())
+    private val sharedTextState = mutableStateOf<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        handleIncomingShareIntent(intent)
         setContent {
             MaterialTheme(
                 colorScheme = darkColorScheme(
@@ -92,7 +98,55 @@ class MainActivity : ComponentActivity() {
                 ),
             ) {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    ReachAndroidApp()
+                    ReachAndroidApp(
+                        pendingSharedUris = sharedUrisState.value,
+                        pendingSharedText = sharedTextState.value,
+                        onClearShared = {
+                            sharedUrisState.value = emptyList()
+                            sharedTextState.value = null
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingShareIntent(intent)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun handleIncomingShareIntent(intent: Intent?) {
+        val i = intent ?: return
+        when (i.action) {
+            Intent.ACTION_SEND -> {
+                val uri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    i.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    i.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+                if (uri != null) {
+                    sharedUrisState.value = listOf(uri)
+                    sharedTextState.value = null
+                } else {
+                    val txt = i.getStringExtra(Intent.EXTRA_TEXT)
+                    if (!txt.isNullOrEmpty()) {
+                        sharedUrisState.value = emptyList()
+                        sharedTextState.value = txt
+                    }
+                }
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val uris: List<Uri> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    i.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java).orEmpty()
+                } else {
+                    i.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM).orEmpty()
+                }
+                if (uris.isNotEmpty()) {
+                    sharedUrisState.value = uris
+                    sharedTextState.value = null
                 }
             }
         }
@@ -108,7 +162,11 @@ private enum class LauncherTab {
 @Suppress("DEPRECATION")
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ReachAndroidApp() {
+fun ReachAndroidApp(
+    pendingSharedUris: List<Uri> = emptyList(),
+    pendingSharedText: String? = null,
+    onClearShared: () -> Unit = {},
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -185,6 +243,9 @@ fun ReachAndroidApp() {
             ticketCode = ticketCode,
             hostName = hostName,
             supportedCodecs = supportedCodecs,
+            pendingSharedUris = pendingSharedUris,
+            pendingSharedText = pendingSharedText,
+            onSharedConsumed = onClearShared,
             onPairRequested = { code ->
                 activeSession = null
                 pairDialogCode = code
@@ -348,6 +409,9 @@ fun ReachAndroidApp() {
                     lanScanning = lanScanning,
                     lanHosts = lanHosts,
                     hostProbeResults = hostProbeResults,
+                    pendingSharedUris = pendingSharedUris,
+                    pendingSharedText = pendingSharedText,
+                    onDismissShared = onClearShared,
                     onScanQr = { showQrScanner = true },
                     onAddOrPair = { pairDialogCode = "" },
                     onScanLan = {
@@ -448,6 +512,9 @@ private fun HostsTab(
     lanScanning: Boolean,
     lanHosts: List<DiscoveredHostInfo>,
     hostProbeResults: Map<String, HostProbeInfo>,
+    pendingSharedUris: List<Uri>,
+    pendingSharedText: String?,
+    onDismissShared: () -> Unit,
     onScanQr: () -> Unit,
     onAddOrPair: () -> Unit,
     onScanLan: () -> Unit,
@@ -464,6 +531,38 @@ private fun HostsTab(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        if (pendingSharedUris.isNotEmpty() || !pendingSharedText.isNullOrEmpty()) {
+            SectionCard("Shared to Reach") {
+                val shareDesc = if (pendingSharedUris.isNotEmpty()) {
+                    "${pendingSharedUris.size} file(s) queued — tap a host below to connect & send directly to Inbox + CF_HDROP."
+                } else {
+                    "Shared text (${pendingSharedText!!.length} chars) queued — tap a host below to sync to clipboard."
+                }
+                Text(shareDesc, color = Color(0xFFDDE5F2), style = MaterialTheme.typography.bodySmall)
+                Spacer(Modifier.height(8.dp))
+                savedHosts.forEach { host ->
+                    val lanMatch = lanHosts.find { it.endpointId == host.endpointId }
+                    val liveTicket = lanMatch?.ticketCode ?: host.ticketCode
+                    Button(
+                        onClick = { onConnect(liveTicket, host.name) },
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                    ) {
+                        Text("Connect & Send to ${host.name}")
+                    }
+                }
+                if (savedHosts.isEmpty() && lanHosts.isEmpty()) {
+                    Text(
+                        "Scan QR or Scan LAN first to pick a host.",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                OutlinedButton(onClick = onDismissShared, modifier = Modifier.fillMaxWidth()) {
+                    Text("Dismiss Shared Item")
+                }
+            }
+        }
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),

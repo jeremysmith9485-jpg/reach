@@ -256,10 +256,15 @@ impl eframe::App for ReachApp {
             let tx_opt = snap.client_file_tx.as_ref().or(snap.host_file_tx.as_ref());
             if let Some(tx) = tx_opt {
                 let n = dropped.len();
-                for p in dropped {
-                    let _ = tx.send(p);
+                for path in dropped {
+                    let _ = tx.send(crate::net_cfg::OutboundFileRequest {
+                        path,
+                        purpose: reach_files::FileTransferPurpose::WindowDrop,
+                    });
                 }
-                self.clipboard_note = Some(format!("Queued {n} dropped file(s) for transfer."));
+                self.clipboard_note = Some(format!(
+                    "Queued {n} dropped file(s) for transfer (Inbox + CF_HDROP)."
+                ));
                 self.active_tab = Tab::Files;
             } else {
                 self.clipboard_note =
@@ -1266,6 +1271,10 @@ impl ReachApp {
                     if ui.add_enabled(!busy, egui::Button::new("12. Test Bidirectional Clipboard Sync (Text + PNG Image)")).clicked() {
                         crate::win::diag::spawn_clipboard_sync_test(self.shared.clone(), ctx.clone());
                     }
+
+                    if ui.add_enabled(!busy, egui::Button::new("13. Test Drop-to-Window (CF_HDROP) & Lazy Clipboard File Pull")).clicked() {
+                        crate::win::diag::spawn_lazy_clip_drop_test(self.shared.clone(), ctx.clone());
+                    }
                 });
             });
 
@@ -1375,8 +1384,11 @@ impl ReachApp {
                     let ctx_c = ctx.clone();
                     std::thread::spawn(move || {
                         if let Some(paths) = rfd::FileDialog::new().pick_files() {
-                            for p in paths {
-                                let _ = tx.send(p);
+                            for path in paths {
+                                let _ = tx.send(crate::net_cfg::OutboundFileRequest {
+                                    path,
+                                    purpose: reach_files::FileTransferPurpose::Standard,
+                                });
                             }
                             ctx_c.request_repaint();
                         }
@@ -1410,11 +1422,14 @@ impl ReachApp {
             let cb_status = clip_mgr.status();
             let mut allow_cb = cb_status.enabled;
             ui.horizontal_wrapped(|ui| {
-                ui.strong("Clipboard Sync (Text & Image):");
+                ui.strong("Clipboard Sync (Text, Image & Lazy Files):");
                 if ui.checkbox(&mut allow_cb, "Allow Bidirectional Sync").changed() {
                     clip_mgr.set_enabled(allow_cb);
                 }
-                ui.weak(format!("Synced: {} item(s)", cb_status.synced_count));
+                ui.weak(format!(
+                    "Synced: {} | Lazy pulls: {}",
+                    cb_status.synced_count, cb_status.lazy_pulls_completed
+                ));
             });
             let dir_txt = match cb_status.last_direction {
                 Some(TransferDirection::Send) => "↑ Sent: ",
@@ -1422,6 +1437,22 @@ impl ReachApp {
                 None => "",
             };
             ui.weak(format!("{dir_txt}{}", cb_status.last_summary));
+            if cb_status.remote_file_count > 0 {
+                let preview: Vec<String> = cb_status.remote_file_names.iter().take(3).cloned().collect();
+                let more = if cb_status.remote_file_count > 3 {
+                    format!(" +{} more", cb_status.remote_file_count - 3)
+                } else {
+                    String::new()
+                };
+                ui.colored_label(
+                    egui::Color32::from_rgb(120, 205, 255),
+                    format!(
+                        "Paste ready ({} file(s), 0 B until paste): {}{more}",
+                        cb_status.remote_file_count,
+                        preview.join(", ")
+                    ),
+                );
+            }
         });
         ui.add_space(8.0);
 

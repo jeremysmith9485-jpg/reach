@@ -1,3 +1,4 @@
+pub mod clip_files;
 pub mod diag;
 pub mod pipewire_audio;
 pub mod vulkan_presenter;

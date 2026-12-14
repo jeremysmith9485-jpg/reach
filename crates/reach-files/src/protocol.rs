@@ -8,10 +8,16 @@ use serde::{Deserialize, Serialize};
 pub const STREAM_MAGIC_FILE_CTRL: [u8; 4] = *b"RFIL";
 /// 4-byte stream magic identifying a parallel file-chunk stream (`RCHK`).
 pub const STREAM_MAGIC_FILE_CHUNK: [u8; 4] = *b"RCHK";
+/// 4-byte stream magic identifying an on-demand clipboard file pull stream (`RCFL`).
+pub const STREAM_MAGIC_CLIP_FILE: [u8; 4] = *b"RCFL";
 
 /// QUIC send-stream priority for file transfers.
 /// Lower than default `0` (control stream) and QUIC datagrams so video/audio/input never starve.
 pub const FILE_STREAM_PRIORITY: i32 = -100;
+
+/// QUIC send-stream priority for on-demand lazy clipboard file pulls.
+/// Higher than bulk transfers (`-100`) so interactive Ctrl+V pastes feel snappy, still below control/video.
+pub const CLIP_FILE_STREAM_PRIORITY: i32 = -60;
 
 /// Chunk size for parallel transfer & partial-file resume (512 KiB).
 pub const CHUNK_SIZE: usize = 512 * 1024;
@@ -25,6 +31,14 @@ pub const MAX_FILE_SIZE: u64 = 64 * 1024 * 1024 * 1024;
 /// Safety cap on length-prefixed postcard control frames (2 MiB, fits huge bitmaps safely).
 pub const MAX_CTRL_MSG_LEN: usize = 2 * 1024 * 1024;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum FileTransferPurpose {
+    #[default]
+    Standard,
+    /// Initiated by dropping a file onto the remote desktop window (Inbox + OS drop/clipboard staging).
+    WindowDrop,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileOffer {
     pub transfer_id: u64,
@@ -33,6 +47,20 @@ pub struct FileOffer {
     pub chunk_size: u32,
     pub total_chunks: u32,
     pub blake3_hash: [u8; 32],
+    #[serde(default)]
+    pub purpose: FileTransferPurpose,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipFileRequest {
+    pub offer_id: u64,
+    pub file_id: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClipFileResponse {
+    Ok { size: u64 },
+    Err { reason: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

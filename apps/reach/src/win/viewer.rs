@@ -519,6 +519,49 @@ impl WinViewerController {
                         ui.painter().galley(box_pos + pad, galley, egui::Color32::WHITE);
                     }
 
+                    // Handle OS drag-and-drop onto the stream viewer window -> WindowDrop (Inbox + CF_HDROP).
+                    let (hovered_files, dropped_files): (usize, Vec<std::path::PathBuf>) =
+                        vctx.input(|i| {
+                            (
+                                i.raw.hovered_files.len(),
+                                i.raw
+                                    .dropped_files
+                                    .iter()
+                                    .map(|df| df.path().to_path_buf())
+                                    .filter(|p| p.is_file())
+                                    .collect(),
+                            )
+                        });
+                    if hovered_files > 0 {
+                        let banner =
+                            format!("Drop {hovered_files} file(s) to send to Host Inbox & CF_HDROP");
+                        let bp = avail.center() - egui::vec2(180.0, 20.0);
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_size(bp, egui::vec2(360.0, 40.0)),
+                            8.0,
+                            egui::Color32::from_rgba_unmultiplied(30, 95, 175, 225),
+                        );
+                        ui.painter().text(
+                            avail.center(),
+                            egui::Align2::CENTER_CENTER,
+                            banner,
+                            egui::FontId::proportional(15.0),
+                            egui::Color32::WHITE,
+                        );
+                    }
+                    if !dropped_files.is_empty() {
+                        if let Some(ftx) =
+                            shared_c.lock().ok().and_then(|sg| sg.client_file_tx.clone())
+                        {
+                            for path in dropped_files {
+                                let _ = ftx.send(crate::net_cfg::OutboundFileRequest {
+                                    path,
+                                    purpose: reach_files::FileTransferPurpose::WindowDrop,
+                                });
+                            }
+                        }
+                    }
+
                     // Input forwarding when enabled and cursor/focus is in the stream area.
                     let focused = vctx.input(|i| i.focused);
                     if !focused && u.was_focused {

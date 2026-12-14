@@ -223,6 +223,9 @@ pub struct ClipboardStatusInfo {
     pub last_direction: String,
     pub last_summary: String,
     pub synced_count: u64,
+    pub remote_file_count: u32,
+    pub remote_file_names: Vec<String>,
+    pub lazy_pulls_completed: u64,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -388,7 +391,7 @@ impl VideoFrameQueue {
 
 struct ActiveSession {
     ctrl_tx: tokio::sync::mpsc::UnboundedSender<ClientMsg>,
-    file_tx: tokio::sync::mpsc::UnboundedSender<PathBuf>,
+    file_tx: tokio::sync::mpsc::UnboundedSender<(PathBuf, reach_files::FileTransferPurpose)>,
     clip_tx: tokio::sync::mpsc::UnboundedSender<(
         [u8; 32],
         Option<[u8; 32]>,
@@ -1081,7 +1084,8 @@ pub fn start_session(
     let conn_slot = Arc::new(Mutex::new(None));
     let input_state = Arc::new(Mutex::new(input::AndroidInputState::new()));
     let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<ClientMsg>();
-    let (file_tx, mut file_rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+    let (file_tx, mut file_rx) =
+        tokio::sync::mpsc::unbounded_channel::<(PathBuf, reach_files::FileTransferPurpose)>();
     let (clip_tx, mut clip_rx) = tokio::sync::mpsc::unbounded_channel::<(
         [u8; 32],
         Option<[u8; 32]>,
@@ -1162,7 +1166,7 @@ async fn run_android_session(
     stop: Arc<AtomicBool>,
     ctrl_tx: tokio::sync::mpsc::UnboundedSender<ClientMsg>,
     ctrl_rx: &mut tokio::sync::mpsc::UnboundedReceiver<ClientMsg>,
-    file_rx: &mut tokio::sync::mpsc::UnboundedReceiver<PathBuf>,
+    file_rx: &mut tokio::sync::mpsc::UnboundedReceiver<(PathBuf, reach_files::FileTransferPurpose)>,
     clip_rx: &mut tokio::sync::mpsc::UnboundedReceiver<(
         [u8; 32],
         Option<[u8; 32]>,
@@ -1303,11 +1307,11 @@ async fn run_android_session(
                     }
                 }
             }
-            Some(path) = file_rx.recv() => {
+            Some((path, purpose)) = file_rx.recv() => {
                 let mgr_f = Arc::clone(&file_mgr);
                 let conn_f = conn.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = mgr_f.send_file(&conn_f, path).await {
+                    if let Err(e) = mgr_f.send_file_with_purpose(&conn_f, path, purpose).await {
                         tracing::warn!("Android file send failed: {e:#}");
                     }
                 });
@@ -1805,8 +1809,10 @@ pub fn set_allow_incoming_files(allow: bool) {
     });
 }
 
-#[uniffi::export]
-pub fn send_file_from_path(local_path: String) -> Result<(), ReachCoreError> {
+fn send_file_with_purpose_inner(
+    local_path: String,
+    purpose: reach_files::FileTransferPurpose,
+) -> Result<(), ReachCoreError> {
     let path = PathBuf::from(local_path.trim());
     if !path.is_file() {
         return Err(core_err("selected file does not exist"));
@@ -1819,8 +1825,18 @@ pub fn send_file_from_path(local_path: String) -> Result<(), ReachCoreError> {
     };
     active
         .file_tx
-        .send(path)
+        .send((path, purpose))
         .map_err(|_| core_err("session file channel closed"))
+}
+
+#[uniffi::export]
+pub fn send_file_from_path(local_path: String) -> Result<(), ReachCoreError> {
+    send_file_with_purpose_inner(local_path, reach_files::FileTransferPurpose::Standard)
+}
+
+#[uniffi::export]
+pub fn send_shared_file_from_path(local_path: String) -> Result<(), ReachCoreError> {
+    send_file_with_purpose_inner(local_path, reach_files::FileTransferPurpose::WindowDrop)
 }
 
 #[uniffi::export]
@@ -1865,6 +1881,9 @@ pub fn get_clipboard_status() -> ClipboardStatusInfo {
             },
             last_summary: st.last_summary,
             synced_count: st.synced_count,
+            remote_file_count: st.remote_file_count as u32,
+            remote_file_names: st.remote_file_names,
+            lazy_pulls_completed: st.lazy_pulls_completed,
         })
     })
     .unwrap_or(ClipboardStatusInfo {
@@ -1872,6 +1891,9 @@ pub fn get_clipboard_status() -> ClipboardStatusInfo {
         last_direction: String::new(),
         last_summary: String::new(),
         synced_count: 0,
+        remote_file_count: 0,
+        remote_file_names: Vec::new(),
+        lazy_pulls_completed: 0,
     })
 }
 
@@ -1895,6 +1917,58 @@ pub fn take_incoming_clipboard() -> Option<ClipboardEventInfo> {
             height,
             png_bytes: png,
         },
+        reach_files::ClipboardPayload::FileList { files, .. } => ClipboardEventInfo {
+            seq: ev.seq,
+            kind: "file_list".into(),
+            text: format!("{} file(s) ready to pull", files.len()),
+            width: files.len() as u32,
+            height: 0,
+            png_bytes: Vec::new(),
+        },
+    })
+}
+
+#[uniffi::export]
+pub fn pull_remote_clipboard_files() -> Result<Vec<String>, ReachCoreError> {
+    let file_mgr = with_core_state(|s| Ok(Arc::clone(&s.file_mgr)))?;
+    let offer = file_mgr
+        .clipboard()
+        .remote_file_offer()
+        .ok_or_else(|| core_err("No remote clipboard file offer available"))?;
+    let conn = {
+        let Ok(slot) = session_slot().lock() else {
+            return Err(core_err("session slot lock poisoned"));
+        };
+        let Some(active) = slot.as_ref() else {
+            return Err(core_err("no active remote session"));
+        };
+        let Ok(cg) = active.conn.lock() else {
+            return Err(core_err("session connection lock poisoned"));
+        };
+        cg.clone()
+            .ok_or_else(|| core_err("session not yet connected"))?
+    };
+
+    let rt = runtime()?;
+    rt.block_on(async move {
+        let mut names = Vec::with_capacity(offer.files.len());
+        for entry in offer.files {
+            let dest = file_mgr
+                .clipboard()
+                .fetch_remote_file_to_dir(
+                    &conn,
+                    offer.offer_id,
+                    entry.id,
+                    &entry.name,
+                    file_mgr.inbox_dir(),
+                )
+                .await
+                .map_err(|e| core_err(format!("{e:#}")))?;
+            if let Some(name) = dest.file_name().and_then(|n| n.to_str()) {
+                names.push(name.to_string());
+            }
+        }
+        Ok(names)
     })
 }
 

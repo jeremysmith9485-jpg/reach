@@ -1,6 +1,5 @@
 #![allow(dead_code)]
 
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use reach_proto::control::Codec;
@@ -205,8 +204,8 @@ pub struct SharedState {
     pub client_status_line: String,
 
     pub file_mgr: Option<Arc<reach_files::FileTransferManager>>,
-    pub host_file_tx: Option<tokio::sync::mpsc::UnboundedSender<PathBuf>>,
-    pub client_file_tx: Option<tokio::sync::mpsc::UnboundedSender<PathBuf>>,
+    pub host_file_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::net_cfg::OutboundFileRequest>>,
+    pub client_file_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::net_cfg::OutboundFileRequest>>,
 
     pub busy_task: Option<String>,
     pub last_diag_summary: String,

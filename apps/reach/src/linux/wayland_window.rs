@@ -11,6 +11,7 @@ use bytes::Bytes;
 use eframe::egui;
 use hdrhistogram::Histogram;
 use iroh::{EndpointAddr, EndpointId, RelayUrl, TransportAddr};
+use reach_files::{FileTransferPurpose, parse_uri_list};
 use reach_input::{evdev_to_hid, HID_LEFT_META, HID_RIGHT_META};
 use reach_media::presenter_assets::{render_stats_overlay, OverlaySurface, StatsOverlayData};
 use reach_media::{nvdec, DecodedFrame, ExternalNv12SlotDesc, VideoDecoder};
@@ -23,6 +24,9 @@ use reach_proto::control::{
 };
 use reach_proto::datagram::{self, DatagramKind, MouseAbs, MouseRel};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
+use smithay_client_toolkit::data_device_manager::data_device::{DataDevice, DataDeviceData, DataDeviceHandler};
+use smithay_client_toolkit::data_device_manager::data_offer::{DataOfferHandler, DragOffer};
+use smithay_client_toolkit::data_device_manager::DataDeviceManagerState;
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
 use smithay_client_toolkit::delegate_registry;
 use smithay_client_toolkit::globals::ProvidesBoundGlobal;
@@ -45,7 +49,10 @@ use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shm::slot::{Buffer, SlotPool};
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use wayland_client::globals::registry_queue_init;
-use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
+use wayland_client::protocol::{
+    wl_data_device::WlDataDevice, wl_data_device_manager::DndAction, wl_keyboard, wl_output,
+    wl_pointer, wl_seat, wl_shm, wl_surface,
+};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 use wayland_protocols::wp::fractional_scale::v1::client::{
     wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
@@ -114,6 +121,7 @@ enum NetToWayland {
     Frame(DecodedFrame),
     Stats(LinuxStreamStats),
     ExternalMemRejected,
+    DropFilesParsed(Vec<std::path::PathBuf>),
     HostMsg(HostMsg),
     Status(String),
     Closed(String),
@@ -123,6 +131,7 @@ enum WaylandToNet {
     Ctrl(ClientMsg),
     MouseAbs(MouseAbs),
     MouseRel(MouseRel),
+    DropFiles(Vec<std::path::PathBuf>),
     OfferExternalNv12 {
         generation: u64,
         slots: Vec<ExternalNv12SlotDesc>,
@@ -263,6 +272,8 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
     wake_tx.set_nonblocking(true)?;
 
     let (to_wl_tx, to_wl_rx) = mpsc::channel::<NetToWayland>();
+    let to_wl_self = to_wl_tx.clone();
+    let wake_self = wake_tx.try_clone()?;
     let stop_flag = Arc::new(AtomicBool::new(false));
     let audio_muted = Arc::new(AtomicBool::new(false));
 
@@ -303,6 +314,7 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         }
     };
 
+    let data_device_mgr = DataDeviceManagerState::bind(&globals, &qh).ok();
     let mut app = App {
         registry_state: RegistryState::new(&globals),
         seat_state: SeatState::new(&globals, &qh),
@@ -310,6 +322,11 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         _compositor: compositor,
         shm,
         _xdg: xdg,
+        data_device_mgr,
+        data_device: None,
+        pending_drop_offer: None,
+        to_wl_self,
+        wake_tx: wake_self,
         relative_state: RelativePointerState::bind(&globals, &qh),
         constraints_state: PointerConstraintsState::bind(&globals, &qh),
         window,
@@ -389,6 +406,23 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
                     app.ext_ring_failed = true;
                     if let Some(vk) = app.vulkan.as_mut() {
                         vk.drop_external_ring();
+                    }
+                }
+                NetToWayland::DropFilesParsed(paths) => {
+                    if let Some(offer) = app.pending_drop_offer.take() {
+                        offer.finish();
+                        offer.destroy();
+                    }
+                    if !paths.is_empty() && app.is_live {
+                        let count = paths.len();
+                        if let Some(tx) = &app.to_net {
+                            let _ = tx.send(WaylandToNet::DropFiles(paths));
+                        }
+                        if let Ok(mut g) = shared.lock() {
+                            g.client_status_line =
+                                format!("Dropped {count} file(s) -> sending to host Inbox & CF_HDROP");
+                        }
+                        egui_ctx.request_repaint();
                     }
                 }
                 NetToWayland::HostMsg(msg) => app.on_host_msg(msg, &qh),
@@ -541,11 +575,12 @@ async fn run_net_client(
     let conn = ep.connect(target, reach_proto::ALPN).await.context("connect to host")?;
     let _ = to_wl.send(NetToWayland::Status(format!("Connected to {}", ticket.host_name)));
 
-    let file_bridge = shared
+    let (file_bridge, client_file_tx) = match shared
         .lock()
         .ok()
         .and_then(|g| g.file_mgr.clone())
-        .map(|mgr| {
+    {
+        Some(mgr) => {
             mgr.set_allow_incoming(prefs.allow_files);
             mgr.clipboard().set_enabled(prefs.allow_clipboard);
             let (tx, bridge) = crate::net_cfg::FileSessionBridge::start(
@@ -556,10 +591,12 @@ async fn run_net_client(
                 true,
             );
             if let Ok(mut g) = shared.lock() {
-                g.client_file_tx = Some(tx);
+                g.client_file_tx = Some(tx.clone());
             }
-            bridge
-        });
+            (Some(bridge), Some(tx))
+        }
+        None => (None, None),
+    };
 
     let (mut send_stream, mut recv_stream) = conn.open_bi().await.context("open_bi control")?;
 
@@ -603,6 +640,7 @@ async fn run_net_client(
     let conn_in = conn.clone();
     let ctrl_tx_clone = ctrl_tx.clone();
     let ext_offer_tx_in = ext_offer_tx.clone();
+    let file_tx_in = client_file_tx;
     std::thread::Builder::new()
         .name("reach-client-input-tx".into())
         .spawn(move || {
@@ -621,6 +659,16 @@ async fn run_net_client(
                         dgram.clear();
                         m.encode(&mut dgram);
                         let _ = conn_in.send_datagram(Bytes::copy_from_slice(&dgram));
+                    }
+                    Ok(WaylandToNet::DropFiles(paths)) => {
+                        if let Some(ftx) = &file_tx_in {
+                            for path in paths {
+                                let _ = ftx.send(crate::net_cfg::OutboundFileRequest {
+                                    path,
+                                    purpose: FileTransferPurpose::WindowDrop,
+                                });
+                            }
+                        }
                     }
                     Ok(WaylandToNet::OfferExternalNv12 { generation, slots, free_slot_rx }) => {
                         if let Err(mpsc::SendError((_gen, rejected, _rx))) =
@@ -992,6 +1040,11 @@ struct App {
     _compositor: CompositorState,
     shm: Shm,
     _xdg: XdgShell,
+    data_device_mgr: Option<DataDeviceManagerState>,
+    data_device: Option<DataDevice>,
+    pending_drop_offer: Option<DragOffer>,
+    to_wl_self: mpsc::Sender<NetToWayland>,
+    wake_tx: UnixStream,
     relative_state: RelativePointerState,
     constraints_state: PointerConstraintsState,
     window: Window,
@@ -1497,7 +1550,13 @@ impl SeatHandler for App {
     fn seat_state(&mut self) -> &mut SeatState {
         &mut self.seat_state
     }
-    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    fn new_seat(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        if self.data_device.is_none() {
+            if let Some(ddm) = &self.data_device_mgr {
+                self.data_device = Some(ddm.get_data_device(qh, &seat));
+            }
+        }
+    }
     fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, cap: Capability) {
         if cap == Capability::Pointer && self.pointer.is_none() {
             let pointer = self.seat_state.get_pointer(qh, &seat).expect("pointer");
@@ -1516,6 +1575,108 @@ impl SeatHandler for App {
         }
     }
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+
+impl DataDeviceHandler for App {
+    fn enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        data_device: &WlDataDevice,
+        _x: f64,
+        _y: f64,
+        _: &wl_surface::WlSurface,
+    ) {
+        if !self.is_live {
+            return;
+        }
+        if let Some(offer) = data_device.data::<DataDeviceData>().and_then(|d| d.drag_offer()) {
+            let has_uri_list = offer.with_mime_types(|m| m.iter().any(|t| t == "text/uri-list"));
+            if has_uri_list {
+                offer.set_actions(DndAction::Copy, DndAction::Copy);
+                offer.accept_mime_type(offer.serial, Some("text/uri-list".into()));
+            } else {
+                offer.accept_mime_type(offer.serial, None);
+            }
+        }
+    }
+
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
+
+    fn motion(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        data_device: &WlDataDevice,
+        _x: f64,
+        _y: f64,
+    ) {
+        if !self.is_live {
+            return;
+        }
+        if let Some(offer) = data_device.data::<DataDeviceData>().and_then(|d| d.drag_offer()) {
+            let has_uri_list = offer.with_mime_types(|m| m.iter().any(|t| t == "text/uri-list"));
+            if has_uri_list {
+                offer.set_actions(DndAction::Copy, DndAction::Copy);
+                offer.accept_mime_type(offer.serial, Some("text/uri-list".into()));
+            }
+        }
+    }
+
+    fn selection(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
+
+    fn drop_performed(&mut self, _: &Connection, _: &QueueHandle<Self>, data_device: &WlDataDevice) {
+        if !self.is_live {
+            return;
+        }
+        let Some(offer) = data_device.data::<DataDeviceData>().and_then(|d| d.drag_offer()) else {
+            return;
+        };
+        let Ok(mut pipe) = offer.receive("text/uri-list".into()) else {
+            offer.finish();
+            offer.destroy();
+            return;
+        };
+        if let Some(old) = self.pending_drop_offer.replace(offer) {
+            old.finish();
+            old.destroy();
+        }
+        let tx = self.to_wl_self.clone();
+        let mut wake = self.wake_tx.try_clone().ok();
+        std::thread::Builder::new()
+            .name("reach-wl-drop-read".into())
+            .spawn(move || {
+                let mut raw = String::new();
+                let _ = pipe.read_to_string(&mut raw);
+                let paths: Vec<std::path::PathBuf> =
+                    parse_uri_list(&raw).into_iter().filter(|p| p.is_file()).collect();
+                let _ = tx.send(NetToWayland::DropFilesParsed(paths));
+                if let Some(w) = wake.as_mut() {
+                    let _ = w.write_all(&[1]);
+                }
+            })
+            .ok();
+    }
+}
+
+impl DataOfferHandler for App {
+    fn source_actions(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &mut DragOffer,
+        _: DndAction,
+    ) {
+    }
+
+    fn selected_action(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &mut DragOffer,
+        _: DndAction,
+    ) {
+    }
 }
 
 impl PointerHandler for App {

@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
 import android.media.AudioManager
+import android.net.Uri
 import android.os.Build
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
@@ -81,10 +82,12 @@ import uniffi.reach_android.getAllowIncomingFiles
 import uniffi.reach_android.getClipboardStatus
 import uniffi.reach_android.getFileTransfers
 import uniffi.reach_android.getSessionSnapshot
+import uniffi.reach_android.pullRemoteClipboardFiles
 import uniffi.reach_android.requestDisplayResize
 import uniffi.reach_android.sendClipboardImagePng
 import uniffi.reach_android.sendClipboardText
 import uniffi.reach_android.sendFileFromPath
+import uniffi.reach_android.sendSharedFileFromPath
 import uniffi.reach_android.sendKeyHid
 import uniffi.reach_android.sendReleaseAll
 import uniffi.reach_android.setAllowClipboardSync
@@ -143,6 +146,9 @@ fun SessionScreen(
     ticketCode: String,
     hostName: String,
     supportedCodecs: List<String>,
+    pendingSharedUris: List<Uri> = emptyList(),
+    pendingSharedText: String? = null,
+    onSharedConsumed: () -> Unit = {},
     onPairRequested: (String) -> Unit,
     onExportFeedback: (String) -> Unit,
     onDisconnect: () -> Unit,
@@ -208,18 +214,54 @@ fun SessionScreen(
     }
 
     val pickFileLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        if (uri != null) {
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
             scope.launch {
                 val res = withContext(Dispatchers.IO) {
-                    LogExporter.copyUriToTempFile(context, uri).mapCatching { tmp ->
-                        sendFileFromPath(tmp.absolutePath)
-                        tmp.name
+                    runCatching {
+                        var count = 0
+                        for (uri in uris) {
+                            val tmp = LogExporter.copyUriToTempFile(context, uri).getOrThrow()
+                            sendFileFromPath(tmp.absolutePath)
+                            count += 1
+                        }
+                        count
                     }
                 }
-                res.onSuccess { name -> onExportFeedback("Sending $name...") }
+                res.onSuccess { count -> onExportFeedback("Queued $count file(s) for transfer...") }
                     .onFailure { onExportFeedback("File send error: ${it.message}") }
+            }
+        }
+    }
+
+    LaunchedEffect(pendingSharedUris, pendingSharedText, snapshot?.state) {
+        if (snapshot?.state != "streaming") return@LaunchedEffect
+        val urisNow = pendingSharedUris
+        val textNow = pendingSharedText
+        if (urisNow.isEmpty() && textNow.isNullOrEmpty()) return@LaunchedEffect
+
+        onSharedConsumed()
+        if (urisNow.isNotEmpty()) {
+            showFilesPanel = true
+            val sentCount = withContext(Dispatchers.IO) {
+                var n = 0
+                for (uri in urisNow) {
+                    runCatching {
+                        val tmp = LogExporter.copyUriToTempFile(context, uri).getOrThrow()
+                        sendSharedFileFromPath(tmp.absolutePath)
+                        n += 1
+                    }
+                }
+                n
+            }
+            onExportFeedback("Shared $sentCount file(s) to $hostName (Inbox + CF_HDROP)")
+        } else if (!textNow.isNullOrEmpty()) {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching { sendClipboardText(textNow) }.getOrDefault(false)
+            }
+            if (ok) {
+                onExportFeedback("Synced shared text to $hostName clipboard")
             }
         }
     }
@@ -678,7 +720,7 @@ fun SessionScreen(
                                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                                     onClick = { pickFileLauncher.launch(arrayOf("*/*")) },
                                 ) {
-                                    Text("Send File", fontSize = 12.sp)
+                                    Text("Send Files", fontSize = 12.sp)
                                 }
                                 OutlinedButton(
                                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
@@ -748,6 +790,42 @@ fun SessionScreen(
                                         scope.launch(Dispatchers.IO) { setAllowClipboardSync(allow) }
                                     },
                                 )
+                            }
+                        }
+
+                        if (clipboardStatus.remoteFileCount > 0u) {
+                            val filePreview = clipboardStatus.remoteFileNames.take(3).joinToString(", ")
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "Remote clipboard: $filePreview",
+                                    color = Color(0xFF7CC8FF),
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    modifier = Modifier.weight(1f).padding(end = 6.dp),
+                                )
+                                Button(
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    onClick = {
+                                        scope.launch {
+                                            val res = withContext(Dispatchers.IO) {
+                                                runCatching { pullRemoteClipboardFiles() }
+                                            }
+                                            res.onSuccess { names ->
+                                                onExportFeedback(
+                                                    "Pulled ${names.size} file(s) to Inbox: ${names.joinToString(", ")}",
+                                                )
+                                            }.onFailure { err ->
+                                                onExportFeedback("Pull failed: ${err.message}")
+                                            }
+                                        }
+                                    },
+                                ) {
+                                    Text("Pull Files (${clipboardStatus.remoteFileCount})", fontSize = 11.sp)
+                                }
                             }
                         }
 

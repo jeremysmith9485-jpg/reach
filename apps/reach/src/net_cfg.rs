@@ -110,6 +110,13 @@ fn short_relay_host(url: &str) -> &str {
     rest.split('/').next().unwrap_or(rest)
 }
 
+/// Outbound file transfer request queued by the UI or a remote window drop.
+#[derive(Debug, Clone)]
+pub struct OutboundFileRequest {
+    pub path: PathBuf,
+    pub purpose: reach_files::FileTransferPurpose,
+}
+
 /// Manages incoming and outbound low-priority QUIC file transfers and optional OS clipboard sync.
 pub struct FileSessionBridge {
     accept_task: tokio::task::JoinHandle<()>,
@@ -124,26 +131,27 @@ impl FileSessionBridge {
         stop: Arc<AtomicBool>,
         egui_ctx: Option<eframe::egui::Context>,
         enable_os_clipboard: bool,
-    ) -> (tokio::sync::mpsc::UnboundedSender<PathBuf>, Self) {
+    ) -> (tokio::sync::mpsc::UnboundedSender<OutboundFileRequest>, Self) {
         let clipboard = if enable_os_clipboard {
             Some(crate::clipboard::ClipboardBridge::start(
-                Arc::clone(file_mgr.clipboard()),
+                Arc::clone(&file_mgr),
                 conn.clone(),
                 Arc::clone(&stop),
                 egui_ctx.clone(),
+                tokio::runtime::Handle::current(),
             ))
         } else {
             None
         };
         let accept_task = file_mgr.spawn_accept_loop(conn.clone(), stop);
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<OutboundFileRequest>();
         let send_task = tokio::spawn(async move {
-            while let Some(path) = rx.recv().await {
+            while let Some(req) = rx.recv().await {
                 let mgr = Arc::clone(&file_mgr);
                 let c = conn.clone();
                 let ctx = egui_ctx.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = mgr.send_file(&c, path).await {
+                    if let Err(e) = mgr.send_file_with_purpose(&c, req.path, req.purpose).await {
                         tracing::warn!("file send failed: {e:#}");
                     }
                     if let Some(egui) = ctx {

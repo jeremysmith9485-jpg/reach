@@ -4254,7 +4254,7 @@ checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 
 [[package]]
 name = "reach"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "arboard",
@@ -4282,16 +4282,19 @@ dependencies = [
  "tracing",
  "wayland-client",
  "wayland-protocols",
+ "wayland-protocols-wlr",
  "windows 0.101.0",
+ "windows-core 0.101.0",
+ "wl-clipboard-rs",
 ]
 
 [[package]]
 name = "reach-amf-sys"
-version = "0.5.2"
+version = "0.5.3"
 
 [[package]]
 name = "reach-android"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "iroh",
@@ -4308,7 +4311,7 @@ dependencies = [
 
 [[package]]
 name = "reach-files"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "blake3",
@@ -4324,11 +4327,11 @@ dependencies = [
 
 [[package]]
 name = "reach-input"
-version = "0.5.2"
+version = "0.5.3"
 
 [[package]]
 name = "reach-log"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4338,7 +4341,7 @@ dependencies = [
 
 [[package]]
 name = "reach-media"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "libloading 0.9.1",
@@ -4355,7 +4358,7 @@ dependencies = [
 
 [[package]]
 name = "reach-net"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4372,11 +4375,11 @@ dependencies = [
 
 [[package]]
 name = "reach-nvdec-sys"
-version = "0.5.2"
+version = "0.5.3"
 
 [[package]]
 name = "reach-proto"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "postcard",
  "serde",
@@ -5093,7 +5096,7 @@ dependencies = [
 
 [[package]]
 name = "spike-capture-encode"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -5104,7 +5107,7 @@ dependencies = [
 
 [[package]]
 name = "spike-iroh"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "bytes",
@@ -5119,7 +5122,7 @@ dependencies = [
 
 [[package]]
 name = "spike-vdd"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -5128,7 +5131,7 @@ dependencies = [
 
 [[package]]
 name = "spike-wayland-input"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "smithay-client-toolkit 0.21.1",

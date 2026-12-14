@@ -16,8 +16,9 @@ use crate::clipboard::{ClipboardSyncManager, STREAM_MAGIC_CLIPBOARD};
 use crate::protocol::{
     bitmap_get, bitmap_len, bitmap_missing_indices, bitmap_received_bytes, bitmap_set, blake3_hex,
     expected_chunk_len, read_chunk_header_opt, read_msg, write_msg, ChunkHeader, ChunkStreamAck,
-    FileControlMsg, FileOffer, FileOfferReply, CHUNK_SIZE, FILE_STREAM_PRIORITY, MAX_FILE_SIZE,
-    PARALLEL_CHUNK_STREAMS, STREAM_MAGIC_FILE_CHUNK, STREAM_MAGIC_FILE_CTRL,
+    FileControlMsg, FileOffer, FileOfferReply, FileTransferPurpose, CHUNK_SIZE,
+    FILE_STREAM_PRIORITY, MAX_FILE_SIZE, PARALLEL_CHUNK_STREAMS, STREAM_MAGIC_CLIP_FILE,
+    STREAM_MAGIC_FILE_CHUNK, STREAM_MAGIC_FILE_CTRL,
 };
 use crate::sandbox::{sanitize_filename, unique_destination_path};
 
@@ -182,6 +183,7 @@ pub struct FileTransferManager {
     order: Mutex<VecDeque<u64>>,
     incoming: Mutex<HashMap<u64, Arc<IncomingTransfer>>>,
     clipboard: Arc<ClipboardSyncManager>,
+    pending_drop_paths: Mutex<VecDeque<PathBuf>>,
 }
 
 impl std::fmt::Debug for FileTransferManager {
@@ -209,11 +211,21 @@ impl FileTransferManager {
             order: Mutex::new(VecDeque::new()),
             incoming: Mutex::new(HashMap::new()),
             clipboard: Arc::new(ClipboardSyncManager::new()),
+            pending_drop_paths: Mutex::new(VecDeque::new()),
         }
     }
 
     pub fn clipboard(&self) -> &Arc<ClipboardSyncManager> {
         &self.clipboard
+    }
+
+    pub fn clip_cache_dir(&self) -> PathBuf {
+        self.inbox_dir.join(".clip_cache")
+    }
+
+    /// Pop completed files transferred via `FileTransferPurpose::WindowDrop` for OS clipboard/drop staging.
+    pub fn take_completed_drops(&self) -> Vec<PathBuf> {
+        self.pending_drop_paths.lock().unwrap().drain(..).collect()
     }
 
     pub fn inbox_dir(&self) -> &Path {
@@ -369,6 +381,8 @@ impl FileTransferManager {
             self.handle_incoming_chunk_stream(send, recv).await
         } else if magic == STREAM_MAGIC_CLIPBOARD {
             self.clipboard.handle_incoming_stream(send, recv).await
+        } else if magic == STREAM_MAGIC_CLIP_FILE {
+            self.clipboard.handle_incoming_file_pull(send, recv).await
         } else {
             tracing::debug!("ignoring unknown secondary bi-stream magic {:?}", magic);
             Ok(())
@@ -655,6 +669,9 @@ impl FileTransferManager {
                             r.snapshot.saved_path = Some(finalized.clone());
                         });
                         tracing::info!("file received into Inbox: {}", finalized.display());
+                        if offer.purpose == FileTransferPurpose::WindowDrop {
+                            self.pending_drop_paths.lock().unwrap().push_back(finalized.clone());
+                        }
                         write_msg(&mut send, &FileControlMsg::Verified { saved_name }).await?;
                         return Ok(());
                     }
@@ -802,6 +819,17 @@ impl FileTransferManager {
         conn: &Connection,
         path: PathBuf,
     ) -> Result<TransferSnapshot> {
+        self.send_file_with_purpose(conn, path, FileTransferPurpose::Standard)
+            .await
+    }
+
+    /// Send `path` over `conn` tagging whether it was triggered by a remote window drop (`WindowDrop`).
+    pub async fn send_file_with_purpose(
+        self: &Arc<Self>,
+        conn: &Connection,
+        path: PathBuf,
+        purpose: FileTransferPurpose,
+    ) -> Result<TransferSnapshot> {
         let transfer_id = self.alloc_id();
         let meta = tokio::fs::metadata(&path)
             .await
@@ -886,6 +914,7 @@ impl FileTransferManager {
                 chunk_size,
                 total_chunks,
                 blake3_hash,
+                purpose,
             };
             write_msg(&mut ctrl_send, &offer).await?;
 
@@ -1313,6 +1342,39 @@ mod tests {
         assert_eq!(snap.status, TransferStatus::Completed);
         assert_eq!(snap.total_bytes, 0);
         assert_eq!(std::fs::read(inbox.join("empty.txt")).unwrap(), b"");
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = accept_task.await;
+        ep_cli.close().await;
+        ep_srv.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn window_drop_records_completed_drop_path_for_hdrop() {
+        let root = temp_test_dir("windowdrop");
+        let src_dir = root.join("src");
+        let inbox = root.join("inbox");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let src_file = src_dir.join("dropped_asset.txt");
+        std::fs::write(&src_file, b"window drop payload").unwrap();
+
+        let (ep_srv, ep_cli, srv_conn, cli_conn) = connect_pair().await;
+        let stop = Arc::new(AtomicBool::new(false));
+        let rx_mgr = Arc::new(FileTransferManager::new(inbox.clone()));
+        let tx_mgr = Arc::new(FileTransferManager::new(root.join("tx_inbox")));
+
+        let accept_task = rx_mgr.spawn_accept_loop(srv_conn, stop.clone());
+        let snap = tx_mgr
+            .send_file_with_purpose(&cli_conn, src_file, FileTransferPurpose::WindowDrop)
+            .await
+            .unwrap();
+        assert_eq!(snap.status, TransferStatus::Completed);
+
+        let drops = rx_mgr.take_completed_drops();
+        assert_eq!(drops.len(), 1);
+        assert_eq!(drops[0], inbox.join("dropped_asset.txt"));
+        assert!(rx_mgr.take_completed_drops().is_empty());
 
         stop.store(true, Ordering::Relaxed);
         let _ = accept_task.await;

@@ -1350,6 +1350,154 @@ async fn run_clipboard_sync_diag() -> Result<String> {
     ))
 }
 
+pub fn spawn_lazy_clip_drop_test(shared: SharedHandle, ctx: egui::Context) {
+    spawn_diag_task(
+        shared,
+        ctx,
+        "13. Drop-to-Window & Lazy Clipboard File Test",
+        || tokio::runtime::Runtime::new()?.block_on(run_lazy_clip_drop_diag()),
+    );
+}
+
+async fn run_lazy_clip_drop_diag() -> Result<String> {
+    use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+    use anyhow::Context;
+    use iroh::{Endpoint, EndpointAddr, RelayMode, TransportAddr};
+    use reach_files::{
+        format_uri_list, parse_uri_list, ClipboardPayload, FileTransferManager, FileTransferPurpose,
+    };
+
+    const DIAG_ALPN: &[u8] = b"reach-lazy-clip-diag/1";
+    let root = std::env::temp_dir().join(format!(
+        "reach-lazy-clip-diag-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let src_dir = root.join("src");
+    std::fs::create_dir_all(&src_dir)?;
+    let lazy_src = src_dir.join("lazy sample #1.bin");
+    let lazy_bytes = vec![0x5Cu8; 256 * 1024 + 7];
+    std::fs::write(&lazy_src, &lazy_bytes)?;
+
+    let drop_src = src_dir.join("drop_to_window.txt");
+    std::fs::write(&drop_src, b"window drop -> inbox + CF_HDROP")?;
+
+    let ep_srv = Endpoint::builder(iroh::endpoint::presets::N0)
+        .relay_mode(RelayMode::Disabled)
+        .alpns(vec![DIAG_ALPN.to_vec()])
+        .bind()
+        .await?;
+    let ep_cli = Endpoint::builder(iroh::endpoint::presets::N0)
+        .relay_mode(RelayMode::Disabled)
+        .alpns(vec![DIAG_ALPN.to_vec()])
+        .bind()
+        .await?;
+
+    let addr = EndpointAddr::from_parts(
+        ep_srv.id(),
+        ep_srv.addr().ip_addrs().copied().map(TransportAddr::Ip),
+    );
+    let (srv_conn, cli_conn) = tokio::join!(
+        async { ep_srv.accept().await.unwrap().await.unwrap() },
+        async { ep_cli.connect(addr, DIAG_ALPN).await.unwrap() }
+    );
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let srv_mgr = Arc::new(FileTransferManager::new(root.join("srv_inbox")));
+    let cli_mgr = Arc::new(FileTransferManager::new(root.join("cli_inbox")));
+    let t_srv = srv_mgr.spawn_accept_loop(srv_conn.clone(), stop.clone());
+    let t_cli = cli_mgr.spawn_accept_loop(cli_conn.clone(), stop.clone());
+
+    // 1. Lazy FileList offer (0 B payload until pull) + on-demand RCFL pull + BLAKE3 + unauthorized reject
+    let (canon_hash, offer_id, entries) = srv_mgr
+        .clipboard()
+        .prepare_local_file_offer(std::slice::from_ref(&lazy_src))
+        .context("prepare_local_file_offer")?;
+    anyhow::ensure!(
+        srv_mgr
+            .clipboard()
+            .send_payload(
+                &srv_conn,
+                canon_hash,
+                None,
+                ClipboardPayload::FileList {
+                    offer_id,
+                    files: entries.clone(),
+                },
+            )
+            .await?
+    );
+    let mut got_offer = None;
+    for _ in 0..40 {
+        if let Some(ev) = cli_mgr.clipboard().take_incoming() {
+            got_offer = Some(ev);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let _ = got_offer.context("client did not receive FileList offer")?;
+    anyhow::ensure!(cli_mgr.clipboard().status().lazy_pulls_completed == 0);
+    anyhow::ensure!(cli_mgr
+        .clipboard()
+        .fetch_remote_file_to_cache(
+            &cli_conn,
+            offer_id + 100,
+            1,
+            "lazy sample #1.bin",
+            &cli_mgr.clip_cache_dir(),
+        )
+        .await
+        .is_err());
+    let pulled = cli_mgr
+        .clipboard()
+        .fetch_remote_file_to_cache(
+            &cli_conn,
+            offer_id,
+            entries[0].id,
+            &entries[0].name,
+            &cli_mgr.clip_cache_dir(),
+        )
+        .await?;
+    anyhow::ensure!(std::fs::read(&pulled)? == lazy_bytes);
+    anyhow::ensure!(cli_mgr.clipboard().status().lazy_pulls_completed == 1);
+
+    // 2. FILEGROUPDESCRIPTORW binary layout check
+    let fgd = crate::win::clip_files::build_file_group_descriptor_bytes(&entries);
+    anyhow::ensure!(fgd.len() > 4 && u32::from_le_bytes(fgd[0..4].try_into().unwrap()) == 1);
+
+    // 3. WindowDrop transfer -> Inbox + take_completed_drops()
+    let drop_snap = cli_mgr
+        .send_file_with_purpose(&cli_conn, drop_src, FileTransferPurpose::WindowDrop)
+        .await?;
+    anyhow::ensure!(drop_snap.transferred_bytes > 0);
+    let drops = srv_mgr.take_completed_drops();
+    anyhow::ensure!(drops.len() == 1 && drops[0].is_file());
+
+    // 4. text/uri-list roundtrip
+    let uri_txt = format_uri_list(&drops);
+    anyhow::ensure!(parse_uri_list(&uri_txt) == drops);
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = tokio::join!(t_srv, t_cli);
+    cli_conn.close(0u32.into(), b"done");
+    srv_conn.close(0u32.into(), b"done");
+    ep_cli.close().await;
+    ep_srv.close().await;
+    let _ = std::fs::remove_dir_all(&root);
+
+    Ok(format!(
+        "4/4 drop-to-window & lazy file clipboard checks PASSED over real iroh QUIC:\n\
+         1. Lazy FileList (0 B until pull) -> RCFL pull ({} B) + BLAKE3 + spoof guard OK\n\
+         2. FILEGROUPDESCRIPTORW binary layout ({} B) valid for Explorer delayed paste\n\
+         3. WindowDrop landed in Inbox and staged cleanly for CF_HDROP\n\
+         4. RFC 2483 text/uri-list format/parse roundtrip verified",
+        lazy_bytes.len(),
+        fgd.len()
+    ))
+}
+
 fn spawn_diag_task<F>(shared: SharedHandle, ctx: egui::Context, label: &'static str, f: F)
 where
     F: FnOnce() -> Result<String> + Send + 'static,
