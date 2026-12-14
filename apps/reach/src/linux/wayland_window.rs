@@ -86,6 +86,7 @@ const KEY_K: u32 = 37;
 const KEY_M: u32 = 50;
 const KEY_Z: u32 = 44;
 const KEY_A: u32 = 30;
+const KEY_V: u32 = 47;
 const KEY_LEFTCTRL: u32 = 29;
 const KEY_RIGHTCTRL: u32 = 97;
 const KEY_LEFTALT: u32 = 56;
@@ -300,6 +301,7 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
     let wake_self = wake_tx.try_clone()?;
     let stop_flag = Arc::new(AtomicBool::new(false));
     let audio_muted = Arc::new(AtomicBool::new(false));
+    let mic_enabled = Arc::new(AtomicBool::new(false));
     let window_focused = Arc::new(AtomicBool::new(true));
 
     let (is_live, to_net_tx, net_thread) = match mode {
@@ -308,6 +310,7 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
             let (tx, rx) = mpsc::channel::<WaylandToNet>();
             let stop_c = stop_flag.clone();
             let muted_c = audio_muted.clone();
+            let mic_c = mic_enabled.clone();
             let focused_c = window_focused.clone();
             let shared_c = shared.clone();
             let ctx_c = egui_ctx.clone();
@@ -330,6 +333,7 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
                         wake_c,
                         stop_c,
                         muted_c,
+                        mic_c,
                         focused_c,
                         shared_c,
                         ctx_c,
@@ -401,6 +405,7 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         live_resize: want_live_resize,
         to_net: to_net_tx,
         audio_muted,
+        mic_enabled,
         window_focused,
         held_ctrl: false,
         held_alt: false,
@@ -581,6 +586,7 @@ async fn run_net_client(
     mut wake: UnixStream,
     stop: Arc<AtomicBool>,
     audio_muted: Arc<AtomicBool>,
+    mic_enabled: Arc<AtomicBool>,
     window_focused: Arc<AtomicBool>,
     shared: SharedHandle,
     egui_ctx: egui::Context,
@@ -814,6 +820,13 @@ async fn run_net_client(
     });
 
     let mut audio_out: Option<super::pipewire_audio::PipeWireAudioOutput> = None;
+    let mic_input = super::pipewire_audio::PipeWireMicInput::start(
+        conn.clone(),
+        epoch,
+        mic_enabled.clone(),
+        stop.clone(),
+    );
+    let host_mic_status = Arc::new(std::sync::Mutex::new(String::new()));
     let gamepad_mgr = super::gamepad::LinuxGamepadManager::start(
         ctrl_tx.clone(),
         conn.clone(),
@@ -999,10 +1012,26 @@ async fn run_net_client(
     while !stop.load(Ordering::Relaxed) {
         tokio::select! {
             _ = audio_stats_tick.tick() => {
-                if let Some(out) = audio_out.as_ref() {
-                    if let Ok(mut g) = audio_label_slot.lock() {
-                        *g = out.summary_label();
+                let mic_suffix = if mic_enabled.load(Ordering::Relaxed) {
+                    let local_m = mic_input.status_label();
+                    let host_m = host_mic_status
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
+                    if host_m.is_empty() {
+                        format!(" | {local_m}")
+                    } else {
+                        format!(" | {local_m} -> {host_m}")
                     }
+                } else {
+                    String::new()
+                };
+                let base = audio_out
+                    .as_ref()
+                    .map(|o| o.summary_label())
+                    .unwrap_or_else(|| if prefs.audio_enabled { "Audio init...".into() } else { "Off".into() });
+                if let Ok(mut g) = audio_label_slot.lock() {
+                    *g = format!("{base}{mic_suffix}");
                 }
             }
             r = recv_stream.read(&mut ctrl_buf) => {
@@ -1074,6 +1103,21 @@ async fn run_net_client(
                                         "host virtual gamepad #{pad_id}: connected={connected} ({backend})"
                                     );
                                 }
+                                HostMsg::MicStatus {
+                                    active,
+                                    device_name,
+                                    message,
+                                } => {
+                                    let lbl = if *active {
+                                        device_name.clone()
+                                    } else {
+                                        message.clone()
+                                    };
+                                    tracing::info!("host virtual mic: active={active} ({lbl})");
+                                    if let Ok(mut g) = host_mic_status.lock() {
+                                        *g = lbl;
+                                    }
+                                }
                                 _ => {}
                             }
                             let _ = to_wl.send(NetToWayland::HostMsg(msg));
@@ -1131,6 +1175,7 @@ async fn run_net_client(
         }
     }
 
+    drop(mic_input);
     drop(gamepad_mgr);
     if let Some(fb) = file_bridge {
         fb.stop();
@@ -1213,6 +1258,7 @@ struct App {
     live_resize: bool,
     to_net: Option<mpsc::Sender<WaylandToNet>>,
     audio_muted: Arc<AtomicBool>,
+    mic_enabled: Arc<AtomicBool>,
     window_focused: Arc<AtomicBool>,
     held_ctrl: bool,
     held_alt: bool,
@@ -2214,6 +2260,21 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                             app.audio_muted.store(next, Ordering::Release);
                             app.overlay_dirty = true;
                             tracing::info!("Ctrl+Alt+A: audio_muted={next}");
+                            if app.is_live {
+                                app.draw_live(qh);
+                            }
+                            return;
+                        }
+                        KEY_V => {
+                            let next = !app.mic_enabled.load(Ordering::Relaxed);
+                            app.mic_enabled.store(next, Ordering::Release);
+                            app.overlay_dirty = true;
+                            app.send_ctrl(ClientMsg::MicEnable {
+                                enabled: next,
+                                sample_rate: reach_media::audio::MIC_SAMPLE_RATE,
+                                channels: 1,
+                            });
+                            tracing::info!("Ctrl+Alt+V: mic_enabled={next}");
                             if app.is_live {
                                 app.draw_live(qh);
                             }

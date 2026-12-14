@@ -20,7 +20,7 @@ use reach_proto::control::{
     MouseModePolicy,
 };
 use reach_proto::datagram::{
-    self, DatagramKind, GamepadStateDatagram, MouseAbs, MouseRel, VideoFlags,
+    self, DatagramKind, GamepadStateDatagram, MicAudioHeader, MouseAbs, MouseRel, VideoFlags,
 };
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 
@@ -30,6 +30,7 @@ use crate::win::amf::{AmfEncoder, EncoderConfig, Runtime};
 use crate::win::capture::{monitor_rect_for_device, Capturer};
 use crate::win::gpu_priority;
 use crate::win::input::{CursorTracker, InputInjector};
+use crate::win::mic::{HostMicHandle, HostMicRouter};
 use crate::win::vdd::{self, SoloGuard};
 
 pub struct HostAuth {
@@ -881,6 +882,7 @@ async fn handle_session(
 
     let epoch = Instant::now();
     let injector = Arc::new(Mutex::new(InputInjector::default()));
+    let mic_router: HostMicHandle = Arc::new(Mutex::new(None));
     let gamepad_router = if settings.enable_gamepads {
         let tx_rumble = msg_tx.clone();
         let backend = crate::win::gamepad::create_default_host_backend();
@@ -941,17 +943,21 @@ async fn handle_session(
         None => (None, None),
     };
 
-    // Spawn datagram reader task (mouse abs/rel + gamepad state).
+    // Spawn datagram reader task (mouse abs/rel + gamepad state + client mic).
     let dgram_task = {
         let conn = conn.clone();
         let injector = injector.clone();
         let gamepad_dgram = gamepad_router.clone();
+        let mic_dgram = mic_router.clone();
+        let shared_dgram = shared.clone();
+        let ctx_dgram = egui_ctx.clone();
         let target_dev = target_device.clone();
         let sess_stop = sess_stop.clone();
         let master_stop = master_stop.clone();
         tokio::spawn(async move {
             let mut mon_rect = monitor_rect_for_device(&target_dev);
             let mut last_rect_refresh = Instant::now();
+            let mut last_mic_stats = Instant::now();
             while !sess_stop.load(Ordering::Relaxed) && !master_stop.load(Ordering::Relaxed) {
                 let Ok(d) = conn.read_datagram().await else { break };
                 if last_rect_refresh.elapsed() > Duration::from_secs(1) {
@@ -988,6 +994,31 @@ async fn handle_session(
                             }
                         }
                     }
+                    Ok(DatagramKind::MicAudio) => {
+                        if let Ok((hdr, opus_bytes)) = MicAudioHeader::decode(&d) {
+                            let rep = {
+                                let mut g = mic_dgram.lock().unwrap();
+                                if let Some(router) = g.as_mut() {
+                                    router.on_datagram(hdr.seq, opus_bytes);
+                                    if last_mic_stats.elapsed() >= Duration::from_secs(1) {
+                                        last_mic_stats = Instant::now();
+                                        Some(router.status_line())
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(line) = rep {
+                                reach_log::set_section("Live Host Virtual Mic", &line);
+                                if let Ok(mut sg) = shared_dgram.lock() {
+                                    sg.host_mic_stats = line;
+                                }
+                                request_repaint(ctx_dgram.as_ref());
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -998,6 +1029,9 @@ async fn handle_session(
     let ctrl_task = {
         let injector = injector.clone();
         let gamepad_ctrl = gamepad_router.clone();
+        let mic_ctrl = mic_router.clone();
+        let allow_client_mic = settings.allow_client_mic;
+        let preferred_mic_id = settings.virtual_mic_device_id.clone();
         let shared_ctrl = shared.clone();
         let ctx_ctrl = egui_ctx.clone();
         let text_focus = text_focus.clone();
@@ -1113,6 +1147,65 @@ async fn handle_session(
                                 }
                                 request_repaint(ctx_ctrl.as_ref());
                             }
+                        }
+                        ClientMsg::MicEnable { enabled, .. } => {
+                            if enabled && allow_client_mic {
+                                let dev_pref = shared_ctrl
+                                    .lock()
+                                    .ok()
+                                    .map(|g| g.host_settings.virtual_mic_device_id.clone())
+                                    .unwrap_or_else(|| preferred_mic_id.clone());
+                                let sink = crate::win::mic::open_configured_virtual_mic(&dev_pref);
+                                let avail = sink.is_available();
+                                let dev_name = sink.device_name().to_string();
+                                let stats_msg = if avail {
+                                    format!("Active -> {dev_name}")
+                                } else {
+                                    sink.stats_label()
+                                };
+                                match HostMicRouter::new(sink) {
+                                    Ok(mut router) => {
+                                        let ui_line = if avail {
+                                            router.status_line()
+                                        } else {
+                                            stats_msg.clone()
+                                        };
+                                        *mic_ctrl.lock().unwrap() = Some(router);
+                                        if let Ok(mut g) = shared_ctrl.lock() {
+                                            g.host_mic_stats = ui_line;
+                                        }
+                                        let _ = msg_tx.send(HostMsg::MicStatus {
+                                            active: avail,
+                                            device_name: dev_name,
+                                            message: stats_msg,
+                                        });
+                                    }
+                                    Err(e) => {
+                                        let err_msg = format!("Mic decoder init failed: {e:#}");
+                                        let _ = msg_tx.send(HostMsg::MicStatus {
+                                            active: false,
+                                            device_name: String::new(),
+                                            message: err_msg,
+                                        });
+                                    }
+                                }
+                            } else {
+                                *mic_ctrl.lock().unwrap() = None;
+                                if let Ok(mut g) = shared_ctrl.lock() {
+                                    g.host_mic_stats.clear();
+                                }
+                                let msg = if !allow_client_mic && enabled {
+                                    "Client microphone disabled in Host Settings"
+                                } else {
+                                    "Mic off"
+                                };
+                                let _ = msg_tx.send(HostMsg::MicStatus {
+                                    active: false,
+                                    device_name: String::new(),
+                                    message: msg.into(),
+                                });
+                            }
+                            request_repaint(ctx_ctrl.as_ref());
                         }
                         ClientMsg::SetMouseModePolicy(pol) => {
                             *mouse_policy.lock().unwrap() = pol;
@@ -1257,6 +1350,7 @@ async fn handle_session(
 
     sess_stop.store(true, Ordering::Relaxed);
     injector.lock().unwrap().release_all();
+    *mic_router.lock().unwrap() = None;
     if let Some(gp) = gamepad_router {
         gp.lock().unwrap().disconnect_all();
     }
@@ -1282,6 +1376,7 @@ async fn handle_session(
         g.host_resize_frozen = false;
         g.host_fullscreen_app = None;
         g.host_audio_stats.clear();
+        g.host_mic_stats.clear();
         g.host_gamepad_count = 0;
         g.host_path = Default::default();
     }

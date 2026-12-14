@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use opus_pure::{OpusDecoder, MAX_PACKET_SAMPLES};
+use opus_pure::{Application, OpusDecoder, OpusEncoder, MAX_PACKET_BYTES, MAX_PACKET_SAMPLES};
 
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: usize = 2;
@@ -11,6 +11,11 @@ pub const CHANNELS: usize = 2;
 pub const FRAME_SAMPLES: usize = 240;
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub const INTERLEAVED_FRAME: usize = FRAME_SAMPLES * CHANNELS;
+
+pub const MIC_SAMPLE_RATE: u32 = 48_000;
+pub const MIC_CHANNELS: usize = 1;
+pub const MIC_FRAME_SAMPLES: usize = 240;
+pub const MIC_BITRATE_BPS: i32 = 48_000;
 
 /// Ring capacity in `f32` samples (power of two: 16384 samples = ~170.6 ms stereo).
 const RING_CAP: usize = 16_384;
@@ -64,6 +69,7 @@ impl AudioRing {
     }
 
     /// Push interleaved stereo `f32` samples from the network/Opus decoder thread.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub fn push_samples(&self, samples: &[f32]) {
         if samples.is_empty() {
             return;
@@ -212,6 +218,7 @@ mod ndk_aaudio {
 
     const AAUDIO_OK: i32 = 0;
     const AAUDIO_DIRECTION_OUTPUT: i32 = 0;
+    const AAUDIO_DIRECTION_INPUT: i32 = 1;
     const AAUDIO_FORMAT_PCM_FLOAT: i32 = 2;
     const AAUDIO_SHARING_MODE_EXCLUSIVE: i32 = 0;
     const AAUDIO_SHARING_MODE_SHARED: i32 = 1;
@@ -219,7 +226,10 @@ mod ndk_aaudio {
     const AAUDIO_PERFORMANCE_MODE_LOW_LATENCY: i32 = 12;
     const AAUDIO_USAGE_GAME: i32 = 14;
     const AAUDIO_CONTENT_TYPE_MUSIC: i32 = 2;
+    const AAUDIO_INPUT_PRESET_VOICE_COMMUNICATION: i32 = 7;
     const AAUDIO_CALLBACK_RESULT_CONTINUE: i32 = 0;
+
+    use super::{MicRing, MIC_CHANNELS, MIC_SAMPLE_RATE};
 
     type DataCallback = unsafe extern "C" fn(
         stream: *mut AAudioStream,
@@ -242,6 +252,7 @@ mod ndk_aaudio {
         fn AAudioStreamBuilder_setPerformanceMode(builder: *mut AAudioStreamBuilder, mode: i32);
         fn AAudioStreamBuilder_setUsage(builder: *mut AAudioStreamBuilder, usage: i32);
         fn AAudioStreamBuilder_setContentType(builder: *mut AAudioStreamBuilder, content_type: i32);
+        fn AAudioStreamBuilder_setInputPreset(builder: *mut AAudioStreamBuilder, input_preset: i32);
         fn AAudioStreamBuilder_setDataCallback(
             builder: *mut AAudioStreamBuilder,
             callback: Option<DataCallback>,
@@ -401,6 +412,127 @@ mod ndk_aaudio {
             }
         }
     }
+
+    unsafe extern "C" fn mic_data_cb(
+        _stream: *mut AAudioStream,
+        user_data: *mut c_void,
+        audio_data: *mut c_void,
+        num_frames: i32,
+    ) -> i32 {
+        if user_data.is_null() || audio_data.is_null() || num_frames <= 0 {
+            return AAUDIO_CALLBACK_RESULT_CONTINUE;
+        }
+        unsafe {
+            let ring = &*(user_data as *const MicRing);
+            let slice = std::slice::from_raw_parts(audio_data as *const f32, num_frames as usize);
+            ring.push_samples(slice);
+        }
+        AAUDIO_CALLBACK_RESULT_CONTINUE
+    }
+
+    pub struct NativeMicStream {
+        stream: NonNull<AAudioStream>,
+        ring_ptr: *const MicRing,
+        pub mode_label: String,
+    }
+
+    unsafe impl Send for NativeMicStream {}
+
+    impl NativeMicStream {
+        pub fn open(ring: &Arc<MicRing>) -> Result<Self, String> {
+            let attempts = [
+                (AAUDIO_PERFORMANCE_MODE_LOW_LATENCY, AAUDIO_SHARING_MODE_SHARED),
+                (AAUDIO_PERFORMANCE_MODE_NONE, AAUDIO_SHARING_MODE_SHARED),
+            ];
+            let mut last_err = String::from("no AAudio mic configuration succeeded");
+            for (perf, share) in attempts {
+                match Self::try_open(ring, perf, share) {
+                    Ok(s) => return Ok(s),
+                    Err(e) => last_err = e,
+                }
+            }
+            Err(last_err)
+        }
+
+        fn try_open(ring: &Arc<MicRing>, perf: i32, share: i32) -> Result<Self, String> {
+            unsafe {
+                let mut builder: *mut AAudioStreamBuilder = std::ptr::null_mut();
+                let rc = AAudio_createStreamBuilder(&mut builder);
+                if rc != AAUDIO_OK || builder.is_null() {
+                    return Err(format!("AAudio_createStreamBuilder failed ({rc})"));
+                }
+
+                let ring_ptr = Arc::into_raw(Arc::clone(ring));
+
+                AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_INPUT);
+                AAudioStreamBuilder_setSampleRate(builder, MIC_SAMPLE_RATE as i32);
+                AAudioStreamBuilder_setChannelCount(builder, MIC_CHANNELS as i32);
+                AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_FLOAT);
+                AAudioStreamBuilder_setSharingMode(builder, share);
+                AAudioStreamBuilder_setPerformanceMode(builder, perf);
+                AAudioStreamBuilder_setInputPreset(builder, AAUDIO_INPUT_PRESET_VOICE_COMMUNICATION);
+                AAudioStreamBuilder_setDataCallback(
+                    builder,
+                    Some(mic_data_cb),
+                    ring_ptr as *mut c_void,
+                );
+                AAudioStreamBuilder_setErrorCallback(
+                    builder,
+                    Some(mic_error_cb),
+                    ring_ptr as *mut c_void,
+                );
+
+                let mut stream: *mut AAudioStream = std::ptr::null_mut();
+                let open_rc = AAudioStreamBuilder_openStream(builder, &mut stream);
+                AAudioStreamBuilder_delete(builder);
+
+                if open_rc != AAUDIO_OK || stream.is_null() {
+                    drop(Arc::from_raw(ring_ptr));
+                    return Err(format!("AAudio mic openStream failed ({open_rc})"));
+                }
+
+                let start_rc = AAudioStream_requestStart(stream);
+                if start_rc != AAUDIO_OK {
+                    let _ = AAudioStream_close(stream);
+                    drop(Arc::from_raw(ring_ptr));
+                    return Err(format!("AAudio mic requestStart failed ({start_rc})"));
+                }
+
+                let actual_perf = match AAudioStream_getPerformanceMode(stream) {
+                    AAUDIO_PERFORMANCE_MODE_LOW_LATENCY => "LowLat",
+                    _ => "Std",
+                };
+                Ok(Self {
+                    stream: NonNull::new_unchecked(stream),
+                    ring_ptr,
+                    mode_label: format!("AAudio Mic {actual_perf}/VoiceComm"),
+                })
+            }
+        }
+    }
+
+    impl Drop for NativeMicStream {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = AAudioStream_requestStop(self.stream.as_ptr());
+                let _ = AAudioStream_close(self.stream.as_ptr());
+                drop(Arc::from_raw(self.ring_ptr));
+            }
+        }
+    }
+
+    unsafe extern "C" fn mic_error_cb(
+        _stream: *mut AAudioStream,
+        user_data: *mut c_void,
+        _error: i32,
+    ) {
+        if !user_data.is_null() {
+            unsafe {
+                let ring = &*(user_data as *const MicRing);
+                ring.needs_restart.store(true, Ordering::Release);
+            }
+        }
+    }
 }
 
 pub struct AAudioOutput {
@@ -508,10 +640,202 @@ impl AAudioOutput {
     }
 }
 
+const MIC_RING_CAP: usize = 8_192;
+const MIC_RING_MASK: usize = MIC_RING_CAP - 1;
+
+/// Wait-free SPSC mono `f32` ring shared with AAudio's RT capture callback.
+pub struct MicRing {
+    buf: Box<[std::cell::UnsafeCell<f32>; MIC_RING_CAP]>,
+    read_pos: AtomicUsize,
+    write_pos: AtomicUsize,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    needs_restart: AtomicBool,
+}
+
+unsafe impl Send for MicRing {}
+unsafe impl Sync for MicRing {}
+
+impl MicRing {
+    pub fn new() -> Self {
+        let mut v = Vec::with_capacity(MIC_RING_CAP);
+        for _ in 0..MIC_RING_CAP {
+            v.push(std::cell::UnsafeCell::new(0.0f32));
+        }
+        let boxed_slice = v.into_boxed_slice();
+        let buf: Box<[std::cell::UnsafeCell<f32>; MIC_RING_CAP]> = unsafe {
+            Box::from_raw(Box::into_raw(boxed_slice) as *mut [std::cell::UnsafeCell<f32>; MIC_RING_CAP])
+        };
+        Self {
+            buf,
+            read_pos: AtomicUsize::new(0),
+            write_pos: AtomicUsize::new(0),
+            needs_restart: AtomicBool::new(false),
+        }
+    }
+
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn push_samples(&self, samples: &[f32]) {
+        if samples.is_empty() {
+            return;
+        }
+        let mut w = self.write_pos.load(Ordering::Relaxed);
+        let r = self.read_pos.load(Ordering::Acquire);
+        let used = w.wrapping_sub(r);
+        let free = MIC_RING_CAP.saturating_sub(used + 1);
+        let count = samples.len().min(free);
+        for &s in &samples[..count] {
+            unsafe {
+                *self.buf[w & MIC_RING_MASK].get() = s;
+            }
+            w = w.wrapping_add(1);
+        }
+        self.write_pos.store(w, Ordering::Release);
+    }
+
+    pub fn drain_into(&self, out: &mut Vec<f32>) {
+        out.clear();
+        let w = self.write_pos.load(Ordering::Acquire);
+        let mut r = self.read_pos.load(Ordering::Relaxed);
+        let avail = w.wrapping_sub(r);
+        if avail == 0 {
+            return;
+        }
+        out.reserve(avail);
+        for _ in 0..avail {
+            let s = unsafe { *self.buf[r & MIC_RING_MASK].get() };
+            out.push(s);
+            r = r.wrapping_add(1);
+        }
+        self.read_pos.store(r, Ordering::Release);
+    }
+}
+
+pub struct OpusMicEncoder {
+    enc: OpusEncoder,
+    pending: Vec<f32>,
+    pkt_buf: Vec<u8>,
+}
+
+impl OpusMicEncoder {
+    pub fn new() -> Result<Self, String> {
+        let mut enc = OpusEncoder::new(
+            MIC_SAMPLE_RATE as i32,
+            MIC_CHANNELS,
+            Application::RestrictedLowDelay,
+        )
+        .map_err(|e| format!("OpusEncoder::new(mic): {e:?}"))?;
+        enc.bitrate_bps = MIC_BITRATE_BPS;
+        Ok(Self {
+            enc,
+            pending: Vec::with_capacity(MIC_FRAME_SAMPLES * 8),
+            pkt_buf: vec![0u8; MAX_PACKET_BYTES],
+        })
+    }
+
+    pub fn push_and_encode<F>(&mut self, mono_f32: &[f32], mut on_packet: F) -> usize
+    where
+        F: FnMut(&[u8]),
+    {
+        self.pending.extend_from_slice(mono_f32);
+        let mut emitted = 0usize;
+        while self.pending.len() >= MIC_FRAME_SAMPLES {
+            let chunk: Vec<f32> = self.pending.drain(..MIC_FRAME_SAMPLES).collect();
+            if let Ok(n) = self.enc.encode(&chunk, MIC_FRAME_SAMPLES, &mut self.pkt_buf) {
+                on_packet(&self.pkt_buf[..n]);
+                emitted += 1;
+            }
+        }
+        emitted
+    }
+}
+
+/// Active Android AAudio 48 kHz mono microphone -> 5 ms Opus QUIC sender.
+pub struct AAudioMicInput {
+    local_stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    pub mode_label: String,
+}
+
+impl AAudioMicInput {
+    pub fn start(
+        conn: iroh::endpoint::Connection,
+        epoch: std::time::Instant,
+        session_stop: Arc<AtomicBool>,
+    ) -> Result<Self, String> {
+        let ring = Arc::new(MicRing::new());
+        let mut encoder = OpusMicEncoder::new()?;
+
+        #[cfg(target_os = "android")]
+        let stream = ndk_aaudio::NativeMicStream::open(&ring)?;
+        #[cfg(target_os = "android")]
+        let mode_label = stream.mode_label.clone();
+        #[cfg(not(target_os = "android"))]
+        let mode_label = "Host-Sim Mic".to_string();
+
+        let local_stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&local_stop);
+        let sess_bg = Arc::clone(&session_stop);
+        let ring_bg = Arc::clone(&ring);
+
+        let thread = std::thread::Builder::new()
+            .name("reach-android-mic-tx".into())
+            .spawn(move || {
+                #[cfg(target_os = "android")]
+                let mut stream = Some(stream);
+                let mut pcm = Vec::with_capacity(MIC_FRAME_SAMPLES * 8);
+                let mut dgram = Vec::with_capacity(256);
+                let mut seq = 0u32;
+
+                while !stop_bg.load(Ordering::Relaxed) && !sess_bg.load(Ordering::Relaxed) {
+                    #[cfg(target_os = "android")]
+                    if ring_bg.needs_restart.swap(false, Ordering::AcqRel) {
+                        stream = None;
+                        if let Ok(s) = ndk_aaudio::NativeMicStream::open(&ring_bg) {
+                            stream = Some(s);
+                        }
+                    }
+
+                    ring_bg.drain_into(&mut pcm);
+                    if !pcm.is_empty() {
+                        encoder.push_and_encode(&pcm, |opus_pkt| {
+                            dgram.clear();
+                            reach_proto::datagram::MicAudioHeader {
+                                seq,
+                                capture_ts_us: epoch.elapsed().as_micros() as u64,
+                            }
+                            .encode(opus_pkt, &mut dgram);
+                            let _ = conn.send_datagram(dgram.clone().into());
+                            seq = seq.wrapping_add(1);
+                        });
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                }
+                #[cfg(target_os = "android")]
+                drop(stream);
+            })
+            .map_err(|e| format!("spawn mic thread: {e}"))?;
+
+        Ok(Self {
+            local_stop,
+            thread: Some(thread),
+            mode_label,
+        })
+    }
+}
+
+impl Drop for AAudioMicInput {
+    fn drop(&mut self) {
+        self.local_stop.store(true, Ordering::Release);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use opus_pure::{Application, OpusEncoder, MAX_PACKET_BYTES};
 
     #[test]
     fn spsc_ring_primes_drains_and_trims_excess_latency() {
@@ -573,5 +897,17 @@ mod tests {
         let st = out.stats();
         assert!(st.active);
         assert!(st.buffer_ms > 9.0 && st.buffer_ms < 11.0);
+    }
+
+    #[test]
+    fn opus_mic_encoder_encodes_5ms_mono_frames() {
+        let mut enc = OpusMicEncoder::new().unwrap();
+        let mono: Vec<f32> = (0..2400)
+            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * (i as f32 / MIC_SAMPLE_RATE as f32)).sin() * 0.4)
+            .collect();
+        let mut pkts = Vec::new();
+        let count = enc.push_and_encode(&mono, |p| pkts.push(p.to_vec()));
+        assert_eq!(count, 10);
+        assert!(pkts.iter().all(|p| !p.is_empty()));
     }
 }

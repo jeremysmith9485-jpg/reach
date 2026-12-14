@@ -1,9 +1,11 @@
 package dev.reach.android
 
+import android.Manifest
 import android.app.Activity
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.pm.PackageManager
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
@@ -11,6 +13,7 @@ import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -93,6 +96,7 @@ import uniffi.reach_android.sendReleaseAll
 import uniffi.reach_android.setAllowClipboardSync
 import uniffi.reach_android.setAllowIncomingFiles
 import uniffi.reach_android.setAudioMuted
+import uniffi.reach_android.setMicEnabled
 import uniffi.reach_android.setMouseModePolicy
 import uniffi.reach_android.startSession
 import uniffi.reach_android.stopSession
@@ -175,6 +179,7 @@ fun SessionScreen(
 
     var showHud by remember { mutableStateOf(true) }
     var audioMuted by remember { mutableStateOf(false) }
+    var micEnabled by remember(ticketCode) { mutableStateOf(false) }
     var touchMode by remember { mutableStateOf(TouchInputMode.TRACKPAD) }
     var mousePolicy by remember { mutableStateOf("auto") }
     var showKeysBar by remember { mutableStateOf(false) }
@@ -215,6 +220,18 @@ fun SessionScreen(
                     withContext(Dispatchers.Main) { onExportFeedback("Android clipboard is empty") }
                 }
             }
+        }
+    }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            micEnabled = true
+            scope.launch(Dispatchers.IO) { setMicEnabled(true) }
+        } else {
+            micEnabled = false
+            onExportFeedback("Microphone permission denied — host virtual mic remains off")
         }
     }
 
@@ -326,6 +343,7 @@ fun SessionScreen(
         cm?.addPrimaryClipChangedListener(clipListener)
         gamepadManager.start()
         onDispose {
+            setMicEnabled(false)
             gamepadManager.stop()
             cm?.removePrimaryClipChangedListener(clipListener)
             releaseLatchedModifiers()
@@ -542,6 +560,32 @@ fun SessionScreen(
                 }
                 OutlinedButton(
                     contentPadding = btnPad,
+                    onClick = {
+                        if (micEnabled) {
+                            micEnabled = false
+                            scope.launch(Dispatchers.IO) { setMicEnabled(false) }
+                        } else {
+                            val hasPerm = ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.RECORD_AUDIO,
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (hasPerm) {
+                                micEnabled = true
+                                scope.launch(Dispatchers.IO) { setMicEnabled(true) }
+                            } else {
+                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            }
+                        }
+                    },
+                ) {
+                    Text(
+                        if (micEnabled) "Mic ON" else "Mic",
+                        fontSize = 12.sp,
+                        color = if (micEnabled) Color(0xFF4CD97B) else Color.Unspecified,
+                    )
+                }
+                OutlinedButton(
+                    contentPadding = btnPad,
                     onClick = { scope.launch(Dispatchers.IO) { forceDisplayResize() } },
                 ) {
                     Text(if (snapshot?.resizeFrozen == true) "Unfreeze" else "Resize", fontSize = 12.sp)
@@ -701,6 +745,10 @@ fun SessionScreen(
                                 appendLine("Dec: ${snap.decodeFps} fps (rx ${snap.rxFps}) | p50 %.2fms p99 %.2fms".format(snap.decodeP50Ms, snap.decodeP99Ms))
                                 appendLine("HW: $decShort")
                                 appendLine("Audio: ${snap.audioMode}$muteTag | buf %.1fms xrun=${snap.audioUnderruns}".format(snap.audioBufferMs))
+                                if (micEnabled || snap.micActive) {
+                                    val mStatus = snap.micStatus.ifEmpty { if (micEnabled) "Starting..." else "Off" }
+                                    appendLine("Mic: $mStatus")
+                                }
                                 appendLine("Input: $touchLabel | Mouse: ${snap.hostMouseMode} (pol=$mousePolicy, ptr=$capLabel)")
                                 if (gamepadCount > 0 || snap.gamepadBackend.isNotEmpty()) {
                                     val gpBack = snap.gamepadBackend.ifEmpty { "Ready" }

@@ -12,6 +12,8 @@ pub enum DatagramKind {
     Video = 0x01,
     /// One Opus audio packet.
     Audio = 0x02,
+    /// One client microphone Opus packet (client -> host).
+    MicAudio = 0x03,
     /// Absolute pointer position (newest wins).
     MouseAbs = 0x10,
     /// Relative pointer deltas with redundancy.
@@ -26,6 +28,7 @@ impl TryFrom<u8> for DatagramKind {
         Ok(match v {
             0x01 => Self::Video,
             0x02 => Self::Audio,
+            0x03 => Self::MicAudio,
             0x10 => Self::MouseAbs,
             0x11 => Self::MouseRel,
             0x12 => Self::GamepadState,
@@ -242,6 +245,31 @@ impl AudioHeader {
     }
 }
 
+/// Header of a client microphone Opus datagram (client -> host).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MicAudioHeader {
+    pub seq: u32,
+    pub capture_ts_us: u64,
+}
+
+impl MicAudioHeader {
+    pub const LEN: usize = 1 + 4 + 8;
+
+    pub fn encode(&self, opus: &[u8], out: &mut Vec<u8>) {
+        out.reserve(Self::LEN + opus.len());
+        out.push(DatagramKind::MicAudio as u8);
+        out.extend_from_slice(&self.seq.to_le_bytes());
+        out.extend_from_slice(&self.capture_ts_us.to_le_bytes());
+        out.extend_from_slice(opus);
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<(Self, &[u8]), DecodeError> {
+        let mut r = Reader::new(buf, DatagramKind::MicAudio, Self::LEN)?;
+        let h = Self { seq: r.u32()?, capture_ts_us: r.u64()? };
+        Ok((h, r.rest()))
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Mouse
 // ---------------------------------------------------------------------------------------------
@@ -433,6 +461,14 @@ mod tests {
         let (h2, p) = AudioHeader::decode(&buf).unwrap();
         assert_eq!(h, h2);
         assert_eq!(p, b"opus");
+
+        let mh = MicAudioHeader { seq: 42, capture_ts_us: 123_456 };
+        buf.clear();
+        mh.encode(b"mic-opus", &mut buf);
+        assert_eq!(kind_of(&buf).unwrap(), DatagramKind::MicAudio);
+        let (mh2, mp) = MicAudioHeader::decode(&buf).unwrap();
+        assert_eq!(mh, mh2);
+        assert_eq!(mp, b"mic-opus");
     }
 
     #[test]

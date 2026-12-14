@@ -13,6 +13,12 @@ pub const CHANNELS: usize = 2;
 pub const FRAME_SAMPLES: usize = 240;
 pub const INTERLEAVED_FRAME: usize = FRAME_SAMPLES * CHANNELS;
 
+pub const MIC_SAMPLE_RATE: u32 = 48_000;
+pub const MIC_CHANNELS: usize = 1;
+/// 5 ms mono at 48 kHz (`240` mono samples).
+pub const MIC_FRAME_SAMPLES: usize = 240;
+pub const MIC_BITRATE_BPS: i32 = 48_000;
+
 /// Ring capacity in `f32` samples (power of two: 16384 samples ≈ 170.6 ms stereo @ 48 kHz).
 const JITTER_RING_CAP: usize = 16_384;
 const JITTER_RING_MASK: usize = JITTER_RING_CAP - 1;
@@ -251,6 +257,100 @@ impl AudioOpusDecoder {
     }
 }
 
+/// Low-latency 5 ms mono 48 kHz Opus encoder (`RestrictedLowDelay`) for client microphone capture.
+pub struct MicOpusEncoder {
+    enc: OpusEncoder,
+    pending: Vec<f32>,
+    pkt_buf: Vec<u8>,
+}
+
+impl MicOpusEncoder {
+    pub fn new(bitrate_bps: i32) -> Result<Self> {
+        let mut enc = OpusEncoder::new(
+            MIC_SAMPLE_RATE as i32,
+            MIC_CHANNELS,
+            Application::RestrictedLowDelay,
+        )
+        .map_err(|e| anyhow!("OpusEncoder::new(mic): {e:?}"))?;
+        enc.bitrate_bps = bitrate_bps;
+        Ok(Self {
+            enc,
+            pending: Vec::with_capacity(MIC_FRAME_SAMPLES * 8),
+            pkt_buf: vec![0u8; MAX_PACKET_BYTES],
+        })
+    }
+
+    /// Accumulate mono 48 kHz `f32` PCM and emit 5 ms (240-sample) Opus packets.
+    pub fn push_and_encode<F>(&mut self, mono_f32: &[f32], mut on_packet: F) -> Result<usize>
+    where
+        F: FnMut(&[u8]),
+    {
+        self.pending.extend_from_slice(mono_f32);
+        let mut emitted = 0usize;
+        while self.pending.len() >= MIC_FRAME_SAMPLES {
+            let chunk: Vec<f32> = self.pending.drain(..MIC_FRAME_SAMPLES).collect();
+            let n = self
+                .enc
+                .encode(&chunk, MIC_FRAME_SAMPLES, &mut self.pkt_buf)
+                .map_err(|e| anyhow!("Opus mic encode failed: {e:?}"))?;
+            on_packet(&self.pkt_buf[..n]);
+            emitted += 1;
+        }
+        Ok(emitted)
+    }
+}
+
+/// Low-latency 5 ms mono 48 kHz Opus decoder with PLC and stereo upmix (`[s, s]`).
+pub struct MicOpusDecoder {
+    dec: OpusDecoder,
+    last_seq: Option<u32>,
+    scratch: Vec<f32>,
+}
+
+impl MicOpusDecoder {
+    pub fn new() -> Result<Self> {
+        let dec = OpusDecoder::new(MIC_SAMPLE_RATE as i32, MIC_CHANNELS)
+            .map_err(|e| anyhow!("OpusDecoder::new(mic): {e:?}"))?;
+        Ok(Self {
+            dec,
+            last_seq: None,
+            scratch: vec![0.0f32; MAX_PACKET_SAMPLES],
+        })
+    }
+
+    pub fn decode_packet_stereo(
+        &mut self,
+        seq: u32,
+        opus_bytes: &[u8],
+        out_stereo: &mut Vec<f32>,
+    ) -> Result<usize> {
+        if let Some(prev) = self.last_seq {
+            let delta = seq.wrapping_sub(prev);
+            if delta == 0 || delta > u32::MAX / 2 {
+                return Ok(0);
+            }
+            if delta == 2 {
+                if let Ok(plc_samples) = self.dec.decode(&[], MIC_FRAME_SAMPLES, &mut self.scratch) {
+                    for &s in &self.scratch[..plc_samples] {
+                        out_stereo.push(s);
+                        out_stereo.push(s);
+                    }
+                }
+            }
+        }
+        self.last_seq = Some(seq);
+        let n = self
+            .dec
+            .decode(opus_bytes, MAX_PACKET_SAMPLES, &mut self.scratch)
+            .map_err(|e| anyhow!("Opus mic decode failed: {e:?}"))?;
+        for &s in &self.scratch[..n] {
+            out_stereo.push(s);
+            out_stereo.push(s);
+        }
+        Ok(n)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,5 +434,40 @@ mod tests {
         assert!(mute_out.iter().all(|&s| s == 0.0));
         assert_eq!(jb.underruns(), 1);
         assert!(jb.buffered_ms() < 11.0);
+    }
+
+    #[test]
+    fn mic_opus_5ms_mono_roundtrip_and_stereo_upmix() {
+        let mut enc = MicOpusEncoder::new(MIC_BITRATE_BPS).unwrap();
+        let mut dec = MicOpusDecoder::new().unwrap();
+
+        let total_frames = 4_800; // 100 ms @ 48 kHz mono
+        let mut input = Vec::with_capacity(total_frames);
+        for i in 0..total_frames {
+            let s = (2.0 * std::f32::consts::PI * 440.0 * (i as f32 / MIC_SAMPLE_RATE as f32)).sin() * 0.5;
+            input.push(s);
+        }
+
+        let mut packets = Vec::new();
+        let count = enc
+            .push_and_encode(&input, |pkt| packets.push(pkt.to_vec()))
+            .unwrap();
+        assert_eq!(count, 20);
+
+        let mut decoded_stereo = Vec::new();
+        for (idx, pkt) in packets.iter().enumerate() {
+            // Simulate single dropped packet (seq == 10) to verify PLC recovery.
+            if idx == 10 {
+                continue;
+            }
+            dec.decode_packet_stereo(idx as u32, pkt, &mut decoded_stereo)
+                .unwrap();
+        }
+        assert_eq!(decoded_stereo.len(), total_frames * CHANNELS);
+        assert!(
+            peak_dbfs(&decoded_stereo) > -12.0,
+            "expected audible mic stereo peak, got {} dBFS",
+            peak_dbfs(&decoded_stereo)
+        );
     }
 }

@@ -1,14 +1,19 @@
 //! Linux PipeWire low-latency audio output via runtime-loaded `libpipewire-0.3.so.0`.
 
+use std::cell::UnsafeCell;
 use std::ffi::{c_char, c_void, CStr};
 use std::path::PathBuf;
 use std::ptr::NonNull;
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use reach_media::audio::{
-    AudioJitterBuffer, AudioOpusDecoder, CHANNELS, FRAME_SAMPLES, SAMPLE_RATE,
+    AudioJitterBuffer, AudioOpusDecoder, MicOpusEncoder, CHANNELS, FRAME_SAMPLES,
+    MIC_BITRATE_BPS, MIC_CHANNELS, MIC_FRAME_SAMPLES, MIC_SAMPLE_RATE, SAMPLE_RATE,
 };
+use reach_proto::datagram::MicAudioHeader;
 
 #[repr(C)]
 struct ReachPwStream {
@@ -16,6 +21,7 @@ struct ReachPwStream {
 }
 
 type PwAudioCb = unsafe extern "C" fn(user_data: *mut c_void, out: *mut f32, frames: u32);
+type PwCaptureCb = unsafe extern "C" fn(user_data: *mut c_void, input: *const f32, frames: u32);
 
 unsafe extern "C" {
     fn reach_pw_probe(out_buf: *mut c_char, out_len: usize) -> i32;
@@ -24,6 +30,15 @@ unsafe extern "C" {
         channels: u32,
         quantum_frames: u32,
         cb: PwAudioCb,
+        user_data: *mut c_void,
+        err_buf: *mut c_char,
+        err_len: usize,
+    ) -> *mut ReachPwStream;
+    fn reach_pw_capture_open(
+        sample_rate: u32,
+        channels: u32,
+        quantum_frames: u32,
+        cb: PwCaptureCb,
         user_data: *mut c_void,
         err_buf: *mut c_char,
         err_len: usize,
@@ -244,5 +259,238 @@ mod tests {
         let _ = out.summary_label();
         out.push_opus(0, &[]);
         drop(out);
+    }
+}
+
+const MIC_RING_CAP: usize = 8_192;
+const MIC_RING_MASK: usize = MIC_RING_CAP - 1;
+
+struct MicPcmRing {
+    buf: Box<[UnsafeCell<f32>; MIC_RING_CAP]>,
+    read_pos: AtomicUsize,
+    write_pos: AtomicUsize,
+}
+
+unsafe impl Send for MicPcmRing {}
+unsafe impl Sync for MicPcmRing {}
+
+impl MicPcmRing {
+    fn new() -> Self {
+        let mut v = Vec::with_capacity(MIC_RING_CAP);
+        for _ in 0..MIC_RING_CAP {
+            v.push(UnsafeCell::new(0.0f32));
+        }
+        let boxed = v.into_boxed_slice();
+        let buf: Box<[UnsafeCell<f32>; MIC_RING_CAP]> = unsafe {
+            Box::from_raw(Box::into_raw(boxed) as *mut [UnsafeCell<f32>; MIC_RING_CAP])
+        };
+        Self {
+            buf,
+            read_pos: AtomicUsize::new(0),
+            write_pos: AtomicUsize::new(0),
+        }
+    }
+
+    fn push(&self, samples: &[f32]) {
+        if samples.is_empty() {
+            return;
+        }
+        let mut w = self.write_pos.load(Ordering::Relaxed);
+        let r = self.read_pos.load(Ordering::Acquire);
+        let used = w.wrapping_sub(r);
+        let free = MIC_RING_CAP.saturating_sub(used + 1);
+        let count = samples.len().min(free);
+        for &s in &samples[..count] {
+            unsafe {
+                *self.buf[w & MIC_RING_MASK].get() = s;
+            }
+            w = w.wrapping_add(1);
+        }
+        self.write_pos.store(w, Ordering::Release);
+    }
+
+    fn drain_into(&self, out: &mut Vec<f32>) {
+        out.clear();
+        let w = self.write_pos.load(Ordering::Acquire);
+        let mut r = self.read_pos.load(Ordering::Relaxed);
+        let avail = w.wrapping_sub(r);
+        if avail == 0 {
+            return;
+        }
+        out.reserve(avail);
+        for _ in 0..avail {
+            let s = unsafe { *self.buf[r & MIC_RING_MASK].get() };
+            out.push(s);
+            r = r.wrapping_add(1);
+        }
+        self.read_pos.store(r, Ordering::Release);
+    }
+
+    fn clear(&self) {
+        let w = self.write_pos.load(Ordering::Acquire);
+        self.read_pos.store(w, Ordering::Release);
+    }
+}
+
+unsafe extern "C" fn pw_capture_cb(user_data: *mut c_void, input: *const f32, frames: u32) {
+    if user_data.is_null()
+        || input.is_null()
+        || frames == 0
+        || (input as usize) % std::mem::align_of::<f32>() != 0
+    {
+        return;
+    }
+    unsafe {
+        let ring = &*(user_data as *const MicPcmRing);
+        let slice = std::slice::from_raw_parts(input, frames as usize);
+        ring.push(slice);
+    }
+}
+
+struct ActiveCaptureStream {
+    stream: NonNull<ReachPwStream>,
+    ring_ptr: *const MicPcmRing,
+}
+
+impl ActiveCaptureStream {
+    fn open(ring: &Arc<MicPcmRing>) -> Result<Self, String> {
+        let mut err = [0i8; 256];
+        let ring_ptr = Arc::into_raw(Arc::clone(ring));
+        let raw = unsafe {
+            reach_pw_capture_open(
+                MIC_SAMPLE_RATE,
+                MIC_CHANNELS as u32,
+                MIC_FRAME_SAMPLES as u32,
+                pw_capture_cb,
+                ring_ptr as *mut c_void,
+                err.as_mut_ptr().cast::<c_char>(),
+                err.len(),
+            )
+        };
+        if let Some(stream) = NonNull::new(raw) {
+            Ok(Self { stream, ring_ptr })
+        } else {
+            unsafe { drop(Arc::from_raw(ring_ptr)) };
+            let msg = unsafe { CStr::from_ptr(err.as_ptr().cast::<c_char>()) }
+                .to_string_lossy()
+                .into_owned();
+            Err(msg)
+        }
+    }
+}
+
+impl Drop for ActiveCaptureStream {
+    fn drop(&mut self) {
+        unsafe {
+            reach_pw_stream_close(self.stream.as_ptr());
+            drop(Arc::from_raw(self.ring_ptr));
+        }
+    }
+}
+
+/// On-demand Linux PipeWire 48 kHz mono microphone -> 5 ms Opus QUIC sender.
+pub struct PipeWireMicInput {
+    status: Arc<Mutex<String>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    local_stop: Arc<AtomicBool>,
+}
+
+impl PipeWireMicInput {
+    pub fn start(
+        conn: iroh::endpoint::Connection,
+        epoch: Instant,
+        enabled: Arc<AtomicBool>,
+        session_stop: Arc<AtomicBool>,
+    ) -> Self {
+        let local_stop = Arc::new(AtomicBool::new(false));
+        let status = Arc::new(Mutex::new("Mic: OFF".to_string()));
+        let status_bg = Arc::clone(&status);
+        let stop_bg = Arc::clone(&local_stop);
+
+        let thread = std::thread::Builder::new()
+            .name("reach-linux-mic-tx".into())
+            .spawn(move || {
+                let ring = Arc::new(MicPcmRing::new());
+                let mut stream: Option<ActiveCaptureStream> = None;
+                let mut encoder = match MicOpusEncoder::new(MIC_BITRATE_BPS) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        *status_bg.lock().unwrap() = format!("Mic err: {e}");
+                        return;
+                    }
+                };
+                let mut pcm = Vec::with_capacity(MIC_FRAME_SAMPLES * 8);
+                let mut dgram = Vec::with_capacity(256);
+                let mut seq = 0u32;
+
+                while !stop_bg.load(Ordering::Relaxed) && !session_stop.load(Ordering::Relaxed) {
+                    let want = enabled.load(Ordering::Acquire);
+                    if want && stream.is_none() {
+                        ring.clear();
+                        match ActiveCaptureStream::open(&ring) {
+                            Ok(s) => {
+                                tracing::info!("Linux PipeWire 48kHz mono mic capture started");
+                                *status_bg.lock().unwrap() = "Mic: ON (PipeWire 48kHz)".into();
+                                stream = Some(s);
+                            }
+                            Err(e) => {
+                                tracing::warn!("PipeWire mic open failed: {e}");
+                                *status_bg.lock().unwrap() = format!("Mic err ({e})");
+                                std::thread::sleep(Duration::from_millis(250));
+                                continue;
+                            }
+                        }
+                    } else if !want && stream.is_some() {
+                        drop(stream.take());
+                        ring.clear();
+                        *status_bg.lock().unwrap() = "Mic: OFF".into();
+                        tracing::info!("Linux PipeWire mic capture stopped");
+                    }
+
+                    if stream.is_some() {
+                        ring.drain_into(&mut pcm);
+                        if !pcm.is_empty() {
+                            let _ = encoder.push_and_encode(&pcm, |opus_pkt| {
+                                dgram.clear();
+                                MicAudioHeader {
+                                    seq,
+                                    capture_ts_us: epoch.elapsed().as_micros() as u64,
+                                }
+                                .encode(opus_pkt, &mut dgram);
+                                let _ = conn.send_datagram(Bytes::copy_from_slice(&dgram));
+                                seq = seq.wrapping_add(1);
+                            });
+                        } else {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                    } else {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                }
+                drop(stream);
+            })
+            .ok();
+
+        Self {
+            status,
+            thread,
+            local_stop,
+        }
+    }
+
+    pub fn status_label(&self) -> String {
+        self.status
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "Mic: OFF".into())
+    }
+}
+
+impl Drop for PipeWireMicInput {
+    fn drop(&mut self) {
+        self.local_stop.store(true, Ordering::Release);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
     }
 }

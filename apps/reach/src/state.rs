@@ -111,6 +111,14 @@ impl NetSimPreset {
     }
 }
 
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioRenderDeviceEntry {
+    pub id: String,
+    pub name: String,
+    pub is_virtual_cable: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct HostSettings {
     pub target_device: String,
@@ -126,6 +134,8 @@ pub struct HostSettings {
     pub enable_audio: bool,
     pub allow_clipboard: bool,
     pub enable_gamepads: bool,
+    pub allow_client_mic: bool,
+    pub virtual_mic_device_id: String,
 }
 
 impl Default for HostSettings {
@@ -144,6 +154,8 @@ impl Default for HostSettings {
             enable_audio: true,
             allow_clipboard: true,
             enable_gamepads: true,
+            allow_client_mic: true,
+            virtual_mic_device_id: String::new(),
         }
     }
 }
@@ -221,6 +233,11 @@ pub struct SharedState {
     pub vigem_available: bool,
     pub vigem_status: String,
     pub host_gamepad_count: u8,
+
+    pub virtual_mic_available: bool,
+    pub virtual_mic_status: String,
+    pub audio_render_devices: Vec<AudioRenderDeviceEntry>,
+    pub host_mic_stats: String,
 
     pub service_running: bool,
     pub service_status: String,

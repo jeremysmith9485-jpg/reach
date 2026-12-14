@@ -168,6 +168,9 @@ pub struct SessionSnapshot {
     pub text_input_focus_seq: u32,
     pub active_gamepads: u32,
     pub gamepad_backend: String,
+    pub mic_enabled: bool,
+    pub mic_active: bool,
+    pub mic_status: String,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -214,6 +217,9 @@ impl Default for SessionSnapshot {
             text_input_focus_seq: 0,
             active_gamepads: 0,
             gamepad_backend: String::new(),
+            mic_enabled: false,
+            mic_active: false,
+            mic_status: String::new(),
         }
     }
 }
@@ -402,6 +408,7 @@ impl VideoFrameQueue {
 
 struct ActiveSession {
     ctrl_tx: tokio::sync::mpsc::UnboundedSender<ClientMsg>,
+    mic_tx: tokio::sync::mpsc::UnboundedSender<bool>,
     file_tx: tokio::sync::mpsc::UnboundedSender<(PathBuf, reach_files::FileTransferPurpose)>,
     clip_tx: tokio::sync::mpsc::UnboundedSender<(
         [u8; 32],
@@ -1099,6 +1106,7 @@ pub fn start_session(
     let rumble_queue = Arc::new(Mutex::new(VecDeque::with_capacity(32)));
     let connected_pads = Arc::new(Mutex::new([false; 4]));
     let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<ClientMsg>();
+    let (mic_tx, mut mic_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
     let (file_tx, mut file_rx) =
         tokio::sync::mpsc::unbounded_channel::<(PathBuf, reach_files::FileTransferPurpose)>();
     let (clip_tx, mut clip_rx) = tokio::sync::mpsc::unbounded_channel::<(
@@ -1113,6 +1121,7 @@ pub fn start_session(
             .map_err(|_| core_err("session slot lock poisoned"))?;
         *slot = Some(ActiveSession {
             ctrl_tx: ctrl_tx.clone(),
+            mic_tx,
             file_tx,
             clip_tx,
             stop: stop.clone(),
@@ -1149,6 +1158,7 @@ pub fn start_session(
             stop_bg.clone(),
             ctrl_bg,
             &mut ctrl_rx,
+            &mut mic_rx,
             &mut file_rx,
             &mut clip_rx,
             file_mgr,
@@ -1185,6 +1195,7 @@ async fn run_android_session(
     stop: Arc<AtomicBool>,
     ctrl_tx: tokio::sync::mpsc::UnboundedSender<ClientMsg>,
     ctrl_rx: &mut tokio::sync::mpsc::UnboundedReceiver<ClientMsg>,
+    mic_rx: &mut tokio::sync::mpsc::UnboundedReceiver<bool>,
     file_rx: &mut tokio::sync::mpsc::UnboundedReceiver<(PathBuf, reach_files::FileTransferPurpose)>,
     clip_rx: &mut tokio::sync::mpsc::UnboundedReceiver<(
         [u8; 32],
@@ -1254,6 +1265,7 @@ async fn run_android_session(
     let mut saw_prestart_video = false;
     let mut last_kf_request = Instant::now() - Duration::from_secs(5);
     let mut audio_out = aaudio::AAudioOutput::new(settings.audio_enabled, audio_muted);
+    let mut mic_in: Option<aaudio::AAudioMicInput> = None;
 
     let mut ping_tick = tokio::time::interval(Duration::from_secs(1));
     let mut stats_tick = tokio::time::interval(Duration::from_secs(1));
@@ -1324,6 +1336,48 @@ async fn run_android_session(
                         if send_stream.write_all(&wire).await.is_err() {
                             break;
                         }
+                    }
+                }
+            }
+            Some(enable_mic) = mic_rx.recv() => {
+                if enable_mic {
+                    if mic_in.is_none() {
+                        match aaudio::AAudioMicInput::start(conn.clone(), epoch, stop.clone()) {
+                            Ok(started) => {
+                                let lbl = started.mode_label.clone();
+                                mic_in = Some(started);
+                                if let Ok(mut g) = snapshot.lock() {
+                                    g.mic_enabled = true;
+                                    g.mic_status = lbl;
+                                }
+                                let _ = ctrl_tx.send(ClientMsg::MicEnable {
+                                    enabled: true,
+                                    sample_rate: aaudio::MIC_SAMPLE_RATE,
+                                    channels: 1,
+                                });
+                            }
+                            Err(e) => {
+                                tracing::warn!("AAudio mic capture start failed: {e}");
+                                mic_in = None;
+                                if let Ok(mut g) = snapshot.lock() {
+                                    g.mic_enabled = false;
+                                    g.mic_active = false;
+                                    g.mic_status = format!("Mic err: {e}");
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    drop(mic_in.take());
+                    let _ = ctrl_tx.send(ClientMsg::MicEnable {
+                        enabled: false,
+                        sample_rate: aaudio::MIC_SAMPLE_RATE,
+                        channels: 1,
+                    });
+                    if let Ok(mut g) = snapshot.lock() {
+                        g.mic_enabled = false;
+                        g.mic_active = false;
+                        g.mic_status = "Mic off".into();
                     }
                 }
             }
@@ -1457,6 +1511,16 @@ async fn run_android_session(
                                         g.gamepad_backend = backend;
                                     }
                                 }
+                                HostMsg::MicStatus {
+                                    active,
+                                    device_name,
+                                    message,
+                                } => {
+                                    if let Ok(mut g) = snapshot.lock() {
+                                        g.mic_active = active;
+                                        g.mic_status = if active { device_name } else { message };
+                                    }
+                                }
                                 _ => {}
                             }
                         }
@@ -1557,6 +1621,7 @@ async fn run_android_session(
     }
     file_accept_task.abort();
     video_queue.close();
+    drop(mic_in);
     drop(audio_out);
     ep.close().await;
     Ok(())
@@ -1861,6 +1926,21 @@ pub fn set_audio_muted(muted: bool) -> bool {
                 snap.audio_muted = muted;
             }
             return muted;
+        }
+    }
+    false
+}
+
+#[uniffi::export]
+pub fn set_mic_enabled(enabled: bool) -> bool {
+    if let Ok(slot) = session_slot().lock() {
+        if let Some(active) = slot.as_ref() {
+            if active.mic_tx.send(enabled).is_ok() {
+                if let Ok(mut snap) = active.snapshot.lock() {
+                    snap.mic_enabled = enabled;
+                }
+                return enabled;
+            }
         }
     }
     false

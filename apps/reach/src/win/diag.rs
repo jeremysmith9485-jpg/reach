@@ -50,6 +50,13 @@ pub fn refresh_system_sections(shared: &SharedHandle) {
         ),
     );
     reach_log::set_section("Windows Audio (WASAPI)", crate::win::audio::probe_endpoint());
+    let pref_mic_id = shared
+        .lock()
+        .ok()
+        .map(|g| g.host_settings.virtual_mic_device_id.clone())
+        .unwrap_or_default();
+    let vmic_probe = crate::win::mic::probe_virtual_mic(&pref_mic_id);
+    reach_log::set_section("Windows Virtual Microphone", &vmic_probe.summary);
     let vigem_probe = crate::win::gamepad::probe_vigem();
     reach_log::set_section("Windows Virtual Gamepad (ViGEmBus)", &vigem_probe.summary);
     reach_log::set_section(
@@ -76,6 +83,17 @@ pub fn refresh_system_sections(shared: &SharedHandle) {
         g.vdd_pipe_ok = pipe_ok;
         g.vigem_available = vigem_probe.available;
         g.vigem_status = vigem_probe.summary;
+        g.virtual_mic_available = vmic_probe.available;
+        g.virtual_mic_status = vmic_probe.summary;
+        g.audio_render_devices = vmic_probe
+            .devices
+            .into_iter()
+            .map(|d| crate::state::AudioRenderDeviceEntry {
+                id: d.id,
+                name: d.name,
+                is_virtual_cable: d.is_virtual_cable,
+            })
+            .collect();
         g.service_running = svc_running;
         g.service_status = svc_status;
         g.service_ticket = svc_ticket;
@@ -1992,6 +2010,205 @@ fn run_gamepad_pipeline_diag() -> Result<String> {
          - Local QUIC E2E: GamepadConnect -> {reports_seen} monotonic datagrams (stale rejected) -> {rumbles_rx} HostMsg::GamepadRumble -> Disconnect\n\
          - {}",
         vigem_probe.summary
+    ))
+}
+
+pub fn spawn_mic_pipeline_test(shared: SharedHandle, ctx: egui::Context) {
+    spawn_diag_task(
+        shared.clone(),
+        ctx,
+        "Client Mic -> Host Virtual Mic Pipeline Test (4s)",
+        move || {
+            let summary = run_mic_pipeline_diag(&shared)?;
+            reach_log::set_section("Virtual Microphone Pipeline Test", &summary);
+            refresh_system_sections(&shared);
+            Ok(summary)
+        },
+    );
+}
+
+fn run_mic_pipeline_diag(shared: &SharedHandle) -> Result<String> {
+    use anyhow::Context;
+    use bytes::Bytes;
+    use iroh::{Endpoint, EndpointAddr, RelayMode, TransportAddr};
+    use reach_media::audio::{MicOpusEncoder, MIC_BITRATE_BPS, MIC_SAMPLE_RATE};
+    use reach_proto::control::{encode_frame, ClientMsg, FrameDecoder, HostMsg};
+    use reach_proto::datagram::{self, DatagramKind, MicAudioHeader};
+    use std::sync::{Arc, Mutex};
+
+    let pref_id = shared
+        .lock()
+        .ok()
+        .map(|g| g.host_settings.virtual_mic_device_id.clone())
+        .unwrap_or_default();
+    let vmic_probe = crate::win::mic::probe_virtual_mic(&pref_id);
+    let mock_sink = Arc::new(crate::win::mic::MockVirtualMicSink::new());
+    let router = Arc::new(Mutex::new(Option::<crate::win::mic::HostMicRouter>::None));
+    let rt = tokio::runtime::Runtime::new()?;
+
+    let (pkts_sent, frames_rx, peak) = rt.block_on(async {
+        const ALPN: &[u8] = b"reach-mic-diag/1";
+        let ep_host = Endpoint::builder(iroh::endpoint::presets::N0)
+            .relay_mode(RelayMode::Disabled)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .context("bind diag host endpoint")?;
+        let ep_cli = Endpoint::builder(iroh::endpoint::presets::N0)
+            .relay_mode(RelayMode::Disabled)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .context("bind diag client endpoint")?;
+
+        let addr = EndpointAddr::from_parts(
+            ep_host.id(),
+            ep_host.addr().ip_addrs().copied().map(TransportAddr::Ip),
+        );
+        let (host_conn, cli_conn) = tokio::join!(
+            async { ep_host.accept().await.unwrap().await.unwrap() },
+            async { ep_cli.connect(addr, ALPN).await.unwrap() }
+        );
+        let ((mut h_tx, mut h_rx), (mut c_tx, mut c_rx)) =
+            tokio::try_join!(host_conn.accept_bi(), cli_conn.open_bi())?;
+
+        let router_srv = Arc::clone(&router);
+        let mock_srv = Arc::clone(&mock_sink);
+        let host_conn_srv = host_conn.clone();
+        let host_task = tokio::spawn(async move {
+            let mut dec = FrameDecoder::new();
+            let mut buf = [0u8; 4096];
+            let mut wire = Vec::new();
+            loop {
+                tokio::select! {
+                    r = h_rx.read(&mut buf) => {
+                        match r {
+                            Ok(Some(n)) => {
+                                dec.push(&buf[..n]);
+                                while let Ok(Some(msg)) = dec.next::<ClientMsg>() {
+                                    if let ClientMsg::MicEnable { enabled, .. } = msg {
+                                        if enabled {
+                                            let r = crate::win::mic::HostMicRouter::new(mock_srv.clone()).ok();
+                                            let ok = r.is_some();
+                                            *router_srv.lock().unwrap() = r;
+                                            wire.clear();
+                                            let _ = encode_frame(&HostMsg::MicStatus {
+                                                active: ok,
+                                                device_name: crate::win::mic::VirtualMicSink::device_name(&*mock_srv).to_string(),
+                                                message: "Active".into(),
+                                            }, &mut wire);
+                                            let _ = h_tx.write_all(&wire).await;
+                                        } else {
+                                            *router_srv.lock().unwrap() = None;
+                                            wire.clear();
+                                            let _ = encode_frame(&HostMsg::MicStatus {
+                                                active: false,
+                                                device_name: String::new(),
+                                                message: "Off".into(),
+                                            }, &mut wire);
+                                            let _ = h_tx.write_all(&wire).await;
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                    d = host_conn_srv.read_datagram() => {
+                        let Ok(d) = d else { break };
+                        if matches!(datagram::kind_of(&d), Ok(DatagramKind::MicAudio)) {
+                            if let Ok((hdr, opus_bytes)) = MicAudioHeader::decode(&d) {
+                                if let Some(rt_guard) = router_srv.lock().unwrap().as_mut() {
+                                    rt_guard.on_datagram(hdr.seq, opus_bytes);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut wire = Vec::new();
+        encode_frame(
+            &ClientMsg::MicEnable {
+                enabled: true,
+                sample_rate: MIC_SAMPLE_RATE,
+                channels: 1,
+            },
+            &mut wire,
+        )?;
+        c_tx.write_all(&wire).await?;
+
+        let mut cdec = FrameDecoder::new();
+        let mut cbuf = [0u8; 4096];
+        let mut got_active = false;
+        while !got_active {
+            let Some(n) = c_rx.read(&mut cbuf).await? else { break };
+            cdec.push(&cbuf[..n]);
+            while let Some(m) = cdec.next::<HostMsg>()? {
+                if let HostMsg::MicStatus { active: true, .. } = m {
+                    got_active = true;
+                }
+            }
+        }
+        anyhow::ensure!(got_active, "missing HostMsg::MicStatus active=true");
+
+        let mut enc = MicOpusEncoder::new(MIC_BITRATE_BPS)?;
+        let mono: Vec<f32> = (0..9600)
+            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * (i as f32 / MIC_SAMPLE_RATE as f32)).sin() * 0.45)
+            .collect();
+        let mut packets = Vec::new();
+        enc.push_and_encode(&mono, |pkt| packets.push(pkt.to_vec()))?;
+
+        let mut dg = Vec::with_capacity(256);
+        let mut sent = 0u64;
+        for (idx, pkt) in packets.iter().enumerate() {
+            // Simulate a dropped packet at seq == 10 to exercise PLC.
+            if idx == 10 {
+                continue;
+            }
+            dg.clear();
+            MicAudioHeader {
+                seq: idx as u32,
+                capture_ts_us: (idx as u64) * 5_000,
+            }
+            .encode(pkt, &mut dg);
+            cli_conn.send_datagram(Bytes::copy_from_slice(&dg))?;
+            sent += 1;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let frames = mock_sink.frames_received();
+        let peak = mock_sink.peak_dbfs();
+        anyhow::ensure!(frames >= 7_000, "too few mic frames received: {frames}");
+        anyhow::ensure!(peak > -12.0, "expected audible mic peak, got {peak:.1} dBFS");
+
+        wire.clear();
+        encode_frame(
+            &ClientMsg::MicEnable {
+                enabled: false,
+                sample_rate: MIC_SAMPLE_RATE,
+                channels: 1,
+            },
+            &mut wire,
+        )?;
+        c_tx.write_all(&wire).await?;
+        let _ = tokio::time::timeout(Duration::from_secs(2), host_task).await;
+
+        cli_conn.close(0u32.into(), b"done");
+        host_conn.close(0u32.into(), b"done");
+        ep_cli.close().await;
+        ep_host.close().await;
+        anyhow::Ok((sent, frames, peak))
+    })?;
+
+    Ok(format!(
+        "Virtual Microphone Pipeline: PASS\n\
+         - Local QUIC E2E: MicEnable -> {pkts_sent}x 5ms mono Opus datagrams (1 drop PLC) -> {frames_rx} stereo frames @ peak {peak:.1} dBFS\n\
+         - {}",
+        vmic_probe.summary
     ))
 }
 

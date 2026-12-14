@@ -520,6 +520,9 @@ impl ReachApp {
                     if !snap.host_audio_stats.is_empty() {
                         ui.monospace(&snap.host_audio_stats);
                     }
+                    if !snap.host_mic_stats.is_empty() {
+                        ui.monospace(&snap.host_mic_stats);
+                    }
                     if snap.host_gamepad_count > 0 {
                         ui.colored_label(
                             egui::Color32::from_rgb(120, 215, 255),
@@ -695,6 +698,33 @@ impl ReachApp {
                 ui.checkbox(&mut s.solo_virtual_display, "Solo Virtual Display while streaming (turns off physical screens)");
                 ui.checkbox(&mut s.allow_clipboard, "Sync clipboard (text & images) with connected client");
                 ui.checkbox(&mut s.enable_gamepads, "Forward gamepads to virtual Xbox 360 controllers (ViGEmBus + rumble)");
+                ui.checkbox(&mut s.allow_client_mic, "Allow client microphone forwarding -> Virtual Mic (5ms Opus)");
+                let cur_mic_label = if s.virtual_mic_device_id.is_empty() {
+                    "Auto-detect Virtual Audio Cable (VB-CABLE / VoiceMeeter)".to_string()
+                } else {
+                    snap.audio_render_devices
+                        .iter()
+                        .find(|d| d.id == s.virtual_mic_device_id)
+                        .map(|d| d.name.clone())
+                        .unwrap_or_else(|| "Selected Device (missing)".to_string())
+                };
+                egui::ComboBox::from_label("Virtual Mic Output Device")
+                    .selected_text(cur_mic_label)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut s.virtual_mic_device_id,
+                            String::new(),
+                            "Auto-detect Virtual Audio Cable (VB-CABLE / VoiceMeeter)",
+                        );
+                        for d in &snap.audio_render_devices {
+                            let lbl = if d.is_virtual_cable {
+                                format!("★ {} [Virtual Cable]", d.name)
+                            } else {
+                                d.name.clone()
+                            };
+                            ui.selectable_value(&mut s.virtual_mic_device_id, d.id.clone(), lbl);
+                        }
+                    });
             });
 
             ui.add_space(6.0);
@@ -710,6 +740,18 @@ impl ReachApp {
                     snap.vigem_status.as_str()
                 };
                 ui.colored_label(col, format!("🎮 {txt}"));
+
+                let mcol = if snap.virtual_mic_available {
+                    egui::Color32::from_rgb(70, 210, 115)
+                } else {
+                    egui::Color32::from_rgb(245, 180, 65)
+                };
+                let mtxt = if snap.virtual_mic_status.is_empty() {
+                    "Virtual Mic Sink: Checking..."
+                } else {
+                    snap.virtual_mic_status.as_str()
+                };
+                ui.colored_label(mcol, format!("🎙 {mtxt}"));
             });
 
             ui.add_space(8.0);
@@ -1205,7 +1247,7 @@ impl ReachApp {
         #[cfg(target_os = "linux")]
         {
             ui.add_space(6.0);
-            ui.weak("In-stream shortcuts: Ctrl+Alt+S = stats overlay | Ctrl+Alt+P = Low-Lat/Smooth | Ctrl+Alt+Z = unlock mouse | Ctrl+Alt+M = cycle mouse mode | Ctrl+Alt+K = Super-key | Ctrl+Alt+R = resize");
+            ui.weak("In-stream shortcuts: Ctrl+Alt+S = stats overlay | Ctrl+Alt+P = Low-Lat/Smooth | Ctrl+Alt+Z = unlock mouse | Ctrl+Alt+M = cycle mouse mode | Ctrl+Alt+K = Super-key | Ctrl+Alt+R = resize | Ctrl+Alt+A = mute | Ctrl+Alt+V = mic");
         }
     }
 
@@ -1230,6 +1272,11 @@ impl ReachApp {
                     "Virtual Gamepad Driver (ViGEmBus): {}",
                     if snap.vigem_available { "Installed & Ready" } else { "Not Installed (needed on Host for controller forwarding)" }
                 ));
+                ui.label(if snap.virtual_mic_status.is_empty() {
+                    "Virtual Mic Sink: Checking..."
+                } else {
+                    snap.virtual_mic_status.as_str()
+                });
                 ui.add_space(4.0);
                 let busy = snap.busy_task.is_some();
 
@@ -1312,6 +1359,10 @@ impl ReachApp {
 
                     if ui.add_enabled(!busy, egui::Button::new("15. Test Virtual Gamepad & Rumble Pipeline (4s)")).clicked() {
                         crate::win::diag::spawn_gamepad_pipeline_test(self.shared.clone(), ctx.clone());
+                    }
+
+                    if ui.add_enabled(!busy, egui::Button::new("16. Test Client Mic -> Host Virtual Mic Pipeline (4s)")).clicked() {
+                        crate::win::diag::spawn_mic_pipeline_test(self.shared.clone(), ctx.clone());
                     }
                 });
             });

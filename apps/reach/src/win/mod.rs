@@ -9,6 +9,7 @@ pub mod gamepad;
 pub mod gpu_priority;
 pub mod host;
 pub mod input;
+pub mod mic;
 pub mod service;
 pub mod test_card;
 pub mod vdd;

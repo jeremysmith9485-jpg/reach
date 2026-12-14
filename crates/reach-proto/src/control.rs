@@ -118,6 +118,8 @@ pub enum ClientMsg {
     GamepadConnect { pad_id: u8, name: String },
     /// Client unplugged or released a physical controller (`pad_id` in `0..4`).
     GamepadDisconnect { pad_id: u8 },
+    /// Enable or disable client microphone capture -> host virtual microphone.
+    MicEnable { enabled: bool, sample_rate: u32, channels: u8 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,6 +157,8 @@ pub enum HostMsg {
     GamepadRumble { pad_id: u8, large_motor: u8, small_motor: u8 },
     /// Host acknowledgement of virtual controller plug/unplug and backend name.
     GamepadStatus { pad_id: u8, connected: bool, backend: String },
+    /// Host status of the virtual microphone output sink.
+    MicStatus { active: bool, device_name: String, message: String },
 }
 
 #[derive(Debug)]
@@ -430,5 +434,30 @@ mod tests {
             hout.push(m);
         }
         assert_eq!(hout, hmsgs);
+    }
+
+    #[test]
+    fn mic_control_messages_roundtrip() {
+        let cmsg = ClientMsg::MicEnable {
+            enabled: true,
+            sample_rate: 48_000,
+            channels: 1,
+        };
+        let mut wire = Vec::new();
+        encode_frame(&cmsg, &mut wire).unwrap();
+        let mut dec = FrameDecoder::new();
+        dec.push(&wire);
+        assert_eq!(dec.next::<ClientMsg>().unwrap(), Some(cmsg));
+
+        let hmsg = HostMsg::MicStatus {
+            active: true,
+            device_name: "CABLE Input (VB-Audio Virtual Cable)".into(),
+            message: "Virtual Mic active".into(),
+        };
+        wire.clear();
+        encode_frame(&hmsg, &mut wire).unwrap();
+        let mut hdec = FrameDecoder::new();
+        hdec.push(&wire);
+        assert_eq!(hdec.next::<HostMsg>().unwrap(), Some(hmsg));
     }
 }
