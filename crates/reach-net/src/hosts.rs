@@ -81,6 +81,10 @@ impl PresentationMode {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PerHostSettings {
     pub codec: CodecPref,
@@ -88,6 +92,8 @@ pub struct PerHostSettings {
     pub presentation: PresentationMode,
     pub audio_enabled: bool,
     pub live_resize: bool,
+    #[serde(default = "default_true")]
+    pub allow_files: bool,
 }
 
 impl Default for PerHostSettings {
@@ -98,6 +104,7 @@ impl Default for PerHostSettings {
             presentation: PresentationMode::LowestLatency,
             audio_enabled: true,
             live_resize: true,
+            allow_files: true,
         }
     }
 }
@@ -309,6 +316,7 @@ mod tests {
             presentation: PresentationMode::Smooth,
             audio_enabled: false,
             live_resize: false,
+            allow_files: false,
         };
         assert!(store.update_settings("host_1", custom.clone()).unwrap());
 

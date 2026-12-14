@@ -888,6 +888,22 @@ async fn handle_session(
         (settings.bitrate_mbps as u64 * 1_000_000).max(3_000_000),
     ));
     let client_live_resize = Arc::new(AtomicBool::new(settings.live_resize_virtual));
+    let file_bridge = shared
+        .lock()
+        .ok()
+        .and_then(|g| g.file_mgr.clone())
+        .map(|mgr| {
+            let (tx, bridge) = crate::net_cfg::FileSessionBridge::start(
+                mgr,
+                conn.clone(),
+                sess_stop.clone(),
+                egui_ctx.clone(),
+            );
+            if let Ok(mut g) = shared.lock() {
+                g.host_file_tx = Some(tx);
+            }
+            bridge
+        });
 
     // Spawn datagram reader task (mouse abs/rel).
     let dgram_task = {
@@ -1094,7 +1110,11 @@ async fn handle_session(
     ctrl_task.abort();
     let _ = tokio::time::timeout(Duration::from_millis(350), writer_task).await;
     conn.close(0u32.into(), b"session ended");
+    if let Some(fb) = file_bridge {
+        fb.stop();
+    }
     if let Ok(mut g) = shared.lock() {
+        g.host_file_tx = None;
         g.host_resize_frozen = false;
         g.host_fullscreen_app = None;
         g.host_audio_stats.clear();

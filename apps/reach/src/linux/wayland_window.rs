@@ -541,6 +541,24 @@ async fn run_net_client(
     let conn = ep.connect(target, reach_proto::ALPN).await.context("connect to host")?;
     let _ = to_wl.send(NetToWayland::Status(format!("Connected to {}", ticket.host_name)));
 
+    let file_bridge = shared
+        .lock()
+        .ok()
+        .and_then(|g| g.file_mgr.clone())
+        .map(|mgr| {
+            mgr.set_allow_incoming(prefs.allow_files);
+            let (tx, bridge) = crate::net_cfg::FileSessionBridge::start(
+                mgr,
+                conn.clone(),
+                stop.clone(),
+                Some(egui_ctx.clone()),
+            );
+            if let Ok(mut g) = shared.lock() {
+                g.client_file_tx = Some(tx);
+            }
+            bridge
+        });
+
     let (mut send_stream, mut recv_stream) = conn.open_bi().await.context("open_bi control")?;
 
     let hello = ClientMsg::Hello {
@@ -943,7 +961,11 @@ async fn run_net_client(
         }
     }
 
+    if let Some(fb) = file_bridge {
+        fb.stop();
+    }
     if let Ok(mut g) = shared.lock() {
+        g.client_file_tx = None;
         g.client_path = Default::default();
     }
     ep.close().await;

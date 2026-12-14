@@ -709,6 +709,23 @@ async fn run_viewer_client(
     // WASAPI speaker player (started muted in local loopback mode so there's no echo).
     let player = Arc::new(WasapiPlayer::start(mute_initial).ok());
     let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<ClientMsg>();
+    let file_bridge = shared
+        .lock()
+        .ok()
+        .and_then(|g| g.file_mgr.clone())
+        .map(|mgr| {
+            mgr.set_allow_incoming(prefs.allow_files);
+            let (tx, bridge) = crate::net_cfg::FileSessionBridge::start(
+                mgr,
+                conn.clone(),
+                stop.clone(),
+                Some(egui_ctx.clone()),
+            );
+            if let Ok(mut sg) = shared.lock() {
+                sg.client_file_tx = Some(tx);
+            }
+            bridge
+        });
 
     // Outbound UI -> net thread.
     let stop_tx = stop.clone();
@@ -1033,7 +1050,11 @@ async fn run_viewer_client(
         let _ = adec_thread.join();
     })
     .await;
+    if let Some(fb) = file_bridge {
+        fb.stop();
+    }
     if let Ok(mut sg) = shared.lock() {
+        sg.client_file_tx = None;
         sg.client_path = Default::default();
     }
     ep.close().await;

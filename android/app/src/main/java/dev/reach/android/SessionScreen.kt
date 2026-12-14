@@ -7,6 +7,8 @@ import android.media.AudioManager
 import android.os.Build
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -20,18 +22,23 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -59,18 +66,26 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import uniffi.reach_android.FileTransferInfo
 import uniffi.reach_android.SessionSnapshot
 import uniffi.reach_android.buildDiagnosticReport
+import uniffi.reach_android.cancelFileTransfer
+import uniffi.reach_android.clearFinishedFileTransfers
 import uniffi.reach_android.computeAndroidDisplayTarget
 import uniffi.reach_android.forceDisplayResize
+import uniffi.reach_android.getAllowIncomingFiles
+import uniffi.reach_android.getFileTransfers
 import uniffi.reach_android.getSessionSnapshot
 import uniffi.reach_android.requestDisplayResize
+import uniffi.reach_android.sendFileFromPath
 import uniffi.reach_android.sendKeyHid
 import uniffi.reach_android.sendReleaseAll
+import uniffi.reach_android.setAllowIncomingFiles
 import uniffi.reach_android.setAudioMuted
 import uniffi.reach_android.setMouseModePolicy
 import uniffi.reach_android.startSession
 import uniffi.reach_android.stopSession
+import java.io.File
 
 private tailrec fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this
@@ -153,6 +168,26 @@ fun SessionScreen(
     var kbOpenedByAuto by remember(ticketCode) { mutableStateOf(false) }
     var kbOpenedManually by remember(ticketCode) { mutableStateOf(false) }
     var inputViewRef by remember { mutableStateOf<ReachInputOverlayView?>(null) }
+    var showFilesPanel by remember { mutableStateOf(false) }
+    var fileTransfers by remember { mutableStateOf<List<FileTransferInfo>>(emptyList()) }
+    var allowIncomingFiles by remember { mutableStateOf(getAllowIncomingFiles()) }
+
+    val pickFileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val res = withContext(Dispatchers.IO) {
+                    LogExporter.copyUriToTempFile(context, uri).mapCatching { tmp ->
+                        sendFileFromPath(tmp.absolutePath)
+                        tmp.name
+                    }
+                }
+                res.onSuccess { name -> onExportFeedback("Sending $name...") }
+                    .onFailure { onExportFeedback("File send error: ${it.message}") }
+            }
+        }
+    }
 
     val latchedMods = remember { mutableStateMapOf<UInt, Boolean>() }
 
@@ -252,6 +287,7 @@ fun SessionScreen(
                     hasRenderedVideo = true
                 }
             }
+            fileTransfers = withContext(Dispatchers.IO) { getFileTransfers() }
             delay(250)
         }
     }
@@ -364,6 +400,18 @@ fun SessionScreen(
                     onClick = { showHud = !showHud },
                 ) {
                     Text(if (showHud) "Hide HUD" else "HUD", fontSize = 12.sp)
+                }
+                val activeTransferCount = fileTransfers.count {
+                    it.status == "hashing" || it.status == "in_progress" || it.status == "verifying"
+                }
+                OutlinedButton(
+                    contentPadding = btnPad,
+                    onClick = { showFilesPanel = !showFilesPanel },
+                ) {
+                    Text(
+                        if (activeTransferCount > 0) "Files ($activeTransferCount)" else "Files",
+                        fontSize = 12.sp,
+                    )
                 }
                 OutlinedButton(
                     contentPadding = btnPad,
@@ -545,6 +593,176 @@ fun SessionScreen(
                     }
                 }
             }
+
+            if (showFilesPanel) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Color(0xEC141A24)),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(10.dp)
+                        .widthIn(max = 420.dp)
+                        .fillMaxWidth(0.88f),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "File Transfers",
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White,
+                                fontSize = 15.sp,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Button(
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    onClick = { pickFileLauncher.launch(arrayOf("*/*")) },
+                                ) {
+                                    Text("Send File", fontSize = 12.sp)
+                                }
+                                OutlinedButton(
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                    onClick = { scope.launch(Dispatchers.IO) { clearFinishedFileTransfers() } },
+                                ) {
+                                    Text("Clear", fontSize = 12.sp)
+                                }
+                                OutlinedButton(
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                    onClick = { showFilesPanel = false },
+                                ) {
+                                    Text("Close", fontSize = 12.sp)
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("Allow incoming files", color = Color(0xFFDDE5F2), fontSize = 12.sp)
+                            Switch(
+                                checked = allowIncomingFiles,
+                                onCheckedChange = { allow ->
+                                    allowIncomingFiles = allow
+                                    scope.launch(Dispatchers.IO) { setAllowIncomingFiles(allow) }
+                                },
+                            )
+                        }
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 260.dp)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (fileTransfers.isEmpty()) {
+                                Text(
+                                    "No transfers yet. Tap 'Send File' or send from the host.",
+                                    color = Color(0xFFA0AEC0),
+                                    fontSize = 12.sp,
+                                )
+                            } else {
+                                for (t in fileTransfers) {
+                                    Surface(
+                                        color = Color(0xFF1E2634),
+                                        shape = RoundedCornerShape(8.dp),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(10.dp),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            val dirTag = if (t.direction == "send") "↑ Send" else "↓ Recv"
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                Text(
+                                                    text = "$dirTag ${t.fileName}",
+                                                    color = Color.White,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    fontSize = 12.sp,
+                                                    maxLines = 1,
+                                                    modifier = Modifier.weight(1f),
+                                                )
+                                                Text(
+                                                    text = t.status.uppercase(),
+                                                    fontSize = 10.sp,
+                                                    color = when (t.status) {
+                                                        "completed" -> Color(0xFF4CD97B)
+                                                        "failed", "cancelled" -> Color(0xFFFF7A7A)
+                                                        else -> Color(0xFF7CC8FF)
+                                                    },
+                                                )
+                                            }
+                                            val frac = when {
+                                                t.status == "completed" -> 1f
+                                                t.totalBytes == 0uL -> 0f
+                                                else -> (t.transferredBytes.toFloat() / t.totalBytes.toFloat()).coerceIn(0f, 1f)
+                                            }
+                                            LinearProgressIndicator(
+                                                progress = { frac },
+                                                modifier = Modifier.fillMaxWidth(),
+                                            )
+                                            val resumeTag = if (t.resumedBytes > 0uL) {
+                                                " (Resumed ${formatByteCount(t.resumedBytes)})"
+                                            } else {
+                                                ""
+                                            }
+                                            Text(
+                                                text = "${formatByteCount(t.transferredBytes)} / ${formatByteCount(t.totalBytes)} · ${formatSpeedCount(t.speedBps)}$resumeTag",
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 10.sp,
+                                                color = Color(0xFFC8D4E6),
+                                            )
+                                            if (t.error.isNotEmpty()) {
+                                                Text(t.error, color = Color(0xFFFF7A7A), fontSize = 11.sp)
+                                            }
+                                            val active = t.status == "hashing" || t.status == "in_progress" || t.status == "verifying"
+                                            if (active) {
+                                                OutlinedButton(
+                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                                    onClick = { scope.launch(Dispatchers.IO) { cancelFileTransfer(t.transferId) } },
+                                                ) {
+                                                    Text("Cancel", fontSize = 11.sp)
+                                                }
+                                            } else if (t.status == "completed" && t.savedPath.isNotEmpty()) {
+                                                OutlinedButton(
+                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                                    onClick = {
+                                                        scope.launch {
+                                                            val res = withContext(Dispatchers.IO) {
+                                                                LogExporter.saveFileToDownloads(
+                                                                    context,
+                                                                    File(t.savedPath),
+                                                                    t.fileName,
+                                                                )
+                                                            }
+                                                            res.onSuccess { onExportFeedback("Saved to $it") }
+                                                                .onFailure { onExportFeedback("Save failed: ${it.message}") }
+                                                        }
+                                                    },
+                                                ) {
+                                                    Text("Save to Downloads", fontSize = 11.sp)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // Docked Modifier & Quick-Keys Bar (shown automatically with soft keyboard or toggled by "Keys")
@@ -651,3 +869,16 @@ private fun KeyChip(
         )
     }
 }
+
+private fun formatByteCount(bytes: ULong): String {
+    val b = bytes.toDouble()
+    return when {
+        b >= 1024.0 * 1024.0 * 1024.0 -> "%.2f GB".format(b / (1024.0 * 1024.0 * 1024.0))
+        b >= 1024.0 * 1024.0 -> "%.2f MB".format(b / (1024.0 * 1024.0))
+        b >= 1024.0 -> "%.1f KB".format(b / 1024.0)
+        else -> "$bytes B"
+    }
+}
+
+private fun formatSpeedCount(bps: ULong): String =
+    if (bps == 0uL) "--" else "${formatByteCount(bps)}/s"

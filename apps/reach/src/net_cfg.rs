@@ -1,5 +1,10 @@
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
 use iroh::endpoint::{presets, Builder, Connection};
 use iroh::{Endpoint, RelayMode, RelayUrl, TransportAddr};
+use reach_files::FileTransferManager;
 use reach_net::relay::RelaySettingsStore;
 
 use crate::identity;
@@ -103,4 +108,43 @@ fn short_relay_host(url: &str) -> &str {
         .or_else(|| url.strip_prefix("http://"))
         .unwrap_or(url);
     rest.split('/').next().unwrap_or(rest)
+}
+
+/// Manages incoming and outbound low-priority QUIC file transfers for an active session.
+pub struct FileSessionBridge {
+    accept_task: tokio::task::JoinHandle<()>,
+    send_task: tokio::task::JoinHandle<()>,
+}
+
+impl FileSessionBridge {
+    pub fn start(
+        file_mgr: Arc<FileTransferManager>,
+        conn: Connection,
+        stop: Arc<AtomicBool>,
+        egui_ctx: Option<eframe::egui::Context>,
+    ) -> (tokio::sync::mpsc::UnboundedSender<PathBuf>, Self) {
+        let accept_task = file_mgr.spawn_accept_loop(conn.clone(), stop);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+        let send_task = tokio::spawn(async move {
+            while let Some(path) = rx.recv().await {
+                let mgr = Arc::clone(&file_mgr);
+                let c = conn.clone();
+                let ctx = egui_ctx.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = mgr.send_file(&c, path).await {
+                        tracing::warn!("file send failed: {e:#}");
+                    }
+                    if let Some(egui) = ctx {
+                        egui.request_repaint();
+                    }
+                });
+            }
+        });
+        (tx, Self { accept_task, send_task })
+    }
+
+    pub fn stop(self) {
+        self.accept_task.abort();
+        self.send_task.abort();
+    }
 }

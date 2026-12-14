@@ -118,7 +118,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Run core tests
-        run: cargo test -p reach-proto -p reach-net -p reach-log -p reach-input -p reach-media
+        run: cargo test -p reach-proto -p reach-net -p reach-log -p reach-input -p reach-media -p reach-files
 
       - name: Build release binary
         run: cargo build --release -p reach

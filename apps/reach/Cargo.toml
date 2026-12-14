@@ -13,17 +13,21 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
+blake3 = "1"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 hdrhistogram = "7"
 iroh = "1.7"
 postcard = { version = "1", features = ["alloc"] }
+reach-files = { path = "../../crates/reach-files" }
 reach-input = { path = "../../crates/reach-input" }
 reach-log = { path = "../../crates/reach-log" }
 reach-media = { path = "../../crates/reach-media" }
 reach-net = { path = "../../crates/reach-net" }
 reach-proto = { path = "../../crates/reach-proto" }
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal"] }
+serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 

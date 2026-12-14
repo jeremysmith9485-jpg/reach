@@ -207,10 +207,57 @@ impl Default for SessionSnapshot {
     }
 }
 
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FileTransferInfo {
+    pub transfer_id: u64,
+    pub direction: String,
+    pub file_name: String,
+    pub total_bytes: u64,
+    pub transferred_bytes: u64,
+    pub resumed_bytes: u64,
+    pub speed_bps: u64,
+    pub status: String,
+    pub error: String,
+    pub saved_path: String,
+    pub blake3_short: String,
+}
+
+impl From<reach_files::TransferSnapshot> for FileTransferInfo {
+    fn from(s: reach_files::TransferSnapshot) -> Self {
+        Self {
+            transfer_id: s.transfer_id,
+            direction: match s.direction {
+                reach_files::TransferDirection::Send => "send".into(),
+                reach_files::TransferDirection::Receive => "receive".into(),
+            },
+            file_name: s.file_name,
+            total_bytes: s.total_bytes,
+            transferred_bytes: s.transferred_bytes,
+            resumed_bytes: s.resumed_bytes,
+            speed_bps: s.speed_bps,
+            status: match s.status {
+                reach_files::TransferStatus::Hashing => "hashing".into(),
+                reach_files::TransferStatus::InProgress => "in_progress".into(),
+                reach_files::TransferStatus::Verifying => "verifying".into(),
+                reach_files::TransferStatus::Completed => "completed".into(),
+                reach_files::TransferStatus::Cancelled => "cancelled".into(),
+                reach_files::TransferStatus::Failed => "failed".into(),
+            },
+            error: s.error.unwrap_or_default(),
+            saved_path: s
+                .saved_path
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            blake3_short: s.blake3_short,
+        }
+    }
+}
+
 struct CoreState {
     data_dir: PathBuf,
     device_name: String,
     secret_key: SecretKey,
+    file_mgr: Arc<reach_files::FileTransferManager>,
 }
 
 struct VideoQueueInner {
@@ -323,6 +370,7 @@ impl VideoFrameQueue {
 
 struct ActiveSession {
     ctrl_tx: tokio::sync::mpsc::UnboundedSender<ClientMsg>,
+    file_tx: tokio::sync::mpsc::UnboundedSender<PathBuf>,
     stop: Arc<AtomicBool>,
     snapshot: Arc<Mutex<SessionSnapshot>>,
     live_resize: bool,
@@ -530,13 +578,20 @@ pub fn init_android_core(
         if guard.data_dir != dir {
             guard.data_dir = dir.clone();
             guard.secret_key = load_or_create_secret_key(&dir.join("secret.key"));
+            guard.file_mgr = Arc::new(reach_files::FileTransferManager::new(dir.join("inbox")));
         }
         guard.device_name = clean_name;
         return Ok(build_core_info(&guard));
     }
 
     let secret_key = load_or_create_secret_key(&dir.join("secret.key"));
-    let state = CoreState { data_dir: dir, device_name: clean_name, secret_key };
+    let file_mgr = Arc::new(reach_files::FileTransferManager::new(dir.join("inbox")));
+    let state = CoreState {
+        data_dir: dir,
+        device_name: clean_name,
+        secret_key,
+        file_mgr,
+    };
     let info = build_core_info(&state);
     let _ = CORE_STATE.set(Mutex::new(state));
     tracing::info!(
@@ -652,12 +707,17 @@ pub fn update_host_settings(
 ) -> Result<SavedHostInfo, ReachCoreError> {
     with_core_state(|state| {
         let mut store = SavedHostStore::load(state.data_dir.join("saved_hosts.json"))?;
+        let allow_files = store
+            .get(&endpoint_id)
+            .map(|h| h.settings.allow_files)
+            .unwrap_or(true);
         let settings = PerHostSettings {
             codec: str_to_codec_pref(&codec_pref),
             max_bitrate_mbps: max_bitrate_mbps.clamp(5, 120),
             presentation: str_to_presentation(&presentation_mode),
             audio_enabled,
             live_resize,
+            allow_files,
         };
         if !store.update_settings(&endpoint_id, settings)? {
             return Err(core_err(format!("saved host {} not found", short_id(&endpoint_id))));
@@ -937,9 +997,14 @@ pub fn start_session(
     stop_session();
 
     let (ticket, _pin, _is_pair) = decode_ticket_inner(&ticket_code)?;
-    let (data_dir, secret_key, relay_mode) = with_core_state(|state| {
+    let (data_dir, secret_key, relay_mode, file_mgr) = with_core_state(|state| {
         let (rm, _, _) = relay_mode_from_dir(&state.data_dir);
-        Ok((state.data_dir.clone(), state.secret_key.clone(), rm))
+        Ok((
+            state.data_dir.clone(),
+            state.secret_key.clone(),
+            rm,
+            state.file_mgr.clone(),
+        ))
     })?;
 
     let settings = SavedHostStore::load(data_dir.join("saved_hosts.json"))
@@ -990,6 +1055,7 @@ pub fn start_session(
     let conn_slot = Arc::new(Mutex::new(None));
     let input_state = Arc::new(Mutex::new(input::AndroidInputState::new()));
     let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<ClientMsg>();
+    let (file_tx, mut file_rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
 
     {
         let mut slot = session_slot()
@@ -997,6 +1063,7 @@ pub fn start_session(
             .map_err(|_| core_err("session slot lock poisoned"))?;
         *slot = Some(ActiveSession {
             ctrl_tx: ctrl_tx.clone(),
+            file_tx,
             stop: stop.clone(),
             snapshot: snapshot.clone(),
             live_resize: settings.live_resize,
@@ -1028,6 +1095,8 @@ pub fn start_session(
             stop_bg.clone(),
             ctrl_bg,
             &mut ctrl_rx,
+            &mut file_rx,
+            file_mgr,
             vq_bg,
             am_bg,
             conn_bg,
@@ -1060,6 +1129,8 @@ async fn run_android_session(
     stop: Arc<AtomicBool>,
     ctrl_tx: tokio::sync::mpsc::UnboundedSender<ClientMsg>,
     ctrl_rx: &mut tokio::sync::mpsc::UnboundedReceiver<ClientMsg>,
+    file_rx: &mut tokio::sync::mpsc::UnboundedReceiver<PathBuf>,
+    file_mgr: Arc<reach_files::FileTransferManager>,
     video_queue: Arc<VideoFrameQueue>,
     audio_muted: Arc<AtomicBool>,
     conn_slot: Arc<Mutex<Option<iroh::endpoint::Connection>>>,
@@ -1078,6 +1149,8 @@ async fn run_android_session(
     if let Ok(mut g) = conn_slot.lock() {
         *g = Some(conn.clone());
     }
+    file_mgr.set_allow_incoming(settings.allow_files);
+    let file_accept_task = file_mgr.spawn_accept_loop(conn.clone(), stop.clone());
     let (mut send_stream, mut recv_stream) = conn.open_bi().await?;
 
     let mut current_codec = codecs.first().copied().unwrap_or(Codec::H264);
@@ -1190,6 +1263,15 @@ async fn run_android_session(
                         }
                     }
                 }
+            }
+            Some(path) = file_rx.recv() => {
+                let mgr_f = Arc::clone(&file_mgr);
+                let conn_f = conn.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = mgr_f.send_file(&conn_f, path).await {
+                        tracing::warn!("Android file send failed: {e:#}");
+                    }
+                });
             }
             r = recv_stream.read(&mut ctrl_buf) => {
                 match r {
@@ -1376,6 +1458,7 @@ async fn run_android_session(
     if let Ok(mut g) = conn_slot.lock() {
         *g = None;
     }
+    file_accept_task.abort();
     video_queue.close();
     drop(audio_out);
     ep.close().await;
@@ -1647,6 +1730,65 @@ pub fn request_display_resize(
         return true;
     }
     false
+}
+
+#[uniffi::export]
+pub fn get_file_transfers() -> Vec<FileTransferInfo> {
+    with_core_state(|s| Ok(s.file_mgr.snapshots().into_iter().map(Into::into).collect()))
+        .unwrap_or_default()
+}
+
+#[uniffi::export]
+pub fn get_inbox_dir() -> String {
+    with_core_state(|s| Ok(s.file_mgr.inbox_dir().to_string_lossy().into_owned()))
+        .unwrap_or_default()
+}
+
+#[uniffi::export]
+pub fn get_allow_incoming_files() -> bool {
+    with_core_state(|s| Ok(s.file_mgr.allow_incoming())).unwrap_or(true)
+}
+
+#[uniffi::export]
+pub fn set_allow_incoming_files(allow: bool) {
+    let _ = with_core_state(|s| {
+        s.file_mgr.set_allow_incoming(allow);
+        Ok(())
+    });
+}
+
+#[uniffi::export]
+pub fn send_file_from_path(local_path: String) -> Result<(), ReachCoreError> {
+    let path = PathBuf::from(local_path.trim());
+    if !path.is_file() {
+        return Err(core_err("selected file does not exist"));
+    }
+    let Ok(slot) = session_slot().lock() else {
+        return Err(core_err("session slot lock poisoned"));
+    };
+    let Some(active) = slot.as_ref() else {
+        return Err(core_err("no active remote session"));
+    };
+    active
+        .file_tx
+        .send(path)
+        .map_err(|_| core_err("session file channel closed"))
+}
+
+#[uniffi::export]
+pub fn cancel_file_transfer(transfer_id: u64) {
+    let _ = with_core_state(|s| {
+        s.file_mgr.cancel(transfer_id);
+        Ok(())
+    });
+}
+
+#[uniffi::export]
+pub fn clear_finished_file_transfers() {
+    let _ = with_core_state(|s| {
+        s.file_mgr.clear_finished();
+        Ok(())
+    });
 }
 
 #[uniffi::export]

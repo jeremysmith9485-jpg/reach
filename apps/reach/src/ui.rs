@@ -19,6 +19,7 @@ use crate::state::SharedHandle;
 enum Tab {
     Host,
     Connect,
+    Files,
     Diagnostics,
 }
 
@@ -242,6 +243,41 @@ impl eframe::App for ReachApp {
 
         let snap = self.shared.lock().unwrap().clone();
 
+        // Handle OS drag-and-drop onto the Reach window.
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|df| df.path().to_path_buf())
+                .filter(|p| p.is_file())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            let tx_opt = snap.client_file_tx.as_ref().or(snap.host_file_tx.as_ref());
+            if let Some(tx) = tx_opt {
+                let n = dropped.len();
+                for p in dropped {
+                    let _ = tx.send(p);
+                }
+                self.clipboard_note = Some(format!("Queued {n} dropped file(s) for transfer."));
+                self.active_tab = Tab::Files;
+            } else {
+                self.clipboard_note =
+                    Some("Drop received, but no remote session is currently connected.".into());
+            }
+        }
+
+        let active_files = snap
+            .file_mgr
+            .as_ref()
+            .map(|m| m.active_count())
+            .unwrap_or(0);
+        let files_tab_label = if active_files > 0 {
+            format!("Files ({active_files})")
+        } else {
+            "Files".to_string()
+        };
+
         // Top bar: Status + Log Export Actions
         egui::Panel::top("reach_top_bar").show(ui, |ui| {
             ui.add_space(4.0);
@@ -293,10 +329,12 @@ impl eframe::App for ReachApp {
                         "Diagnostics & Driver",
                     );
                     ui.selectable_value(&mut self.active_tab, Tab::Connect, "Connect to PC");
+                    ui.selectable_value(&mut self.active_tab, Tab::Files, &files_tab_label);
                 }
                 #[cfg(not(windows))]
                 {
                     ui.selectable_value(&mut self.active_tab, Tab::Connect, "Connect to PC");
+                    ui.selectable_value(&mut self.active_tab, Tab::Files, &files_tab_label);
                     ui.selectable_value(
                         &mut self.active_tab,
                         Tab::Diagnostics,
@@ -336,6 +374,7 @@ impl eframe::App for ReachApp {
             egui::ScrollArea::vertical().show(ui, |ui| match self.active_tab {
                 Tab::Host => self.ui_host(ui, &ctx, &snap),
                 Tab::Connect => self.ui_connect(ui, &ctx, &snap),
+                Tab::Files => self.ui_files(ui, &ctx, &snap),
                 Tab::Diagnostics => self.ui_diagnostics(ui, &ctx, &snap),
             });
         });
@@ -997,6 +1036,7 @@ impl ReachApp {
                                 });
                             ui.checkbox(&mut edited.audio_enabled, "Enable host audio");
                             ui.checkbox(&mut edited.live_resize, "Live-resize host display to match window");
+                            ui.checkbox(&mut edited.allow_files, "Allow file transfers for this host");
                         });
                         if edited != prev {
                             if let Ok(mut store) =
@@ -1216,6 +1256,10 @@ impl ReachApp {
                     if ui.add_enabled(!busy, egui::Button::new("10. Test Internet Relay & Direct Path Upgrade (8s)")).clicked() {
                         crate::win::diag::spawn_relay_nat_test(self.shared.clone(), ctx.clone());
                     }
+
+                    if ui.add_enabled(!busy, egui::Button::new("11. Test File Transfer, Resume & Non-Starvation (6s)")).clicked() {
+                        crate::win::diag::spawn_file_transfer_test(self.shared.clone(), ctx.clone());
+                    }
                 });
             });
 
@@ -1285,6 +1329,144 @@ impl ReachApp {
             ui.group(|ui| {
                 ui.monospace(&snap.linux_diag_summary);
             });
+        }
+    }
+
+    fn ui_files(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, snap: &crate::state::SharedState) {
+        use reach_files::{format_bytes, format_speed, TransferDirection, TransferStatus};
+
+        ui.heading("Quick File Transfers");
+        let Some(mgr) = snap.file_mgr.clone() else {
+            ui.label("File transfer manager unavailable.");
+            return;
+        };
+
+        let send_tx = snap.client_file_tx.clone().or_else(|| snap.host_file_tx.clone());
+        let is_connected = send_tx.is_some();
+        if snap.client_file_tx.is_some() {
+            ui.colored_label(
+                egui::Color32::from_rgb(70, 200, 110),
+                "● Connected to remote host — ready to send & receive files (low-priority QUIC stream).",
+            );
+        } else if snap.host_file_tx.is_some() {
+            ui.colored_label(
+                egui::Color32::from_rgb(70, 200, 110),
+                "● Client connected — ready to send & receive files (low-priority QUIC stream).",
+            );
+        } else {
+            ui.colored_label(
+                egui::Color32::from_rgb(245, 180, 65),
+                "○ Not in an active session — connect to or host a peer to send files (you can still manage your Inbox below).",
+            );
+        }
+
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            let send_btn = egui::Button::new("  Send File...  ")
+                .fill(egui::Color32::from_rgb(45, 115, 205));
+            if ui.add_enabled(is_connected, send_btn).clicked() {
+                if let Some(tx) = send_tx.clone() {
+                    let ctx_c = ctx.clone();
+                    std::thread::spawn(move || {
+                        if let Some(paths) = rfd::FileDialog::new().pick_files() {
+                            for p in paths {
+                                let _ = tx.send(p);
+                            }
+                            ctx_c.request_repaint();
+                        }
+                    });
+                }
+            }
+
+            if ui.button("Open Inbox Folder").clicked() {
+                reach_files::open_folder(mgr.inbox_dir());
+            }
+
+            if ui.button("Clear Finished").clicked() {
+                mgr.clear_finished();
+            }
+
+            let mut allow_inc = mgr.allow_incoming();
+            if ui.checkbox(&mut allow_inc, "Allow Incoming Files").changed() {
+                mgr.set_allow_incoming(allow_inc);
+            }
+        });
+
+        ui.weak(format!(
+            "Inbox: {}  (Tip: drag & drop files anywhere onto this window while connected)",
+            mgr.inbox_dir().display()
+        ));
+        ui.add_space(8.0);
+
+        let transfers = mgr.snapshots();
+        if transfers.is_empty() {
+            ui.group(|ui| {
+                ui.weak("No file transfers yet in this session.");
+            });
+            return;
+        }
+
+        for t in transfers {
+            ui.group(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let dir_tag = match t.direction {
+                        TransferDirection::Send => "↑ Send",
+                        TransferDirection::Receive => "↓ Recv",
+                    };
+                    let status_col = match t.status {
+                        TransferStatus::Completed => egui::Color32::from_rgb(70, 210, 115),
+                        TransferStatus::Failed | TransferStatus::Cancelled => {
+                            egui::Color32::from_rgb(235, 110, 110)
+                        }
+                        _ => egui::Color32::from_rgb(120, 205, 255),
+                    };
+                    ui.strong(format!("{dir_tag}  {}", t.file_name));
+                    ui.weak(format!("[blake3:{}]", t.blake3_short));
+                    ui.colored_label(status_col, t.status.label());
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if t.status.is_active() {
+                            if ui.button("Cancel").clicked() {
+                                mgr.cancel(t.transfer_id);
+                            }
+                        } else if t.status == TransferStatus::Completed {
+                            if let Some(saved) = &t.saved_path {
+                                if ui.button("Show in Folder").clicked() {
+                                    reach_log::reveal_file(saved);
+                                }
+                            }
+                        }
+                    });
+                });
+
+                let frac = if t.status == TransferStatus::Completed {
+                    1.0
+                } else if t.total_bytes == 0 {
+                    0.0
+                } else {
+                    (t.transferred_bytes as f32 / t.total_bytes as f32).clamp(0.0, 1.0)
+                };
+                ui.add(egui::ProgressBar::new(frac).show_percentage());
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak(format!(
+                        "{} / {}  |  Speed: {}",
+                        format_bytes(t.transferred_bytes),
+                        format_bytes(t.total_bytes),
+                        format_speed(t.speed_bps)
+                    ));
+                    if t.resumed_bytes > 0 {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(130, 215, 160),
+                            format!("(Resumed {})", format_bytes(t.resumed_bytes)),
+                        );
+                    }
+                    if let Some(err) = &t.error {
+                        ui.colored_label(egui::Color32::LIGHT_RED, err);
+                    }
+                });
+            });
+            ui.add_space(4.0);
         }
     }
 }
