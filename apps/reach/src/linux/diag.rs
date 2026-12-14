@@ -156,7 +156,10 @@ pub fn run_all_probes(shared: &SharedHandle) {
     let nv_sum = nv.summary();
     reach_log::set_section("Linux NVDEC Probe", &nv_sum);
 
-    let combined = format!("{wl}\n\n{vk}\n\n{nv_sum}");
+    let pw_sum = super::pipewire_audio::probe_pipewire();
+    reach_log::set_section("Linux PipeWire Probe", &pw_sum);
+
+    let combined = format!("{wl}\n\n{vk}\n\n{nv_sum}\n\n{pw_sum}");
     if let Ok(mut g) = shared.lock() {
         g.device_id = dev_id;
         g.device_name = dev_name;

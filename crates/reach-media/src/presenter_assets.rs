@@ -196,6 +196,7 @@ pub struct StatsOverlayData {
     pub rtt_ms: f64,
     pub fec_recovered: u64,
     pub fec_lost: u64,
+    pub audio_label: String,
     pub mouse_mode_label: String,
     pub resize_frozen: bool,
 }
@@ -219,6 +220,7 @@ impl Default for StatsOverlayData {
             rtt_ms: 0.0,
             fec_recovered: 0,
             fec_lost: 0,
+            audio_label: "Off".into(),
             mouse_mode_label: "Auto".into(),
             resize_frozen: false,
         }
@@ -248,13 +250,15 @@ pub fn render_stats_overlay(d: &StatsOverlayData) -> OverlaySurface {
         "RTT {:.1}ms | FEC rec {} lost {} | Mouse: {}{}",
         d.rtt_ms, d.fec_recovered, d.fec_lost, d.mouse_mode_label, frozen_tag
     );
-    let line4 = "Ctrl+Alt: S=overlay  P=low-lat/smooth  Z=unlock  M=mouse  R=resize".to_string();
+    let line4 = format!("Audio: {}", d.audio_label);
+    let line5 = "Ctrl+Alt: S=overlay  P=low-lat/smooth  A=mute  Z=unlock  M=mouse  R=resize".to_string();
 
     let lines = [
         (&line1, [145u8, 240, 175, 255]),
         (&line2, [242u8, 246, 252, 255]),
         (&line3, [150u8, 215, 255, 255]),
-        (&line4, [175u8, 185, 200, 235]),
+        (&line4, [215u8, 232, 180, 255]),
+        (&line5, [175u8, 185, 200, 235]),
     ];
 
     let max_chars = lines.iter().map(|(s, _)| s.chars().count()).max().unwrap_or(48).max(48);
@@ -472,6 +476,7 @@ mod tests {
             rtt_ms: 1.4,
             fec_recovered: 3,
             fec_lost: 0,
+            audio_label: "PipeWire 48kHz buf=10.0ms (tgt 10ms) xrun=0".into(),
             mouse_mode_label: "Relative (LOCKED)".into(),
             resize_frozen: false,
         };

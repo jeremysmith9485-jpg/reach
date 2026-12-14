@@ -73,6 +73,7 @@ const KEY_G: u32 = 34;
 const KEY_K: u32 = 37;
 const KEY_M: u32 = 50;
 const KEY_Z: u32 = 44;
+const KEY_A: u32 = 30;
 const KEY_LEFTCTRL: u32 = 29;
 const KEY_RIGHTCTRL: u32 = 97;
 const KEY_LEFTALT: u32 = 56;
@@ -104,6 +105,7 @@ struct LinuxStreamStats {
     rtt_ms: f64,
     fec_recovered: u64,
     fec_lost: u64,
+    audio_label: String,
     path_label: String,
     is_direct: bool,
 }
@@ -262,12 +264,14 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
 
     let (to_wl_tx, to_wl_rx) = mpsc::channel::<NetToWayland>();
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let audio_muted = Arc::new(AtomicBool::new(false));
 
     let (is_live, to_net_tx, net_thread) = match mode {
         WindowMode::OfflineHyprlandTest => (false, None, None),
         WindowMode::LiveStream { ticket, prefs } => {
             let (tx, rx) = mpsc::channel::<WaylandToNet>();
             let stop_c = stop_flag.clone();
+            let muted_c = audio_muted.clone();
             let shared_c = shared.clone();
             let ctx_c = egui_ctx.clone();
             let wake_c = wake_tx.try_clone()?;
@@ -288,6 +292,7 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
                         rx,
                         wake_c,
                         stop_c,
+                        muted_c,
                         shared_c,
                         ctx_c,
                     )) {
@@ -342,6 +347,7 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         is_live,
         live_resize: want_live_resize,
         to_net: to_net_tx,
+        audio_muted,
         held_ctrl: false,
         held_alt: false,
         forward_super: false,
@@ -480,6 +486,7 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_net_client(
     ticket: ConnectionTicket,
     prefs: PerHostSettings,
@@ -487,6 +494,7 @@ async fn run_net_client(
     from_wl: mpsc::Receiver<WaylandToNet>,
     mut wake: UnixStream,
     stop: Arc<AtomicBool>,
+    audio_muted: Arc<AtomicBool>,
     shared: SharedHandle,
     egui_ctx: egui::Context,
 ) -> Result<()> {
@@ -639,6 +647,12 @@ async fn run_net_client(
         }
     });
 
+    let mut audio_out = super::pipewire_audio::PipeWireAudioOutput::open(
+        prefs.audio_enabled,
+        audio_muted,
+    );
+    let audio_label_slot = Arc::new(std::sync::Mutex::new(audio_out.summary_label()));
+
     // Video decode pipeline on dedicated thread fed by datagrams.
     let (frame_tx, frame_rx) = mpsc::channel::<(Vec<u8>, u64)>();
     let (codec_tx, codec_rx) = mpsc::channel::<(Codec, u32, u32)>();
@@ -649,6 +663,7 @@ async fn run_net_client(
     let rtt_dec = rtt_ms.clone();
     let fec_rec_dec = fec_recovered.clone();
     let fec_lost_dec = fec_lost.clone();
+    let audio_label_dec = audio_label_slot.clone();
     let ctrl_kf = ctrl_tx.clone();
     let conn_dec = conn.clone();
     let mut wake_dec = wake.try_clone()?;
@@ -750,6 +765,10 @@ async fn run_net_client(
                     let f_rec = fec_rec_dec.load(Ordering::Relaxed);
                     let f_lost = fec_lost_dec.load(Ordering::Relaxed);
                     let path = crate::net_cfg::describe_connection_path(&conn_dec);
+                    let audio_lbl = audio_label_dec
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_else(|_| "Off".into());
                     let codec_label = match active_codec {
                         Some(Codec::Av1) => "AV1",
                         Some(Codec::Hevc) => "HEVC",
@@ -757,7 +776,7 @@ async fn run_net_client(
                         None => "--",
                     };
                     let line = format!(
-                        "[{}] {dec_name} {codec_label} {}x{} | {fps} fps | dec p50 {p50:.2}ms p99 {p99:.2}ms | rtt {rtt:.1}ms | fec {f_rec}/{f_lost}",
+                        "[{}] {dec_name} {codec_label} {}x{} | {fps} fps | dec p50 {p50:.2}ms p99 {p99:.2}ms | rtt {rtt:.1}ms | fec {f_rec}/{f_lost} | {audio_lbl}",
                         path.label, last_dims.0, last_dims.1
                     );
                     reach_log::set_section("Live Client Stream", &line);
@@ -772,6 +791,7 @@ async fn run_net_client(
                         rtt_ms: rtt,
                         fec_recovered: f_rec,
                         fec_lost: f_lost,
+                        audio_label: audio_lbl,
                         path_label: path.short_badge.clone(),
                         is_direct: path.kind == crate::net_cfg::PathKind::Direct,
                     }));
@@ -799,9 +819,15 @@ async fn run_net_client(
     let mut ctrl_buf = [0u8; 8192];
     let mut reasm = Reassembler::new();
     let mut last_lost = 0u64;
+    let mut audio_stats_tick = tokio::time::interval(Duration::from_millis(500));
 
     while !stop.load(Ordering::Relaxed) {
         tokio::select! {
+            _ = audio_stats_tick.tick() => {
+                if let Ok(mut g) = audio_label_slot.lock() {
+                    *g = audio_out.summary_label();
+                }
+            }
             r = recv_stream.read(&mut ctrl_buf) => {
                 match r {
                     Ok(Some(n)) => {
@@ -854,18 +880,26 @@ async fn run_net_client(
             d = conn.read_datagram() => {
                 match d {
                     Ok(bytes) => {
-                        if datagram::kind_of(&bytes) == Ok(DatagramKind::Video) {
-                            let maybe_frame = reasm.push(&bytes);
-                            let stats = reasm.stats();
-                            fec_recovered.store(stats.frames_recovered, Ordering::Relaxed);
-                            fec_lost.store(stats.frames_lost, Ordering::Relaxed);
-                            if stats.frames_lost > last_lost {
-                                last_lost = stats.frames_lost;
-                                let _ = ctrl_tx.send(ClientMsg::RequestKeyframe);
+                        match datagram::kind_of(&bytes) {
+                            Ok(DatagramKind::Video) => {
+                                let maybe_frame = reasm.push(&bytes);
+                                let stats = reasm.stats();
+                                fec_recovered.store(stats.frames_recovered, Ordering::Relaxed);
+                                fec_lost.store(stats.frames_lost, Ordering::Relaxed);
+                                if stats.frames_lost > last_lost {
+                                    last_lost = stats.frames_lost;
+                                    let _ = ctrl_tx.send(ClientMsg::RequestKeyframe);
+                                }
+                                if let Some(frame) = maybe_frame {
+                                    let _ = frame_tx.send((frame.data, frame.capture_ts_us));
+                                }
                             }
-                            if let Some(frame) = maybe_frame {
-                                let _ = frame_tx.send((frame.data, frame.capture_ts_us));
+                            Ok(DatagramKind::Audio) if prefs.audio_enabled => {
+                                if let Ok((hdr, opus_payload)) = datagram::AudioHeader::decode(&bytes) {
+                                    audio_out.push_opus(hdr.seq, opus_payload);
+                                }
                             }
+                            _ => {}
                         }
                     }
                     Err(e) => {
@@ -940,6 +974,7 @@ struct App {
     is_live: bool,
     live_resize: bool,
     to_net: Option<mpsc::Sender<WaylandToNet>>,
+    audio_muted: Arc<AtomicBool>,
     held_ctrl: bool,
     held_alt: bool,
     forward_super: bool,
@@ -1164,6 +1199,11 @@ impl App {
             rtt_ms: self.latest_stats.rtt_ms,
             fec_recovered: self.latest_stats.fec_recovered,
             fec_lost: self.latest_stats.fec_lost,
+            audio_label: if self.latest_stats.audio_label.is_empty() {
+                "Off".into()
+            } else {
+                self.latest_stats.audio_label.clone()
+            },
             mouse_mode_label: mouse_label.into(),
             resize_frozen: self.resize_frozen,
         }
@@ -1635,6 +1675,16 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                         KEY_R => {
                             app.send_ctrl(ClientMsg::ForceResize);
                             tracing::info!("Ctrl+Alt+R: requested ForceResize");
+                            return;
+                        }
+                        KEY_A => {
+                            let next = !app.audio_muted.load(Ordering::Relaxed);
+                            app.audio_muted.store(next, Ordering::Release);
+                            app.overlay_dirty = true;
+                            tracing::info!("Ctrl+Alt+A: audio_muted={next}");
+                            if app.is_live {
+                                app.draw_live(qh);
+                            }
                             return;
                         }
                         _ => {}

@@ -1,4 +1,8 @@
-//! Pure-Rust low-latency Opus 5 ms audio encoder / decoder for Reach.
+//! Pure-Rust low-latency Opus 5 ms audio encoder / decoder & wait-free adaptive jitter buffer.
+
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
 use opus_pure::{Application, OpusDecoder, OpusEncoder, MAX_PACKET_BYTES, MAX_PACKET_SAMPLES};
@@ -8,6 +12,146 @@ pub const CHANNELS: usize = 2;
 /// 5 ms per channel at 48 kHz (`240 * 2 = 480` interleaved stereo samples).
 pub const FRAME_SAMPLES: usize = 240;
 pub const INTERLEAVED_FRAME: usize = FRAME_SAMPLES * CHANNELS;
+
+/// Ring capacity in `f32` samples (power of two: 16384 samples ≈ 170.6 ms stereo @ 48 kHz).
+const JITTER_RING_CAP: usize = 16_384;
+const JITTER_RING_MASK: usize = JITTER_RING_CAP - 1;
+const MIN_TARGET_SAMPLES: usize = INTERLEAVED_FRAME * 2; // 10 ms
+const MAX_TARGET_SAMPLES: usize = INTERLEAVED_FRAME * 5; // 25 ms
+const TRIM_HEADROOM_SAMPLES: usize = INTERLEAVED_FRAME * 4; // +20 ms over target
+const DECAY_CLEAN_SAMPLES: usize = SAMPLE_RATE as usize * CHANNELS * 10; // ~10 s clean playback
+
+/// Wait-free SPSC adaptive jitter buffer shared with real-time audio output callbacks.
+pub struct AudioJitterBuffer {
+    buf: Box<[UnsafeCell<f32>; JITTER_RING_CAP]>,
+    read_pos: AtomicUsize,
+    write_pos: AtomicUsize,
+    primed: AtomicBool,
+    muted: Arc<AtomicBool>,
+    underruns: AtomicU64,
+    target_samples: AtomicUsize,
+    clean_samples: AtomicUsize,
+}
+
+// SAFETY: `write_pos` is updated solely by the single producer (`push_samples`),
+// `read_pos` solely by the single consumer (`pull_into`), and buffer slots between
+// `[read_pos..write_pos)` are handshaken strictly via Acquire/Release atomic indices.
+unsafe impl Send for AudioJitterBuffer {}
+unsafe impl Sync for AudioJitterBuffer {}
+
+impl AudioJitterBuffer {
+    pub fn new(muted: Arc<AtomicBool>) -> Self {
+        let mut v = Vec::with_capacity(JITTER_RING_CAP);
+        for _ in 0..JITTER_RING_CAP {
+            v.push(UnsafeCell::new(0.0f32));
+        }
+        let boxed = v.into_boxed_slice();
+        // SAFETY: `v` has exact length `JITTER_RING_CAP`.
+        let buf: Box<[UnsafeCell<f32>; JITTER_RING_CAP]> = unsafe {
+            Box::from_raw(Box::into_raw(boxed) as *mut [UnsafeCell<f32>; JITTER_RING_CAP])
+        };
+        Self {
+            buf,
+            read_pos: AtomicUsize::new(0),
+            write_pos: AtomicUsize::new(0),
+            primed: AtomicBool::new(false),
+            muted,
+            underruns: AtomicU64::new(0),
+            target_samples: AtomicUsize::new(MIN_TARGET_SAMPLES),
+            clean_samples: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn push_samples(&self, samples: &[f32]) {
+        if samples.is_empty() {
+            return;
+        }
+        let mut w = self.write_pos.load(Ordering::Relaxed);
+        let r = self.read_pos.load(Ordering::Acquire);
+        let used = w.wrapping_sub(r);
+        let free = JITTER_RING_CAP.saturating_sub(used + 1);
+        let count = samples.len().min(free);
+        for &s in &samples[..count] {
+            // SAFETY: Single producer owns `[w .. w + count)`.
+            unsafe {
+                *self.buf[w & JITTER_RING_MASK].get() = s;
+            }
+            w = w.wrapping_add(1);
+        }
+        self.write_pos.store(w, Ordering::Release);
+    }
+
+    /// Pull interleaved stereo `f32` samples inside the audio callback (zero locks, zero allocations).
+    pub fn pull_into(&self, out: &mut [f32]) {
+        let w = self.write_pos.load(Ordering::Acquire);
+        let mut r = self.read_pos.load(Ordering::Relaxed);
+        let mut avail = w.wrapping_sub(r);
+        let target = self.target_samples.load(Ordering::Relaxed);
+
+        if !self.primed.load(Ordering::Relaxed) {
+            if avail < target {
+                out.fill(0.0);
+                return;
+            }
+            self.primed.store(true, Ordering::Relaxed);
+        }
+
+        if avail > target + TRIM_HEADROOM_SAMPLES {
+            let drop_n = (avail - target) & !1;
+            r = r.wrapping_add(drop_n);
+            avail = w.wrapping_sub(r);
+        }
+
+        let is_muted = self.muted.load(Ordering::Relaxed);
+        let take = avail.min(out.len());
+        if is_muted {
+            out.fill(0.0);
+        } else {
+            for (dst, idx) in out[..take].iter_mut().zip(0..take) {
+                // SAFETY: Single consumer owns `[r .. r + take)`.
+                *dst = unsafe { *self.buf[r.wrapping_add(idx) & JITTER_RING_MASK].get() };
+            }
+            if take < out.len() {
+                out[take..].fill(0.0);
+                self.underruns.fetch_add(1, Ordering::Relaxed);
+                self.primed.store(false, Ordering::Relaxed);
+                self.clean_samples.store(0, Ordering::Relaxed);
+                let next_target = (target + INTERLEAVED_FRAME).min(MAX_TARGET_SAMPLES);
+                self.target_samples.store(next_target, Ordering::Relaxed);
+            } else if target > MIN_TARGET_SAMPLES {
+                let clean = self.clean_samples.load(Ordering::Relaxed).saturating_add(take);
+                if clean >= DECAY_CLEAN_SAMPLES {
+                    self.clean_samples.store(0, Ordering::Relaxed);
+                    self.target_samples
+                        .store((target - INTERLEAVED_FRAME).max(MIN_TARGET_SAMPLES), Ordering::Relaxed);
+                } else {
+                    self.clean_samples.store(clean, Ordering::Relaxed);
+                }
+            }
+        }
+        self.read_pos.store(r.wrapping_add(take), Ordering::Release);
+    }
+
+    pub fn buffered_ms(&self) -> f64 {
+        let w = self.write_pos.load(Ordering::Acquire);
+        let r = self.read_pos.load(Ordering::Acquire);
+        let samples = w.wrapping_sub(r);
+        (samples as f64 / CHANNELS as f64) * 1000.0 / SAMPLE_RATE as f64
+    }
+
+    pub fn target_ms(&self) -> f64 {
+        let samples = self.target_samples.load(Ordering::Relaxed);
+        (samples as f64 / CHANNELS as f64) * 1000.0 / SAMPLE_RATE as f64
+    }
+
+    pub fn underruns(&self) -> u64 {
+        self.underruns.load(Ordering::Relaxed)
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.muted.load(Ordering::Relaxed)
+    }
+}
 
 /// Compute peak level in dBFS (`[-120.0, 0.0]`) for an interleaved float PCM buffer.
 pub fn peak_dbfs(samples: &[f32]) -> f32 {
@@ -141,5 +285,54 @@ mod tests {
             "expected audible decoded sine peak, got {} dBFS",
             peak_dbfs(&decoded)
         );
+    }
+
+    #[test]
+    fn jitter_buffer_primes_plays_and_trims_excess() {
+        let jb = AudioJitterBuffer::new(Arc::new(AtomicBool::new(false)));
+        jb.push_samples(&vec![0.25f32; INTERLEAVED_FRAME]); // 5 ms < 10 ms target
+        let mut out = vec![9.0f32; INTERLEAVED_FRAME];
+        jb.pull_into(&mut out);
+        assert!(out.iter().all(|&s| s == 0.0));
+        assert_eq!(jb.underruns(), 0);
+
+        jb.push_samples(&vec![0.5f32; INTERLEAVED_FRAME]); // now 10 ms buffered
+        jb.pull_into(&mut out);
+        assert!((out[0] - 0.25).abs() < 1e-6);
+        assert_eq!(jb.underruns(), 0);
+
+        // Push 40 ms (> 10 + 20 ms trim threshold) -> trims down to target (10 ms)
+        for _ in 0..8 {
+            jb.push_samples(&vec![0.75f32; INTERLEAVED_FRAME]);
+        }
+        jb.pull_into(&mut out);
+        assert!(jb.buffered_ms() <= 10.5, "buf={}ms", jb.buffered_ms());
+        assert_eq!(jb.underruns(), 0);
+    }
+
+    #[test]
+    fn jitter_buffer_adapts_target_on_underrun_and_mute_stays_silent() {
+        let muted = Arc::new(AtomicBool::new(false));
+        let jb = AudioJitterBuffer::new(muted.clone());
+        assert!((jb.target_ms() - 10.0).abs() < 0.1);
+
+        jb.push_samples(&vec![0.4f32; MIN_TARGET_SAMPLES]);
+        let mut out = vec![0.0f32; MIN_TARGET_SAMPLES];
+        jb.pull_into(&mut out); // drains completely cleanly
+        assert_eq!(jb.underruns(), 0);
+
+        // Next pull with 0 samples buffered -> underrun bumps target 10 ms -> 15 ms
+        jb.pull_into(&mut out);
+        assert_eq!(jb.underruns(), 1);
+        assert!((jb.target_ms() - 15.0).abs() < 0.1);
+
+        // Muted pulls drain buffered audio silently without underruns
+        muted.store(true, Ordering::Release);
+        jb.push_samples(&vec![0.9f32; INTERLEAVED_FRAME * 3]); // 15 ms primes again
+        let mut mute_out = vec![1.0f32; INTERLEAVED_FRAME];
+        jb.pull_into(&mut mute_out);
+        assert!(mute_out.iter().all(|&s| s == 0.0));
+        assert_eq!(jb.underruns(), 1);
+        assert!(jb.buffered_ms() < 11.0);
     }
 }
