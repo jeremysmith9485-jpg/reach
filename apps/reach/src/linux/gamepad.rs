@@ -264,9 +264,9 @@ fn open_evdev_gamepad(node: &str) -> Option<DiscoveredPad> {
 }
 
 fn list_evdev_nodes() -> Vec<String> {
-    let mut out = Vec::new();
+    let mut out: Vec<(u32, String)> = Vec::new();
     let Ok(rd) = fs::read_dir("/dev/input") else {
-        return out;
+        return Vec::new();
     };
     for ent in rd.flatten() {
         let fname = ent.file_name();
