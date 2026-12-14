@@ -878,6 +878,7 @@ async fn handle_session(
 
     let epoch = Instant::now();
     let injector = Arc::new(Mutex::new(InputInjector::default()));
+    let text_focus = Arc::new(crate::win::input::TextFocusDetector::spawn(msg_tx.clone()));
     let force_keyframe = Arc::new(AtomicBool::new(true));
     let abr_kf_reqs = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let force_resize_now = Arc::new(AtomicBool::new(false));
@@ -927,6 +928,7 @@ async fn handle_session(
     // Spawn control reader task.
     let ctrl_task = {
         let injector = injector.clone();
+        let text_focus = text_focus.clone();
         let force_keyframe = force_keyframe.clone();
         let abr_kf_reqs = abr_kf_reqs.clone();
         let force_resize_now = force_resize_now.clone();
@@ -971,7 +973,15 @@ async fn handle_session(
                             injector.lock().unwrap().inject_key(usage, down);
                         }
                         ClientMsg::Button { button, down } => {
+                            let ibeam = if !down && button == reach_proto::control::MouseButton::Left {
+                                crate::win::input::is_cursor_ibeam()
+                            } else {
+                                false
+                            };
                             injector.lock().unwrap().inject_button(button, down);
+                            if !down && button == reach_proto::control::MouseButton::Left {
+                                text_focus.notify_left_click(ibeam);
+                            }
                         }
                         ClientMsg::Scroll { dx, dy } => {
                             injector.lock().unwrap().inject_scroll(dx, dy);

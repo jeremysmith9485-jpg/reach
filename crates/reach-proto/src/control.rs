@@ -112,6 +112,8 @@ pub enum HostMsg {
     PairResult { accepted: bool, host_name: String, message: String },
     /// Reply to `ClientMsg::StatusProbe`.
     StatusReply { host_name: String, busy_with_peer: bool, paired: bool },
+    /// Host detected focus entering or leaving an editable text field (triggers mobile soft keyboard).
+    TextInputFocus { active: bool, seq: u32 },
 }
 
 #[derive(Debug)]
@@ -296,5 +298,11 @@ mod tests {
         let mut hdec = FrameDecoder::new();
         hdec.push(&wire);
         assert_eq!(hdec.next::<HostMsg>().unwrap(), Some(reply));
+
+        let text_focus = HostMsg::TextInputFocus { active: true, seq: 3 };
+        wire.clear();
+        encode_frame(&text_focus, &mut wire).unwrap();
+        hdec.push(&wire);
+        assert_eq!(hdec.next::<HostMsg>().unwrap(), Some(text_focus));
     }
 }

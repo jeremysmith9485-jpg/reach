@@ -164,6 +164,8 @@ pub struct SessionSnapshot {
     pub audio_underruns: u64,
     pub host_mouse_mode: String,
     pub mouse_mode_policy: String,
+    pub text_input_active: bool,
+    pub text_input_focus_seq: u32,
 }
 
 impl Default for SessionSnapshot {
@@ -199,6 +201,8 @@ impl Default for SessionSnapshot {
             audio_underruns: 0,
             host_mouse_mode: "absolute".into(),
             mouse_mode_policy: "auto".into(),
+            text_input_active: false,
+            text_input_focus_seq: 0,
         }
     }
 }
@@ -1240,6 +1244,12 @@ async fn run_android_session(
                                     };
                                     if let Ok(mut g) = snapshot.lock() {
                                         g.host_mouse_mode = label.into();
+                                    }
+                                }
+                                HostMsg::TextInputFocus { active, seq } => {
+                                    if let Ok(mut g) = snapshot.lock() {
+                                        g.text_input_active = active;
+                                        g.text_input_focus_seq = seq;
                                     }
                                 }
                                 HostMsg::Pong { client_ts_us, .. } => {

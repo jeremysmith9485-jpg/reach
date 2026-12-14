@@ -1,6 +1,7 @@
 package dev.reach.android
 
 import android.content.Context
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -11,6 +12,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.WindowInsets
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
@@ -123,33 +125,58 @@ class ReachInputOverlayView(context: Context) : View(context) {
     override fun onCheckIsTextEditor(): Boolean = true
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
-        outAttrs.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        outAttrs.inputType = InputType.TYPE_CLASS_TEXT or
+            InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD or
+            InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
         return object : BaseInputConnection(this, false) {
-            override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
-                val str = text?.toString().orEmpty()
-                if (str.isNotEmpty()) {
-                    if (hasLatchedModifiers() && str.length == 1 && sendAsciiKeyTap(str)) {
+            private var composingText: String = ""
+
+            private fun applyTextDelta(nextText: String, allowModifierTap: Boolean) {
+                var prefix = 0
+                val minLen = minOf(composingText.length, nextText.length)
+                while (prefix < minLen && composingText[prefix] == nextText[prefix]) {
+                    prefix++
+                }
+                val deletions = composingText.length - prefix
+                repeat(deletions) {
+                    sendKeyHid(0x2Au, true)
+                    sendKeyHid(0x2Au, false)
+                }
+                val suffix = nextText.substring(prefix)
+                if (suffix.isNotEmpty()) {
+                    if (allowModifierTap && composingText.isEmpty() && hasLatchedModifiers() && suffix.length == 1 && sendAsciiKeyTap(suffix)) {
                         onConsumeLatchedModifiers()
                     } else {
-                        sendTextInput(str)
-                        if (hasLatchedModifiers()) {
+                        sendTextInput(suffix)
+                        if (allowModifierTap && hasLatchedModifiers()) {
                             onConsumeLatchedModifiers()
                         }
                     }
                 }
+            }
+
+            override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
+                val str = text?.toString().orEmpty()
+                applyTextDelta(str, allowModifierTap = true)
+                composingText = ""
                 return true
             }
 
             override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
+                val str = text?.toString().orEmpty()
+                applyTextDelta(str, allowModifierTap = false)
+                composingText = str
                 return true
             }
 
             override fun finishComposingText(): Boolean {
+                composingText = ""
                 return true
             }
 
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+                composingText = ""
                 val count = beforeLength.coerceAtLeast(1).coerceAtMost(16)
                 repeat(count) {
                     sendKeyHid(0x2Au, true)
@@ -165,14 +192,24 @@ class ReachInputOverlayView(context: Context) : View(context) {
     }
 
     fun showSoftKeyboard() {
-        requestFocus()
-        val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-        imm?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+        post {
+            requestFocus()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                windowInsetsController?.show(WindowInsets.Type.ime())
+            }
+            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+        }
     }
 
     fun hideSoftKeyboard() {
-        val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-        imm?.hideSoftInputFromWindow(windowToken, 0)
+        post {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                windowInsetsController?.hide(WindowInsets.Type.ime())
+            }
+            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.hideSoftInputFromWindow(windowToken, 0)
+        }
     }
 
     fun syncPointerCapture() {

@@ -149,6 +149,9 @@ fun SessionScreen(
     var showKeysBar by remember { mutableStateOf(false) }
     var pointerCaptured by remember { mutableStateOf(false) }
     var hasRenderedVideo by remember(ticketCode) { mutableStateOf(false) }
+    var lastHandledTextSeq by remember(ticketCode) { mutableStateOf(0u) }
+    var kbOpenedByAuto by remember(ticketCode) { mutableStateOf(false) }
+    var kbOpenedManually by remember(ticketCode) { mutableStateOf(false) }
     var inputViewRef by remember { mutableStateOf<ReachInputOverlayView?>(null) }
 
     val latchedMods = remember { mutableStateMapOf<UInt, Boolean>() }
@@ -162,6 +165,30 @@ fun SessionScreen(
     }
 
     val imeOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+
+    LaunchedEffect(imeOpen) {
+        if (!imeOpen) {
+            kbOpenedByAuto = false
+            kbOpenedManually = false
+        }
+    }
+
+    LaunchedEffect(snapshot?.textInputFocusSeq) {
+        val snapNow = snapshot ?: return@LaunchedEffect
+        val seq = snapNow.textInputFocusSeq
+        if (seq > 0u && seq != lastHandledTextSeq) {
+            lastHandledTextSeq = seq
+            if (snapNow.textInputActive) {
+                if (!imeOpen) {
+                    kbOpenedByAuto = true
+                }
+                inputViewRef?.showSoftKeyboard()
+            } else if (kbOpenedByAuto && !kbOpenedManually) {
+                kbOpenedByAuto = false
+                inputViewRef?.hideSoftKeyboard()
+            }
+        }
+    }
 
     BackHandler {
         releaseLatchedModifiers()
@@ -309,6 +336,22 @@ fun SessionScreen(
                         else -> "Mouse:Auto"
                     }
                     Text(polLabel, fontSize = 12.sp)
+                }
+                OutlinedButton(
+                    contentPadding = btnPad,
+                    onClick = {
+                        if (imeOpen) {
+                            kbOpenedManually = false
+                            kbOpenedByAuto = false
+                            inputViewRef?.hideSoftKeyboard()
+                        } else {
+                            kbOpenedManually = true
+                            kbOpenedByAuto = false
+                            inputViewRef?.showSoftKeyboard()
+                        }
+                    },
+                ) {
+                    Text(if (imeOpen) "Hide KB" else "KB", fontSize = 12.sp)
                 }
                 OutlinedButton(
                     contentPadding = btnPad,
@@ -504,8 +547,8 @@ fun SessionScreen(
             }
         }
 
-        // Docked Modifier & Quick-Keys Bar (toggled by "Keys")
-        if (showKeysBar) {
+        // Docked Modifier & Quick-Keys Bar (shown automatically with soft keyboard or toggled by "Keys")
+        if (showKeysBar || imeOpen) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -520,8 +563,12 @@ fun SessionScreen(
                     active = imeOpen,
                     onClick = {
                         if (imeOpen) {
+                            kbOpenedManually = false
+                            kbOpenedByAuto = false
                             inputViewRef?.hideSoftKeyboard()
                         } else {
+                            kbOpenedManually = true
+                            kbOpenedByAuto = false
                             inputViewRef?.showSoftKeyboard()
                         }
                     },

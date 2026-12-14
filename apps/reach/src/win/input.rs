@@ -8,10 +8,20 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
 };
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomationValuePattern, UIA_ComboBoxControlTypeId,
+    UIA_CustomControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+    UIA_PaneControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClipCursor, GetCursorInfo, GetIconInfo, GetSystemMetrics, CURSORINFO, CURSOR_SHOWING,
-    ICONINFO, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    GetClipCursor, GetCursorInfo, GetForegroundWindow, GetGUIThreadInfo, GetIconInfo,
+    GetSystemMetrics, GetWindowThreadProcessId, LoadCursorW, CURSORINFO, CURSOR_SHOWING,
+    GUITHREADINFO, GUI_CARETBLINKING, ICONINFO, IDC_IBEAM, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
 #[derive(Default)]
@@ -579,4 +589,145 @@ unsafe fn extract_cursor_rgba(hcursor: windows::Win32::UI::WindowsAndMessaging::
     } else {
         None
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Text-field focus detection for automatic mobile soft-keyboard triggers
+// ---------------------------------------------------------------------------------------------
+
+pub fn is_cursor_ibeam() -> bool {
+    unsafe {
+        let mut ci = CURSORINFO {
+            cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetCursorInfo(&mut ci).is_err() || (ci.flags.0 & CURSOR_SHOWING.0) == 0 {
+            return false;
+        }
+        let Ok(ibeam) = LoadCursorW(None, IDC_IBEAM) else {
+            return false;
+        };
+        ci.hCursor == ibeam
+    }
+}
+
+/// Asynchronous detector that probes Win32 caret + Windows UI Automation shortly after
+/// a client left-click release so editable fields open the mobile keyboard automatically.
+pub struct TextFocusDetector {
+    tx: Option<std::sync::mpsc::SyncSender<bool>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl TextFocusDetector {
+    pub fn spawn(msg_tx: tokio::sync::mpsc::UnboundedSender<HostMsg>) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(4);
+        let thread = std::thread::Builder::new()
+            .name("reach-text-focus".into())
+            .spawn(move || {
+                let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+                let uia: Option<IUIAutomation> = unsafe {
+                    CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()
+                };
+                let mut seq: u32 = 0;
+
+                while let Ok(mut was_ibeam) = rx.recv() {
+                    // Let the target window process the click and shift focus, coalescing rapid double-clicks.
+                    std::thread::sleep(std::time::Duration::from_millis(85));
+                    while let Ok(newer) = rx.try_recv() {
+                        was_ibeam = newer;
+                    }
+
+                    let active = probe_focused_text_input(uia.as_ref(), was_ibeam);
+                    seq = seq.wrapping_add(1).max(1);
+                    let _ = msg_tx.send(HostMsg::TextInputFocus { active, seq });
+                }
+
+                drop(uia);
+                if com_ok {
+                    unsafe { CoUninitialize() };
+                }
+            })
+            .ok();
+
+        Self { tx: Some(tx), thread }
+    }
+
+    pub fn notify_left_click(&self, cursor_was_ibeam: bool) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.try_send(cursor_was_ibeam);
+        }
+    }
+}
+
+impl Drop for TextFocusDetector {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn probe_focused_text_input(uia: Option<&IUIAutomation>, cursor_was_ibeam: bool) -> bool {
+    // 1. Classic Win32 caret check (Notepad, Run dialog, Explorer, Win32 edits).
+    unsafe {
+        let fg = GetForegroundWindow();
+        if !fg.0.is_null() {
+            let tid = GetWindowThreadProcessId(fg, None);
+            if tid != 0 {
+                let mut gti = GUITHREADINFO {
+                    cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetGUIThreadInfo(tid, &mut gti).is_ok()
+                    && !gti.hwndCaret.0.is_null()
+                    && (gti.rcCaret.bottom > gti.rcCaret.top
+                        || (gti.flags.0 & GUI_CARETBLINKING.0) != 0)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // 2. UI Automation focused-element check (Chromium/Edge/Electron/UWP/WinUI/apps).
+    if let Some(uia) = uia {
+        unsafe {
+            if let Ok(elem) = uia.GetFocusedElement() {
+                if let Ok(enabled) = elem.CurrentIsEnabled() {
+                    if !enabled.as_bool() {
+                        return false;
+                    }
+                }
+                if let Ok(ctype) = elem.CurrentControlType() {
+                    let vp = elem.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok();
+                    let writable_value = vp
+                        .as_ref()
+                        .and_then(|p| p.CurrentIsReadOnly().ok())
+                        .map(|ro| !ro.as_bool());
+
+                    if ctype == UIA_EditControlTypeId {
+                        return writable_value.unwrap_or(true);
+                    }
+                    if ctype == UIA_ComboBoxControlTypeId {
+                        return writable_value.unwrap_or(false);
+                    }
+                    if ctype == UIA_DocumentControlTypeId {
+                        return writable_value.unwrap_or(false) || cursor_was_ibeam;
+                    }
+                    if ctype == UIA_PaneControlTypeId
+                        || ctype == UIA_WindowControlTypeId
+                        || ctype == UIA_CustomControlTypeId
+                    {
+                        return cursor_was_ibeam;
+                    }
+                    // Semantic non-editable UI controls (Button, ListItem, TabItem, Hyperlink, etc.).
+                    return false;
+                }
+            }
+        }
+    }
+
+    // 3. Fallback when foreground app exposes neither caret nor UIA.
+    cursor_was_ibeam
 }
