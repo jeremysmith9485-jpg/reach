@@ -7,6 +7,7 @@ use bytes::Bytes;
 use eframe::egui;
 use hdrhistogram::Histogram;
 use iroh::endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream};
+use reach_input::gamepad::{GamepadReport, GamepadSessionRouter};
 use reach_net::abr::{AbrConfig, AbrController, NetImpairment};
 use reach_net::discovery::LanBroadcaster;
 use reach_net::fec::{FrameMeta, Packetizer, PacketizerConfig};
@@ -18,7 +19,9 @@ use reach_proto::control::{
     encode_frame, ClientCaps, ClientMsg, Codec, DisplayRequest, FrameDecoder, HostMsg, MouseMode,
     MouseModePolicy,
 };
-use reach_proto::datagram::{self, DatagramKind, MouseAbs, MouseRel, VideoFlags};
+use reach_proto::datagram::{
+    self, DatagramKind, GamepadStateDatagram, MouseAbs, MouseRel, VideoFlags,
+};
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 
 use crate::identity;
@@ -878,6 +881,22 @@ async fn handle_session(
 
     let epoch = Instant::now();
     let injector = Arc::new(Mutex::new(InputInjector::default()));
+    let gamepad_router = if settings.enable_gamepads {
+        let tx_rumble = msg_tx.clone();
+        let backend = crate::win::gamepad::create_default_host_backend();
+        Some(Arc::new(Mutex::new(GamepadSessionRouter::new(
+            backend,
+            Arc::new(move |fb| {
+                let _ = tx_rumble.send(HostMsg::GamepadRumble {
+                    pad_id: fb.pad_id,
+                    large_motor: fb.large_motor,
+                    small_motor: fb.small_motor,
+                });
+            }),
+        ))))
+    } else {
+        None
+    };
     let text_focus = Arc::new(crate::win::input::TextFocusDetector::spawn(msg_tx.clone()));
     let force_keyframe = Arc::new(AtomicBool::new(true));
     let abr_kf_reqs = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -922,10 +941,11 @@ async fn handle_session(
         None => (None, None),
     };
 
-    // Spawn datagram reader task (mouse abs/rel).
+    // Spawn datagram reader task (mouse abs/rel + gamepad state).
     let dgram_task = {
         let conn = conn.clone();
         let injector = injector.clone();
+        let gamepad_dgram = gamepad_router.clone();
         let target_dev = target_device.clone();
         let sess_stop = sess_stop.clone();
         let master_stop = master_stop.clone();
@@ -952,6 +972,22 @@ async fn handle_session(
                             injector.lock().unwrap().inject_rel(&m);
                         }
                     }
+                    Ok(DatagramKind::GamepadState) => {
+                        if let Some(gp) = &gamepad_dgram {
+                            if let Ok(m) = GamepadStateDatagram::decode(&d) {
+                                let report = GamepadReport {
+                                    buttons: m.buttons,
+                                    left_trigger: m.left_trigger,
+                                    right_trigger: m.right_trigger,
+                                    thumb_lx: m.thumb_lx,
+                                    thumb_ly: m.thumb_ly,
+                                    thumb_rx: m.thumb_rx,
+                                    thumb_ry: m.thumb_ry,
+                                };
+                                let _ = gp.lock().unwrap().submit_datagram(m.pad_id, m.seq, report);
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -961,6 +997,9 @@ async fn handle_session(
     // Spawn control reader task.
     let ctrl_task = {
         let injector = injector.clone();
+        let gamepad_ctrl = gamepad_router.clone();
+        let shared_ctrl = shared.clone();
+        let ctx_ctrl = egui_ctx.clone();
         let text_focus = text_focus.clone();
         let force_keyframe = force_keyframe.clone();
         let abr_kf_reqs = abr_kf_reqs.clone();
@@ -1026,6 +1065,54 @@ async fn handle_session(
                         }
                         ClientMsg::ReleaseAll => {
                             injector.lock().unwrap().release_all();
+                            if let Some(gp) = &gamepad_ctrl {
+                                gp.lock().unwrap().neutralize_all();
+                            }
+                        }
+                        ClientMsg::GamepadConnect { pad_id, name } => {
+                            if let Some(gp) = &gamepad_ctrl {
+                                let mut router = gp.lock().unwrap();
+                                let res = router.connect(pad_id, &name);
+                                let backend = router.backend_name().to_string();
+                                let active = router.active_count();
+                                drop(router);
+                                if let Err(e) = &res {
+                                    tracing::warn!("gamepad #{pad_id} connect failed: {e}");
+                                }
+                                let _ = msg_tx.send(HostMsg::GamepadStatus {
+                                    pad_id,
+                                    connected: res.is_ok(),
+                                    backend,
+                                });
+                                if let Ok(mut g) = shared_ctrl.lock() {
+                                    g.host_gamepad_count = active;
+                                }
+                                request_repaint(ctx_ctrl.as_ref());
+                            } else {
+                                let _ = msg_tx.send(HostMsg::GamepadStatus {
+                                    pad_id,
+                                    connected: false,
+                                    backend: "Disabled on host".into(),
+                                });
+                            }
+                        }
+                        ClientMsg::GamepadDisconnect { pad_id } => {
+                            if let Some(gp) = &gamepad_ctrl {
+                                let mut router = gp.lock().unwrap();
+                                router.disconnect(pad_id);
+                                let backend = router.backend_name().to_string();
+                                let active = router.active_count();
+                                drop(router);
+                                let _ = msg_tx.send(HostMsg::GamepadStatus {
+                                    pad_id,
+                                    connected: false,
+                                    backend,
+                                });
+                                if let Ok(mut g) = shared_ctrl.lock() {
+                                    g.host_gamepad_count = active;
+                                }
+                                request_repaint(ctx_ctrl.as_ref());
+                            }
                         }
                         ClientMsg::SetMouseModePolicy(pol) => {
                             *mouse_policy.lock().unwrap() = pol;
@@ -1170,6 +1257,9 @@ async fn handle_session(
 
     sess_stop.store(true, Ordering::Relaxed);
     injector.lock().unwrap().release_all();
+    if let Some(gp) = gamepad_router {
+        gp.lock().unwrap().disconnect_all();
+    }
     let _ = tokio::task::spawn_blocking(move || {
         let _ = enc_thread.join();
         if let Some(a) = audio_thread {
@@ -1192,6 +1282,7 @@ async fn handle_session(
         g.host_resize_frozen = false;
         g.host_fullscreen_app = None;
         g.host_audio_stats.clear();
+        g.host_gamepad_count = 0;
         g.host_path = Default::default();
     }
     tracing::info!("session with {peer} closed");

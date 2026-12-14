@@ -114,6 +114,10 @@ pub enum ClientMsg {
     DragOutProbe { x_norm: u16, y_norm: u16 },
     /// Client finished or cancelled the dragged-out session.
     DragOutCancel,
+    /// Client connected/detected a physical controller (`pad_id` in `0..4`).
+    GamepadConnect { pad_id: u8, name: String },
+    /// Client unplugged or released a physical controller (`pad_id` in `0..4`).
+    GamepadDisconnect { pad_id: u8 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +151,10 @@ pub enum HostMsg {
     },
     /// Host DoDragDrop target feedback (whether the target app under pointer accepts the drop).
     DragInState { accepted: bool },
+    /// Host force-feedback rumble motors for virtual controller `pad_id`.
+    GamepadRumble { pad_id: u8, large_motor: u8, small_motor: u8 },
+    /// Host acknowledgement of virtual controller plug/unplug and backend name.
+    GamepadStatus { pad_id: u8, connected: bool, backend: String },
 }
 
 #[derive(Debug)]
@@ -375,6 +383,41 @@ mod tests {
         let hmsgs = vec![
             HostMsg::DragOutOffer { offer_id: 42, files: sample },
             HostMsg::DragInState { accepted: true },
+        ];
+        wire.clear();
+        for m in &hmsgs {
+            encode_frame(m, &mut wire).unwrap();
+        }
+        let mut hdec = FrameDecoder::new();
+        hdec.push(&wire);
+        let mut hout = Vec::new();
+        while let Some(m) = hdec.next::<HostMsg>().unwrap() {
+            hout.push(m);
+        }
+        assert_eq!(hout, hmsgs);
+    }
+
+    #[test]
+    fn gamepad_control_messages_roundtrip() {
+        let cmsgs = vec![
+            ClientMsg::GamepadConnect { pad_id: 0, name: "Xbox Wireless Controller".into() },
+            ClientMsg::GamepadDisconnect { pad_id: 0 },
+        ];
+        let mut wire = Vec::new();
+        for m in &cmsgs {
+            encode_frame(m, &mut wire).unwrap();
+        }
+        let mut dec = FrameDecoder::new();
+        dec.push(&wire);
+        let mut cout = Vec::new();
+        while let Some(m) = dec.next::<ClientMsg>().unwrap() {
+            cout.push(m);
+        }
+        assert_eq!(cout, cmsgs);
+
+        let hmsgs = vec![
+            HostMsg::GamepadStatus { pad_id: 0, connected: true, backend: "ViGEmBus".into() },
+            HostMsg::GamepadRumble { pad_id: 0, large_motor: 210, small_motor: 95 },
         ];
         wire.clear();
         for m in &hmsgs {

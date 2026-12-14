@@ -3,12 +3,13 @@
 
 use std::collections::VecDeque;
 
-use reach_proto::datagram::{MouseAbs, MouseRel};
+use reach_proto::datagram::{GamepadStateDatagram, MouseAbs, MouseRel};
 
 pub struct AndroidInputState {
     abs_seq: u32,
     rel_seq: u32,
     rel_history: VecDeque<(i16, i16)>,
+    gamepad_seq: [u32; 4],
 }
 
 impl Default for AndroidInputState {
@@ -23,7 +24,44 @@ impl AndroidInputState {
             abs_seq: 0,
             rel_seq: 0,
             rel_history: VecDeque::with_capacity(MouseRel::MAX_DELTAS),
+            gamepad_seq: [0; 4],
         }
+    }
+
+    pub fn reset_gamepad_seq(&mut self, pad_id: u8) {
+        if let Some(s) = self.gamepad_seq.get_mut(pad_id as usize) {
+            *s = 0;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_gamepad(
+        &mut self,
+        pad_id: u8,
+        buttons: u16,
+        left_trigger: u8,
+        right_trigger: u8,
+        thumb_lx: i16,
+        thumb_ly: i16,
+        thumb_rx: i16,
+        thumb_ry: i16,
+    ) -> Option<Vec<u8>> {
+        let slot = self.gamepad_seq.get_mut(pad_id as usize)?;
+        *slot = slot.wrapping_add(1);
+        let msg = GamepadStateDatagram {
+            pad_id,
+            seq: *slot,
+            buttons,
+            left_trigger,
+            right_trigger,
+            thumb_lx,
+            thumb_ly,
+            thumb_rx,
+            thumb_ry,
+        };
+        let mut out = Vec::with_capacity(GamepadStateDatagram::FIXED);
+        msg.encode(&mut out);
+        Some(out)
     }
 
     pub fn encode_abs(&mut self, x_norm: f32, y_norm: f32) -> Vec<u8> {
@@ -207,5 +245,17 @@ mod tests {
         assert_eq!(m2.seq, 2);
         assert!((32767..=32768).contains(&m2.x));
         assert!((32767..=32768).contains(&m2.y));
+    }
+
+    #[test]
+    fn gamepad_sender_encodes_per_pad_seq() {
+        let mut st = AndroidInputState::new();
+        let pkt1 = st.encode_gamepad(0, 0x1000, 0, 255, 1000, -1000, 0, 0).unwrap();
+        let d1 = GamepadStateDatagram::decode(&pkt1).unwrap();
+        assert_eq!((d1.pad_id, d1.seq, d1.buttons, d1.right_trigger), (0, 1, 0x1000, 255));
+        let pkt2 = st.encode_gamepad(1, 0x2000, 128, 0, 0, 0, 500, -500).unwrap();
+        let d2 = GamepadStateDatagram::decode(&pkt2).unwrap();
+        assert_eq!((d2.pad_id, d2.seq), (1, 1));
+        assert!(st.encode_gamepad(4, 0, 0, 0, 0, 0, 0, 0).is_none());
     }
 }

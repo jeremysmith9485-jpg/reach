@@ -64,6 +64,7 @@ class ReachInputOverlayView(context: Context) : View(context) {
     var hasLatchedModifiers: () -> Boolean = { false }
     var onConsumeLatchedModifiers: () -> Unit = {}
     var onPointerCaptureChangedCallback: (Boolean) -> Unit = {}
+    var gamepadManager: AndroidGamepadManager? = null
 
     private val touchSlopPx = ViewConfiguration.get(context).scaledTouchSlop.toFloat().coerceAtLeast(12f)
     private val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
@@ -240,6 +241,8 @@ class ReachInputOverlayView(context: Context) : View(context) {
                 directDragging = false
             }
             sendReleaseAll()
+            gamepadManager?.neutralizeAll()
+            gamepadManager?.cancelAllRumble()
             if (hasPointerCapture()) {
                 releasePointerCapture()
             }
@@ -251,6 +254,8 @@ class ReachInputOverlayView(context: Context) : View(context) {
     override fun onDetachedFromWindow() {
         cancelDirectLongPress()
         sendReleaseAll()
+        gamepadManager?.neutralizeAll()
+        gamepadManager?.cancelAllRumble()
         if (hasPointerCapture()) {
             releasePointerCapture()
         }
@@ -258,10 +263,16 @@ class ReachInputOverlayView(context: Context) : View(context) {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (gamepadManager?.handleKeyEvent(event) == true) {
+            return true
+        }
         return handleKeyEvent(event) || super.onKeyDown(keyCode, event)
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (gamepadManager?.handleKeyEvent(event) == true) {
+            return true
+        }
         return handleKeyEvent(event) || super.onKeyUp(keyCode, event)
     }
 
@@ -300,6 +311,9 @@ class ReachInputOverlayView(context: Context) : View(context) {
     }
 
     override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        if (gamepadManager?.handleMotionEvent(event) == true) {
+            return true
+        }
         if (!isPointerMouse(event)) {
             return super.onGenericMotionEvent(event)
         }

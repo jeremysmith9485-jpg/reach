@@ -300,6 +300,7 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
     let wake_self = wake_tx.try_clone()?;
     let stop_flag = Arc::new(AtomicBool::new(false));
     let audio_muted = Arc::new(AtomicBool::new(false));
+    let window_focused = Arc::new(AtomicBool::new(true));
 
     let (is_live, to_net_tx, net_thread) = match mode {
         WindowMode::OfflineHyprlandTest => (false, None, None),
@@ -307,6 +308,7 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
             let (tx, rx) = mpsc::channel::<WaylandToNet>();
             let stop_c = stop_flag.clone();
             let muted_c = audio_muted.clone();
+            let focused_c = window_focused.clone();
             let shared_c = shared.clone();
             let ctx_c = egui_ctx.clone();
             let wake_c = wake_tx.try_clone()?;
@@ -328,6 +330,7 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
                         wake_c,
                         stop_c,
                         muted_c,
+                        focused_c,
                         shared_c,
                         ctx_c,
                     )) {
@@ -398,6 +401,7 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         live_resize: want_live_resize,
         to_net: to_net_tx,
         audio_muted,
+        window_focused,
         held_ctrl: false,
         held_alt: false,
         forward_super: false,
@@ -577,6 +581,7 @@ async fn run_net_client(
     mut wake: UnixStream,
     stop: Arc<AtomicBool>,
     audio_muted: Arc<AtomicBool>,
+    window_focused: Arc<AtomicBool>,
     shared: SharedHandle,
     egui_ctx: egui::Context,
 ) -> Result<()> {
@@ -809,6 +814,12 @@ async fn run_net_client(
     });
 
     let mut audio_out: Option<super::pipewire_audio::PipeWireAudioOutput> = None;
+    let gamepad_mgr = super::gamepad::LinuxGamepadManager::start(
+        ctrl_tx.clone(),
+        conn.clone(),
+        window_focused,
+        stop.clone(),
+    );
     let initial_audio_label = if prefs.audio_enabled {
         "Audio init...".to_string()
     } else {
@@ -1047,6 +1058,22 @@ async fn run_net_client(
                                     wake_up(&mut wake);
                                     stop.store(true, Ordering::Relaxed);
                                 }
+                                HostMsg::GamepadRumble {
+                                    pad_id,
+                                    large_motor,
+                                    small_motor,
+                                } => {
+                                    gamepad_mgr.set_rumble(*pad_id, *large_motor, *small_motor);
+                                }
+                                HostMsg::GamepadStatus {
+                                    pad_id,
+                                    connected,
+                                    backend,
+                                } => {
+                                    tracing::info!(
+                                        "host virtual gamepad #{pad_id}: connected={connected} ({backend})"
+                                    );
+                                }
                                 _ => {}
                             }
                             let _ = to_wl.send(NetToWayland::HostMsg(msg));
@@ -1104,6 +1131,7 @@ async fn run_net_client(
         }
     }
 
+    drop(gamepad_mgr);
     if let Some(fb) = file_bridge {
         fb.stop();
     }
@@ -1185,6 +1213,7 @@ struct App {
     live_resize: bool,
     to_net: Option<mpsc::Sender<WaylandToNet>>,
     audio_muted: Arc<AtomicBool>,
+    window_focused: Arc<AtomicBool>,
     held_ctrl: bool,
     held_alt: bool,
     forward_super: bool,
@@ -2108,7 +2137,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
         qh: &QueueHandle<Self>,
     ) {
         match ev {
+            wl_keyboard::Event::Enter { .. } => {
+                app.window_focused.store(true, Ordering::Release);
+            }
             wl_keyboard::Event::Leave { .. } => {
+                app.window_focused.store(false, Ordering::Release);
                 app.held_ctrl = false;
                 app.held_alt = false;
                 if app.is_live {

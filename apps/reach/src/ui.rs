@@ -520,6 +520,16 @@ impl ReachApp {
                     if !snap.host_audio_stats.is_empty() {
                         ui.monospace(&snap.host_audio_stats);
                     }
+                    if snap.host_gamepad_count > 0 {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(120, 215, 255),
+                            format!(
+                                "🎮 Active Virtual Xbox 360 Controllers: {} ({})",
+                                snap.host_gamepad_count,
+                                if snap.vigem_available { "ViGEmBus" } else { "Driver missing" }
+                            ),
+                        );
+                    }
                     if snap.host_resize_frozen {
                         let app_name = snap.host_fullscreen_app.as_deref().unwrap_or("Fullscreen App");
                         ui.colored_label(
@@ -684,6 +694,22 @@ impl ReachApp {
                 ui.checkbox(&mut s.freeze_on_fullscreen, "Freeze Virtual Display resolution while a fullscreen game is active");
                 ui.checkbox(&mut s.solo_virtual_display, "Solo Virtual Display while streaming (turns off physical screens)");
                 ui.checkbox(&mut s.allow_clipboard, "Sync clipboard (text & images) with connected client");
+                ui.checkbox(&mut s.enable_gamepads, "Forward gamepads to virtual Xbox 360 controllers (ViGEmBus + rumble)");
+            });
+
+            ui.add_space(6.0);
+            ui.group(|ui| {
+                let col = if snap.vigem_available {
+                    egui::Color32::from_rgb(70, 210, 115)
+                } else {
+                    egui::Color32::from_rgb(245, 180, 65)
+                };
+                let txt = if snap.vigem_status.is_empty() {
+                    "ViGEmBus Driver: Checking..."
+                } else {
+                    snap.vigem_status.as_str()
+                };
+                ui.colored_label(col, format!("🎮 {txt}"));
             });
 
             ui.add_space(8.0);
@@ -1200,6 +1226,10 @@ impl ReachApp {
                     if snap.vdd_pipe_ok { "Ready" } else { "Not Responding" },
                     if snap.is_elevated { "Yes" } else { "No (normal user)" }
                 ));
+                ui.label(format!(
+                    "Virtual Gamepad Driver (ViGEmBus): {}",
+                    if snap.vigem_available { "Installed & Ready" } else { "Not Installed (needed on Host for controller forwarding)" }
+                ));
                 ui.add_space(4.0);
                 let busy = snap.busy_task.is_some();
 
@@ -1278,6 +1308,10 @@ impl ReachApp {
 
                     if ui.add_enabled(!busy, egui::Button::new("14. Test Drag-Out Catcher & Remote OLE Drop Engine")).clicked() {
                         crate::win::diag::spawn_ole_dnd_test(self.shared.clone(), ctx.clone());
+                    }
+
+                    if ui.add_enabled(!busy, egui::Button::new("15. Test Virtual Gamepad & Rumble Pipeline (4s)")).clicked() {
+                        crate::win::diag::spawn_gamepad_pipeline_test(self.shared.clone(), ctx.clone());
                     }
                 });
             });

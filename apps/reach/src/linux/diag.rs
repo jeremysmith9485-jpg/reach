@@ -159,7 +159,10 @@ pub fn run_all_probes(shared: &SharedHandle) {
     let pw_sum = super::pipewire_audio::probe_pipewire();
     reach_log::set_section("Linux PipeWire Probe", &pw_sum);
 
-    let combined = format!("{wl}\n\n{vk}\n\n{nv_sum}\n\n{pw_sum}");
+    let gp_sum = super::gamepad::probe_gamepads();
+    reach_log::set_section("Linux Gamepad (evdev) Probe", &gp_sum);
+
+    let combined = format!("{wl}\n\n{vk}\n\n{nv_sum}\n\n{pw_sum}\n\n{gp_sum}");
     if let Ok(mut g) = shared.lock() {
         g.device_id = dev_id;
         g.device_name = dev_name;

@@ -166,6 +166,15 @@ pub struct SessionSnapshot {
     pub mouse_mode_policy: String,
     pub text_input_active: bool,
     pub text_input_focus_seq: u32,
+    pub active_gamepads: u32,
+    pub gamepad_backend: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct GamepadRumbleEvent {
+    pub pad_id: u32,
+    pub large_motor: u32,
+    pub small_motor: u32,
 }
 
 impl Default for SessionSnapshot {
@@ -203,6 +212,8 @@ impl Default for SessionSnapshot {
             mouse_mode_policy: "auto".into(),
             text_input_active: false,
             text_input_focus_seq: 0,
+            active_gamepads: 0,
+            gamepad_backend: String::new(),
         }
     }
 }
@@ -405,6 +416,8 @@ struct ActiveSession {
     audio_muted: Arc<AtomicBool>,
     conn: Arc<Mutex<Option<iroh::endpoint::Connection>>>,
     input: Arc<Mutex<input::AndroidInputState>>,
+    rumble_queue: Arc<Mutex<VecDeque<GamepadRumbleEvent>>>,
+    connected_pads: Arc<Mutex<[bool; 4]>>,
 }
 
 static CORE_STATE: OnceLock<Mutex<CoreState>> = OnceLock::new();
@@ -1083,6 +1096,8 @@ pub fn start_session(
     let audio_muted = Arc::new(AtomicBool::new(false));
     let conn_slot = Arc::new(Mutex::new(None));
     let input_state = Arc::new(Mutex::new(input::AndroidInputState::new()));
+    let rumble_queue = Arc::new(Mutex::new(VecDeque::with_capacity(32)));
+    let connected_pads = Arc::new(Mutex::new([false; 4]));
     let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<ClientMsg>();
     let (file_tx, mut file_rx) =
         tokio::sync::mpsc::unbounded_channel::<(PathBuf, reach_files::FileTransferPurpose)>();
@@ -1108,6 +1123,8 @@ pub fn start_session(
             audio_muted: audio_muted.clone(),
             conn: conn_slot.clone(),
             input: input_state,
+            rumble_queue: rumble_queue.clone(),
+            connected_pads,
         });
     }
 
@@ -1117,6 +1134,7 @@ pub fn start_session(
     let ctrl_bg = ctrl_tx.clone();
     let vq_bg = video_queue.clone();
     let am_bg = audio_muted.clone();
+    let rq_bg = rumble_queue;
     let conn_bg = conn_slot;
     rt.spawn(async move {
         if let Err(e) = run_android_session(
@@ -1136,6 +1154,7 @@ pub fn start_session(
             file_mgr,
             vq_bg,
             am_bg,
+            rq_bg,
             conn_bg,
         )
         .await
@@ -1175,6 +1194,7 @@ async fn run_android_session(
     file_mgr: Arc<reach_files::FileTransferManager>,
     video_queue: Arc<VideoFrameQueue>,
     audio_muted: Arc<AtomicBool>,
+    rumble_queue: Arc<Mutex<VecDeque<GamepadRumbleEvent>>>,
     conn_slot: Arc<Mutex<Option<iroh::endpoint::Connection>>>,
 ) -> anyhow::Result<()> {
     let ep = Endpoint::builder(presets::N0)
@@ -1411,6 +1431,31 @@ async fn run_android_session(
                                         g.status_message = message;
                                     }
                                     stop.store(true, Ordering::Relaxed);
+                                }
+                                HostMsg::GamepadRumble {
+                                    pad_id,
+                                    large_motor,
+                                    small_motor,
+                                } => {
+                                    if let Ok(mut rq) = rumble_queue.lock() {
+                                        if rq.len() >= 32 {
+                                            rq.pop_front();
+                                        }
+                                        rq.push_back(GamepadRumbleEvent {
+                                            pad_id: pad_id as u32,
+                                            large_motor: large_motor as u32,
+                                            small_motor: small_motor as u32,
+                                        });
+                                    }
+                                }
+                                HostMsg::GamepadStatus {
+                                    pad_id: _,
+                                    connected: _,
+                                    backend,
+                                } => {
+                                    if let Ok(mut g) = snapshot.lock() {
+                                        g.gamepad_backend = backend;
+                                    }
                                 }
                                 _ => {}
                             }
@@ -1660,6 +1705,111 @@ pub fn send_release_all() {
             let _ = active.ctrl_tx.send(ClientMsg::ReleaseAll);
         }
     }
+}
+
+#[uniffi::export]
+pub fn connect_gamepad(pad_id: u32, name: String) {
+    if pad_id >= 4 {
+        return;
+    }
+    if let Ok(slot) = session_slot().lock() {
+        if let Some(active) = slot.as_ref() {
+            if let Ok(mut inp) = active.input.lock() {
+                inp.reset_gamepad_seq(pad_id as u8);
+            }
+            if let Ok(mut pads) = active.connected_pads.lock() {
+                pads[pad_id as usize] = true;
+                let count = pads.iter().filter(|&&b| b).count() as u32;
+                if let Ok(mut snap) = active.snapshot.lock() {
+                    snap.active_gamepads = count;
+                }
+            }
+            let _ = active.ctrl_tx.send(ClientMsg::GamepadConnect {
+                pad_id: pad_id as u8,
+                name,
+            });
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn disconnect_gamepad(pad_id: u32) {
+    if pad_id >= 4 {
+        return;
+    }
+    if let Ok(slot) = session_slot().lock() {
+        if let Some(active) = slot.as_ref() {
+            if let Ok(mut pads) = active.connected_pads.lock() {
+                pads[pad_id as usize] = false;
+                let count = pads.iter().filter(|&&b| b).count() as u32;
+                if let Ok(mut snap) = active.snapshot.lock() {
+                    snap.active_gamepads = count;
+                }
+            }
+            let _ = active.ctrl_tx.send(ClientMsg::GamepadDisconnect {
+                pad_id: pad_id as u8,
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[uniffi::export]
+pub fn send_gamepad_state(
+    pad_id: u32,
+    buttons: u32,
+    left_trigger: u32,
+    right_trigger: u32,
+    thumb_lx: i32,
+    thumb_ly: i32,
+    thumb_rx: i32,
+    thumb_ry: i32,
+) {
+    if pad_id >= 4 {
+        return;
+    }
+    let pair = {
+        let Ok(slot) = session_slot().lock() else {
+            return;
+        };
+        let Some(active) = slot.as_ref() else {
+            return;
+        };
+        active
+            .conn
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .map(|c| (c, active.input.clone()))
+    };
+    if let Some((conn, input)) = pair {
+        if let Ok(mut inp) = input.lock() {
+            if let Some(pkt) = inp.encode_gamepad(
+                pad_id as u8,
+                buttons as u16,
+                left_trigger.min(255) as u8,
+                right_trigger.min(255) as u8,
+                thumb_lx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                thumb_ly.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                thumb_rx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                thumb_ry.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+            ) {
+                let _ = conn.send_datagram(pkt.into());
+            }
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn take_gamepad_rumble() -> Option<GamepadRumbleEvent> {
+    let rq = {
+        let Ok(slot) = session_slot().lock() else {
+            return None;
+        };
+        slot.as_ref().map(|a| Arc::clone(&a.rumble_queue))
+    }?;
+    let mut g = rq.lock().ok()?;
+    g.pop_front()
 }
 
 #[uniffi::export]

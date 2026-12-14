@@ -96,6 +96,7 @@ import uniffi.reach_android.setAudioMuted
 import uniffi.reach_android.setMouseModePolicy
 import uniffi.reach_android.startSession
 import uniffi.reach_android.stopSession
+import uniffi.reach_android.takeGamepadRumble
 import uniffi.reach_android.takeIncomingClipboard
 import java.io.File
 
@@ -183,6 +184,10 @@ fun SessionScreen(
     var kbOpenedByAuto by remember(ticketCode) { mutableStateOf(false) }
     var kbOpenedManually by remember(ticketCode) { mutableStateOf(false) }
     var inputViewRef by remember { mutableStateOf<ReachInputOverlayView?>(null) }
+    var gamepadCount by remember(ticketCode) { mutableIntStateOf(0) }
+    val gamepadManager = remember(ticketCode) {
+        AndroidGamepadManager(context) { count -> gamepadCount = count }
+    }
     var showFilesPanel by remember { mutableStateOf(false) }
     var fileTransfers by remember { mutableStateOf<List<FileTransferInfo>>(emptyList()) }
     var allowIncomingFiles by remember { mutableStateOf(getAllowIncomingFiles()) }
@@ -319,7 +324,9 @@ fun SessionScreen(
             }
         }
         cm?.addPrimaryClipChangedListener(clipListener)
+        gamepadManager.start()
         onDispose {
+            gamepadManager.stop()
             cm?.removePrimaryClipChangedListener(clipListener)
             releaseLatchedModifiers()
             sendReleaseAll()
@@ -386,6 +393,17 @@ fun SessionScreen(
             clipboardStatus = withContext(Dispatchers.IO) { getClipboardStatus() }
             delay(250)
         }
+    }
+
+    LaunchedEffect(ticketCode, snapshot?.state) {
+        while (isActive && snapshot?.state == "streaming") {
+            while (true) {
+                val ev = takeGamepadRumble() ?: break
+                gamepadManager.applyRumble(ev.padId.toInt(), ev.largeMotor.toInt(), ev.smallMotor.toInt())
+            }
+            delay(16)
+        }
+        gamepadManager.cancelAllRumble()
     }
 
     val liveTarget = remember(viewportW, viewportH, densityDpi, refreshHz) {
@@ -495,7 +513,10 @@ fun SessionScreen(
                     contentPadding = btnPad,
                     onClick = { showHud = !showHud },
                 ) {
-                    Text(if (showHud) "Hide HUD" else "HUD", fontSize = 12.sp)
+                    Text(
+                        if (gamepadCount > 0) "Pad×$gamepadCount" else if (showHud) "Hide HUD" else "HUD",
+                        fontSize = 12.sp,
+                    )
                 }
                 val activeTransferCount = fileTransfers.count {
                     it.status == "hashing" || it.status == "in_progress" || it.status == "verifying"
@@ -575,6 +596,7 @@ fun SessionScreen(
                 factory = { ctx ->
                     ReachInputOverlayView(ctx).also { v ->
                         inputViewRef = v
+                        v.gamepadManager = gamepadManager
                         v.onPointerCaptureChangedCallback = { cap -> pointerCaptured = cap }
                         v.hasLatchedModifiers = { latchedMods.values.any { it } }
                         v.onConsumeLatchedModifiers = { releaseLatchedModifiers() }
@@ -582,6 +604,7 @@ fun SessionScreen(
                 },
                 update = { v ->
                     inputViewRef = v
+                    v.gamepadManager = gamepadManager
                     v.touchMode = touchMode
                     v.hostMouseMode = snap?.hostMouseMode ?: "absolute"
                     v.mousePolicy = mousePolicy
@@ -679,6 +702,10 @@ fun SessionScreen(
                                 appendLine("HW: $decShort")
                                 appendLine("Audio: ${snap.audioMode}$muteTag | buf %.1fms xrun=${snap.audioUnderruns}".format(snap.audioBufferMs))
                                 appendLine("Input: $touchLabel | Mouse: ${snap.hostMouseMode} (pol=$mousePolicy, ptr=$capLabel)")
+                                if (gamepadCount > 0 || snap.gamepadBackend.isNotEmpty()) {
+                                    val gpBack = snap.gamepadBackend.ifEmpty { "Ready" }
+                                    appendLine("Gamepads: $gamepadCount active ($gpBack)")
+                                }
                                 append("FEC rec=${snap.fecRecovered} lost=${snap.fecLost}${if (snap.resizeFrozen) " | FROZEN" else ""}")
                             },
                             fontFamily = FontFamily.Monospace,

@@ -1,8 +1,10 @@
 //! Physical-key translation tables using USB HID Keyboard/Keypad Page (0x07) usages as the
-//! neutral wire format.
+//! neutral wire format, plus cross-platform gamepad normalization and virtual-pad traits.
 //!
 //! Wayland `wl_keyboard::Event::Key` delivers raw Linux `evdev` keycodes (NOT X11 +8 keycodes).
 //! Windows `SendInput` consumes PS/2 Set 1 scancodes with `KEYEVENTF_SCANCODE` (+ `KEYEVENTF_EXTENDEDKEY`).
+
+pub mod gamepad;
 
 /// Single source of truth: `(linux_evdev, usb_hid_0x07, win_set1_scancode, win_extended)`.
 const KEY_MAP: &[(u32, u16, u16, bool)] = &[

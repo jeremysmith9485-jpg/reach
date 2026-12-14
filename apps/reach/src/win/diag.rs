@@ -50,6 +50,8 @@ pub fn refresh_system_sections(shared: &SharedHandle) {
         ),
     );
     reach_log::set_section("Windows Audio (WASAPI)", crate::win::audio::probe_endpoint());
+    let vigem_probe = crate::win::gamepad::probe_vigem();
+    reach_log::set_section("Windows Virtual Gamepad (ViGEmBus)", &vigem_probe.summary);
     reach_log::set_section(
         "Windows Background Service",
         format!("ReachHost Service: {svc_status} (ticket_present={})", svc_ticket.is_some()),
@@ -72,6 +74,8 @@ pub fn refresh_system_sections(shared: &SharedHandle) {
         g.is_elevated = elevated;
         g.vdd_installed = vdd_present;
         g.vdd_pipe_ok = pipe_ok;
+        g.vigem_available = vigem_probe.available;
+        g.vigem_status = vigem_probe.summary;
         g.service_running = svc_running;
         g.service_status = svc_status;
         g.service_ticket = svc_ticket;
@@ -1738,6 +1742,257 @@ fn run_ole_dnd_diag() -> Result<String> {
         OleUninitialize();
     }
     res
+}
+
+pub fn spawn_gamepad_pipeline_test(shared: SharedHandle, ctx: egui::Context) {
+    spawn_diag_task(
+        shared.clone(),
+        ctx,
+        "Virtual Gamepad & Rumble Pipeline Test (4s)",
+        move || {
+            let summary = run_gamepad_pipeline_diag()?;
+            reach_log::set_section("Virtual Gamepad & Rumble Test", &summary);
+            refresh_system_sections(&shared);
+            Ok(summary)
+        },
+    );
+}
+
+fn run_gamepad_pipeline_diag() -> Result<String> {
+    use anyhow::Context;
+    use bytes::Bytes;
+    use iroh::{Endpoint, EndpointAddr, RelayMode, TransportAddr};
+    use reach_input::gamepad::{
+        buttons, GamepadReport, GamepadSessionRouter, MockGamepadBackend, RumbleFeedback,
+    };
+    use reach_proto::control::{encode_frame, ClientMsg, FrameDecoder, HostMsg};
+    use reach_proto::datagram::{self, DatagramKind, GamepadStateDatagram};
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::mpsc;
+
+    let vigem_probe = crate::win::gamepad::probe_vigem();
+    let mock = Arc::new(MockGamepadBackend::new());
+    let rt = tokio::runtime::Runtime::new()?;
+
+    let (reports_seen, rumbles_rx) = rt.block_on(async {
+        const ALPN: &[u8] = b"reach-gamepad-diag/1";
+        let ep_host = Endpoint::builder(iroh::endpoint::presets::N0)
+            .relay_mode(RelayMode::Disabled)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .context("bind diag host endpoint")?;
+        let ep_cli = Endpoint::builder(iroh::endpoint::presets::N0)
+            .relay_mode(RelayMode::Disabled)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .context("bind diag client endpoint")?;
+
+        let addr = EndpointAddr::from_parts(
+            ep_host.id(),
+            ep_host.addr().ip_addrs().copied().map(TransportAddr::Ip),
+        );
+        let (host_conn, cli_conn) = tokio::join!(
+            async { ep_host.accept().await.unwrap().await.unwrap() },
+            async { ep_cli.connect(addr, ALPN).await.unwrap() }
+        );
+        let ((mut h_tx, mut h_rx), (mut c_tx, mut c_rx)) =
+            tokio::try_join!(host_conn.accept_bi(), cli_conn.open_bi())?;
+
+        let (rumble_tx, mut rumble_rx) = mpsc::unbounded_channel::<HostMsg>();
+        let router = Arc::new(Mutex::new(GamepadSessionRouter::new(
+            mock.clone(),
+            Arc::new(move |fb| {
+                let _ = rumble_tx.send(HostMsg::GamepadRumble {
+                    pad_id: fb.pad_id,
+                    large_motor: fb.large_motor,
+                    small_motor: fb.small_motor,
+                });
+            }),
+        )));
+
+        let router_srv = Arc::clone(&router);
+        let host_conn_srv = host_conn.clone();
+        let host_task = tokio::spawn(async move {
+            let mut dec = FrameDecoder::new();
+            let mut buf = [0u8; 4096];
+            let mut wire = Vec::new();
+            loop {
+                tokio::select! {
+                    r = h_rx.read(&mut buf) => {
+                        match r {
+                            Ok(Some(n)) => {
+                                dec.push(&buf[..n]);
+                                while let Ok(Some(msg)) = dec.next::<ClientMsg>() {
+                                    match msg {
+                                        ClientMsg::GamepadConnect { pad_id, name } => {
+                                            let (ok, backend) = {
+                                                let mut g = router_srv.lock().unwrap();
+                                                let ok = g.connect(pad_id, &name).is_ok();
+                                                let backend = g.backend_name().to_string();
+                                                (ok, backend)
+                                            };
+                                            wire.clear();
+                                            let _ = encode_frame(&HostMsg::GamepadStatus { pad_id, connected: ok, backend }, &mut wire);
+                                            let _ = h_tx.write_all(&wire).await;
+                                        }
+                                        ClientMsg::GamepadDisconnect { pad_id } => {
+                                            let backend = {
+                                                let mut g = router_srv.lock().unwrap();
+                                                g.disconnect(pad_id);
+                                                g.backend_name().to_string()
+                                            };
+                                            wire.clear();
+                                            let _ = encode_frame(&HostMsg::GamepadStatus { pad_id, connected: false, backend }, &mut wire);
+                                            let _ = h_tx.write_all(&wire).await;
+                                            return;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                    d = host_conn_srv.read_datagram() => {
+                        let Ok(d) = d else { break };
+                        if matches!(datagram::kind_of(&d), Ok(DatagramKind::GamepadState)) {
+                            if let Ok(m) = GamepadStateDatagram::decode(&d) {
+                                let rep = GamepadReport {
+                                    buttons: m.buttons,
+                                    left_trigger: m.left_trigger,
+                                    right_trigger: m.right_trigger,
+                                    thumb_lx: m.thumb_lx,
+                                    thumb_ly: m.thumb_ly,
+                                    thumb_rx: m.thumb_rx,
+                                    thumb_ry: m.thumb_ry,
+                                };
+                                let _ = router_srv.lock().unwrap().submit_datagram(m.pad_id, m.seq, rep);
+                            }
+                        }
+                    }
+                    Some(msg) = rumble_rx.recv() => {
+                        wire.clear();
+                        let _ = encode_frame(&msg, &mut wire);
+                        let _ = h_tx.write_all(&wire).await;
+                    }
+                }
+            }
+        });
+
+        let mut wire = Vec::new();
+        encode_frame(
+            &ClientMsg::GamepadConnect {
+                pad_id: 0,
+                name: "Diag Xbox Controller".into(),
+            },
+            &mut wire,
+        )?;
+        c_tx.write_all(&wire).await?;
+
+        let mut cdec = FrameDecoder::new();
+        let mut cbuf = [0u8; 4096];
+        let mut got_connected = false;
+        while !got_connected {
+            let Some(n) = c_rx.read(&mut cbuf).await? else { break };
+            cdec.push(&cbuf[..n]);
+            while let Some(m) = cdec.next::<HostMsg>()? {
+                if let HostMsg::GamepadStatus { pad_id: 0, connected: true, .. } = m {
+                    got_connected = true;
+                }
+            }
+        }
+        anyhow::ensure!(got_connected, "missing HostMsg::GamepadStatus connected=true");
+
+        let mut dg = Vec::with_capacity(GamepadStateDatagram::FIXED);
+        for seq in 1u32..=20 {
+            dg.clear();
+            GamepadStateDatagram {
+                pad_id: 0,
+                seq,
+                buttons: if seq == 20 { buttons::A | buttons::RIGHT_SHOULDER } else { 0 },
+                left_trigger: if seq == 20 { 64 } else { 0 },
+                right_trigger: if seq == 20 { 240 } else { 0 },
+                thumb_lx: (seq as i16) * 1000,
+                thumb_ly: 16384,
+                thumb_rx: -8192,
+                thumb_ry: 0,
+            }
+            .encode(&mut dg);
+            cli_conn.send_datagram(Bytes::copy_from_slice(&dg))?;
+            tokio::time::sleep(Duration::from_millis(8)).await;
+        }
+        // Send an intentionally stale seq=5 packet that must be dropped.
+        dg.clear();
+        GamepadStateDatagram {
+            pad_id: 0,
+            seq: 5,
+            buttons: buttons::B,
+            ..Default::default()
+        }
+        .encode(&mut dg);
+        cli_conn.send_datagram(Bytes::copy_from_slice(&dg))?;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let reports = mock.reports_for(0);
+        anyhow::ensure!(!reports.is_empty(), "host received zero gamepad datagrams");
+        let last = *reports.last().unwrap();
+        anyhow::ensure!(
+            last.buttons == (buttons::A | buttons::RIGHT_SHOULDER) && last.right_trigger == 240,
+            "stale seq leaked or final report mismatch: {last:?}"
+        );
+
+        // Emit dual-motor rumble and verify stop-rumble delivery.
+        anyhow::ensure!(mock.emit_rumble(RumbleFeedback {
+            pad_id: 0,
+            large_motor: 200,
+            small_motor: 90,
+        }));
+        anyhow::ensure!(mock.emit_rumble(RumbleFeedback {
+            pad_id: 0,
+            large_motor: 0,
+            small_motor: 0,
+        }));
+
+        let mut rumbles = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while rumbles.len() < 2 && Instant::now() < deadline {
+            let n = tokio::time::timeout(Duration::from_millis(500), c_rx.read(&mut cbuf))
+                .await
+                .context("rumble read timeout")??
+                .context("control stream eof")?;
+            cdec.push(&cbuf[..n]);
+            while let Some(m) = cdec.next::<HostMsg>()? {
+                if let HostMsg::GamepadRumble { pad_id, large_motor, small_motor } = m {
+                    rumbles.push((pad_id, large_motor, small_motor));
+                }
+            }
+        }
+        anyhow::ensure!(
+            rumbles == vec![(0, 200, 90), (0, 0, 0)],
+            "unexpected rumble sequence: {rumbles:?}"
+        );
+
+        wire.clear();
+        encode_frame(&ClientMsg::GamepadDisconnect { pad_id: 0 }, &mut wire)?;
+        c_tx.write_all(&wire).await?;
+        let _ = tokio::time::timeout(Duration::from_secs(2), host_task).await;
+        anyhow::ensure!(router.lock().unwrap().active_count() == 0);
+
+        cli_conn.close(0u32.into(), b"done");
+        host_conn.close(0u32.into(), b"done");
+        ep_cli.close().await;
+        ep_host.close().await;
+        anyhow::Ok((reports.len(), rumbles.len()))
+    })?;
+
+    Ok(format!(
+        "Virtual Gamepad & Rumble Pipeline: PASS\n\
+         - Local QUIC E2E: GamepadConnect -> {reports_seen} monotonic datagrams (stale rejected) -> {rumbles_rx} HostMsg::GamepadRumble -> Disconnect\n\
+         - {}",
+        vigem_probe.summary
+    ))
 }
 
 fn spawn_diag_task<F>(shared: SharedHandle, ctx: egui::Context, label: &'static str, f: F)

@@ -16,6 +16,8 @@ pub enum DatagramKind {
     MouseAbs = 0x10,
     /// Relative pointer deltas with redundancy.
     MouseRel = 0x11,
+    /// Complete gamepad state snapshot (newest `seq` wins per `pad_id`).
+    GamepadState = 0x12,
 }
 
 impl TryFrom<u8> for DatagramKind {
@@ -26,6 +28,7 @@ impl TryFrom<u8> for DatagramKind {
             0x02 => Self::Audio,
             0x10 => Self::MouseAbs,
             0x11 => Self::MouseRel,
+            0x12 => Self::GamepadState,
             other => return Err(DecodeError::UnknownKind(other)),
         })
     }
@@ -321,6 +324,60 @@ impl MouseRel {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Gamepad
+// ---------------------------------------------------------------------------------------------
+
+/// Compact XInput/XUSB-compatible gamepad snapshot carried over unreliable QUIC datagrams.
+///
+/// Always 18 bytes on the wire: `[kind(1), pad_id(1), seq(4 LE), buttons(2 LE), lt(1), rt(1),
+/// lx(2 LE), ly(2 LE), rx(2 LE), ry(2 LE)]`. Newest `seq` wins per `pad_id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GamepadStateDatagram {
+    pub pad_id: u8,
+    pub seq: u32,
+    pub buttons: u16,
+    pub left_trigger: u8,
+    pub right_trigger: u8,
+    pub thumb_lx: i16,
+    pub thumb_ly: i16,
+    pub thumb_rx: i16,
+    pub thumb_ry: i16,
+}
+
+impl GamepadStateDatagram {
+    pub const FIXED: usize = 1 + 1 + 4 + 2 + 1 + 1 + 2 * 4;
+
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.reserve(Self::FIXED);
+        out.push(DatagramKind::GamepadState as u8);
+        out.push(self.pad_id);
+        out.extend_from_slice(&self.seq.to_le_bytes());
+        out.extend_from_slice(&self.buttons.to_le_bytes());
+        out.push(self.left_trigger);
+        out.push(self.right_trigger);
+        out.extend_from_slice(&self.thumb_lx.to_le_bytes());
+        out.extend_from_slice(&self.thumb_ly.to_le_bytes());
+        out.extend_from_slice(&self.thumb_rx.to_le_bytes());
+        out.extend_from_slice(&self.thumb_ry.to_le_bytes());
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, DecodeError> {
+        let mut r = Reader::new(buf, DatagramKind::GamepadState, Self::FIXED)?;
+        Ok(Self {
+            pad_id: r.u8()?,
+            seq: r.u32()?,
+            buttons: r.u16()?,
+            left_trigger: r.u8()?,
+            right_trigger: r.u8()?,
+            thumb_lx: r.i16()?,
+            thumb_ly: r.i16()?,
+            thumb_rx: r.i16()?,
+            thumb_ry: r.i16()?,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,5 +467,31 @@ mod tests {
         // seq 1, 0, u32::MAX ; last applied u32::MAX - 1
         assert_eq!(m.unseen_since(u32::MAX - 1).count(), 3);
         assert_eq!(m.unseen_since(u32::MAX).count(), 2);
+    }
+
+    #[test]
+    fn gamepad_state_roundtrip() {
+        let g = GamepadStateDatagram {
+            pad_id: 2,
+            seq: 99_123,
+            buttons: 0xF001,
+            left_trigger: 128,
+            right_trigger: 255,
+            thumb_lx: i16::MIN,
+            thumb_ly: i16::MAX,
+            thumb_rx: -1234,
+            thumb_ry: 4321,
+        };
+        let mut buf = Vec::new();
+        g.encode(&mut buf);
+        assert_eq!(buf.len(), GamepadStateDatagram::FIXED);
+        assert_eq!(buf.len(), 18);
+        assert_eq!(kind_of(&buf).unwrap(), DatagramKind::GamepadState);
+        assert_eq!(GamepadStateDatagram::decode(&buf).unwrap(), g);
+
+        assert!(matches!(
+            GamepadStateDatagram::decode(&buf[..buf.len() - 1]),
+            Err(DecodeError::Truncated { kind: DatagramKind::GamepadState, need: 18, got: 17 })
+        ));
     }
 }

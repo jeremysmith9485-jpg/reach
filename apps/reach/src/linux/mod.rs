@@ -1,5 +1,6 @@
 pub mod clip_files;
 pub mod diag;
+pub mod gamepad;
 pub mod pipewire_audio;
 pub mod vulkan_presenter;
 pub mod wayland_window;

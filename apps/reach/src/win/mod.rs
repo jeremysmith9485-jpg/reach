@@ -5,6 +5,7 @@ pub mod clip_files;
 pub mod diag;
 pub mod dnd;
 pub mod fullscreen;
+pub mod gamepad;
 pub mod gpu_priority;
 pub mod host;
 pub mod input;

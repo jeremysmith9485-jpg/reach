@@ -125,6 +125,7 @@ pub struct HostSettings {
     pub freeze_on_fullscreen: bool,
     pub enable_audio: bool,
     pub allow_clipboard: bool,
+    pub enable_gamepads: bool,
 }
 
 impl Default for HostSettings {
@@ -142,6 +143,7 @@ impl Default for HostSettings {
             freeze_on_fullscreen: true,
             enable_audio: true,
             allow_clipboard: true,
+            enable_gamepads: true,
         }
     }
 }
@@ -215,6 +217,10 @@ pub struct SharedState {
     pub vdd_pipe_ok: bool,
     pub vdd_needs_update: bool,
     pub is_elevated: bool,
+
+    pub vigem_available: bool,
+    pub vigem_status: String,
+    pub host_gamepad_count: u8,
 
     pub service_running: bool,
     pub service_status: String,

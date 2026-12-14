@@ -18,12 +18,14 @@ data class AndroidDeviceProbe(
     val deviceTitle: String,
     val osSummary: String,
     val displaySummary: String,
+    val gamepadSummary: String,
     val decoders: List<DecoderProbeEntry>,
 ) {
     fun formatDiagnosticSection(): String = buildString {
         appendLine("Device: $deviceTitle")
         appendLine("Android: $osSummary | ABIs: ${Build.SUPPORTED_ABIS.joinToString()}")
         appendLine("Display: $displaySummary")
+        appendLine(gamepadSummary)
         decoders.forEach { d ->
             val hw = if (d.decoders.isEmpty()) "none (SW only)" else d.decoders.joinToString(", ")
             appendLine("${d.mimeLabel}: $hw | low_latency=${d.lowLatencySupported} | ${d.maxSummary}")
@@ -42,6 +44,7 @@ object AndroidDiagnostics {
         val osSummary = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})"
 
         val displaySummary = readDisplaySummary(context)
+        val gamepadSummary = AndroidGamepadManager.probeConnectedGamepads(context)
         val codecs = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
         val targets = listOf(
             "AV1 (video/av01)" to "video/av01",
@@ -54,6 +57,7 @@ object AndroidDiagnostics {
             deviceTitle = deviceTitle,
             osSummary = osSummary,
             displaySummary = displaySummary,
+            gamepadSummary = gamepadSummary,
             decoders = entries,
         )
     }
