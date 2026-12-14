@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -43,23 +44,30 @@ typedef struct {
 } ReachPwApi;
 
 static ReachPwApi g_pw = {0};
+static pthread_mutex_t g_pw_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static int load_pw_api(char *err_buf, size_t err_len) {
+    pthread_mutex_lock(&g_pw_mu);
     if (g_pw.so) {
+        pthread_mutex_unlock(&g_pw_mu);
         return 1;
     }
 
-    void *so = dlopen("libpipewire-0.3.so.0", RTLD_LAZY | RTLD_LOCAL);
+    void *so = dlopen("libpipewire-0.3.so.0", RTLD_LAZY | RTLD_GLOBAL);
     if (!so) {
-        so = dlopen("libpipewire-0.3.so", RTLD_LAZY | RTLD_LOCAL);
+        so = dlopen("libpipewire-0.3.so", RTLD_LAZY | RTLD_GLOBAL);
     }
     if (!so) {
         if (err_buf && err_len > 0) {
             const char *dlerr = dlerror();
             snprintf(err_buf, err_len, "dlopen libpipewire-0.3.so.0 failed: %s", dlerr ? dlerr : "unknown");
         }
+        pthread_mutex_unlock(&g_pw_mu);
         return 0;
     }
+
+    ReachPwApi tmp;
+    memset(&tmp, 0, sizeof(tmp));
 
 #define LOAD_SYM(field, name)                                                                  \
     do {                                                                                       \
@@ -69,9 +77,10 @@ static int load_pw_api(char *err_buf, size_t err_len) {
                 snprintf(err_buf, err_len, "missing PipeWire symbol %s", name);                \
             }                                                                                  \
             dlclose(so);                                                                       \
+            pthread_mutex_unlock(&g_pw_mu);                                                    \
             return 0;                                                                          \
         }                                                                                      \
-        memcpy(&g_pw.field, &sym, sizeof(sym));                                                \
+        memcpy(&tmp.field, &sym, sizeof(sym));                                                 \
     } while (0)
 
     LOAD_SYM(pw_init, "pw_init");
@@ -92,8 +101,10 @@ static int load_pw_api(char *err_buf, size_t err_len) {
 
 #undef LOAD_SYM
 
-    g_pw.so = so;
-    g_pw.pw_init(NULL, NULL);
+    tmp.so = so;
+    tmp.pw_init(NULL, NULL);
+    g_pw = tmp;
+    pthread_mutex_unlock(&g_pw_mu);
     return 1;
 }
 
@@ -118,7 +129,7 @@ static void on_process(void *userdata) {
     }
 
     struct spa_buffer *buf = b->buffer;
-    if (!buf || buf->n_datas < 1 || !buf->datas[0].data) {
+    if (!buf || buf->n_datas < 1 || !buf->datas[0].data || !buf->datas[0].chunk) {
         g_pw.pw_stream_queue_buffer(s->stream, b);
         return;
     }
@@ -158,6 +169,11 @@ static void on_process(void *userdata) {
 
     g_pw.pw_stream_queue_buffer(s->stream, b);
 }
+
+static const struct pw_stream_events g_stream_events = {
+    .version = PW_VERSION_STREAM_EVENTS,
+    .process = on_process,
+};
 
 int reach_pw_probe(char *out_buf, size_t out_len) {
     char err[256] = {0};
@@ -222,17 +238,21 @@ ReachPwStream *reach_pw_stream_open(
         PW_KEY_NODE_LATENCY, latency_prop,
         (const char *)NULL
     );
-
-    struct pw_stream_events events;
-    memset(&events, 0, sizeof(events));
-    events.version = PW_VERSION_STREAM_EVENTS;
-    events.process = on_process;
+    if (!props) {
+        g_pw.pw_thread_loop_unlock(s->loop);
+        g_pw.pw_thread_loop_destroy(s->loop);
+        if (err_buf && err_len > 0) {
+            snprintf(err_buf, err_len, "pw_properties_new failed");
+        }
+        free(s);
+        return NULL;
+    }
 
     s->stream = g_pw.pw_stream_new_simple(
         g_pw.pw_thread_loop_get_loop(s->loop),
         "Reach Audio Output",
         props,
-        &events,
+        &g_stream_events,
         s
     );
     if (!s->stream) {
@@ -259,6 +279,16 @@ ReachPwStream *reach_pw_stream_open(
 
     const struct spa_pod *params[1];
     params[0] = spa_format_audio_raw_build(&b, SPA_PARAM_EnumFormat, &raw_info);
+    if (!params[0]) {
+        g_pw.pw_stream_destroy(s->stream);
+        g_pw.pw_thread_loop_unlock(s->loop);
+        g_pw.pw_thread_loop_destroy(s->loop);
+        if (err_buf && err_len > 0) {
+            snprintf(err_buf, err_len, "spa_format_audio_raw_build failed");
+        }
+        free(s);
+        return NULL;
+    }
 
     int rc = g_pw.pw_stream_connect(
         s->stream,

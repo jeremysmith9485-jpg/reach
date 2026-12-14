@@ -62,7 +62,11 @@ pub fn probe_pipewire() -> String {
 }
 
 unsafe extern "C" fn pw_audio_cb(user_data: *mut c_void, out: *mut f32, frames: u32) {
-    if user_data.is_null() || out.is_null() || frames == 0 {
+    if user_data.is_null()
+        || out.is_null()
+        || frames == 0
+        || (out as usize) % std::mem::align_of::<f32>() != 0
+    {
         return;
     }
     unsafe {
@@ -223,5 +227,22 @@ impl Drop for PipeWireAudioOutput {
                 drop(Arc::from_raw(ptr));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pipewire_probe_and_open_do_not_crash() {
+        let probe = probe_pipewire();
+        assert!(!probe.is_empty());
+
+        let muted = Arc::new(AtomicBool::new(false));
+        let mut out = PipeWireAudioOutput::open(true, muted);
+        let _ = out.summary_label();
+        out.push_opus(0, &[]);
+        drop(out);
     }
 }

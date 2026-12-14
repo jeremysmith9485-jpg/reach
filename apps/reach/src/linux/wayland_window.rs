@@ -647,11 +647,13 @@ async fn run_net_client(
         }
     });
 
-    let mut audio_out = super::pipewire_audio::PipeWireAudioOutput::open(
-        prefs.audio_enabled,
-        audio_muted,
-    );
-    let audio_label_slot = Arc::new(std::sync::Mutex::new(audio_out.summary_label()));
+    let mut audio_out: Option<super::pipewire_audio::PipeWireAudioOutput> = None;
+    let initial_audio_label = if prefs.audio_enabled {
+        "Audio init...".to_string()
+    } else {
+        "Off".to_string()
+    };
+    let audio_label_slot = Arc::new(std::sync::Mutex::new(initial_audio_label));
 
     // Video decode pipeline on dedicated thread fed by datagrams.
     let (frame_tx, frame_rx) = mpsc::channel::<(Vec<u8>, u64)>();
@@ -821,11 +823,14 @@ async fn run_net_client(
     let mut last_lost = 0u64;
     let mut audio_stats_tick = tokio::time::interval(Duration::from_millis(500));
 
+    let audio_muted_net = audio_muted;
     while !stop.load(Ordering::Relaxed) {
         tokio::select! {
             _ = audio_stats_tick.tick() => {
-                if let Ok(mut g) = audio_label_slot.lock() {
-                    *g = audio_out.summary_label();
+                if let Some(out) = audio_out.as_ref() {
+                    if let Ok(mut g) = audio_label_slot.lock() {
+                        *g = out.summary_label();
+                    }
                 }
             }
             r = recv_stream.read(&mut ctrl_buf) => {
@@ -834,6 +839,19 @@ async fn run_net_client(
                         dec_ctrl.push(&ctrl_buf[..n]);
                         while let Ok(Some(msg)) = dec_ctrl.next::<HostMsg>() {
                             match &msg {
+                                HostMsg::Welcome { .. } => {
+                                    if audio_out.is_none() {
+                                        tracing::info!("opening PipeWire audio output (enabled={})", prefs.audio_enabled);
+                                        let opened = super::pipewire_audio::PipeWireAudioOutput::open(
+                                            prefs.audio_enabled,
+                                            audio_muted_net.clone(),
+                                        );
+                                        if let Ok(mut g) = audio_label_slot.lock() {
+                                            *g = opened.summary_label();
+                                        }
+                                        audio_out = Some(opened);
+                                    }
+                                }
                                 HostMsg::StreamStart { codec, width, height, .. } => {
                                     let _ = codec_tx.send((*codec, *width, *height));
                                 }
@@ -895,8 +913,21 @@ async fn run_net_client(
                                 }
                             }
                             Ok(DatagramKind::Audio) if prefs.audio_enabled => {
-                                if let Ok((hdr, opus_payload)) = datagram::AudioHeader::decode(&bytes) {
-                                    audio_out.push_opus(hdr.seq, opus_payload);
+                                if audio_out.is_none() {
+                                    tracing::info!("opening PipeWire audio output on first audio packet (enabled={})", prefs.audio_enabled);
+                                    let opened = super::pipewire_audio::PipeWireAudioOutput::open(
+                                        prefs.audio_enabled,
+                                        audio_muted_net.clone(),
+                                    );
+                                    if let Ok(mut g) = audio_label_slot.lock() {
+                                        *g = opened.summary_label();
+                                    }
+                                    audio_out = Some(opened);
+                                }
+                                if let Some(out) = audio_out.as_mut() {
+                                    if let Ok((hdr, opus_payload)) = datagram::AudioHeader::decode(&bytes) {
+                                        out.push_opus(hdr.seq, opus_payload);
+                                    }
                                 }
                             }
                             _ => {}
