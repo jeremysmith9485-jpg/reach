@@ -94,6 +94,8 @@ pub struct PerHostSettings {
     pub live_resize: bool,
     #[serde(default = "default_true")]
     pub allow_files: bool,
+    #[serde(default = "default_true")]
+    pub allow_clipboard: bool,
 }
 
 impl Default for PerHostSettings {
@@ -105,6 +107,7 @@ impl Default for PerHostSettings {
             audio_enabled: true,
             live_resize: true,
             allow_files: true,
+            allow_clipboard: true,
         }
     }
 }
@@ -317,6 +320,7 @@ mod tests {
             audio_enabled: false,
             live_resize: false,
             allow_files: false,
+            allow_clipboard: false,
         };
         assert!(store.update_settings("host_1", custom.clone()).unwrap());
 

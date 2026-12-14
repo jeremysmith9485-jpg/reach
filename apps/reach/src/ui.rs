@@ -678,6 +678,7 @@ impl ReachApp {
                 ui.checkbox(&mut s.live_resize_virtual, "Live-resize Virtual Display to match client window");
                 ui.checkbox(&mut s.freeze_on_fullscreen, "Freeze Virtual Display resolution while a fullscreen game is active");
                 ui.checkbox(&mut s.solo_virtual_display, "Solo Virtual Display while streaming (turns off physical screens)");
+                ui.checkbox(&mut s.allow_clipboard, "Sync clipboard (text & images) with connected client");
             });
 
             ui.add_space(8.0);
@@ -1037,6 +1038,7 @@ impl ReachApp {
                             ui.checkbox(&mut edited.audio_enabled, "Enable host audio");
                             ui.checkbox(&mut edited.live_resize, "Live-resize host display to match window");
                             ui.checkbox(&mut edited.allow_files, "Allow file transfers for this host");
+                            ui.checkbox(&mut edited.allow_clipboard, "Allow clipboard sync (text & image)");
                         });
                         if edited != prev {
                             if let Ok(mut store) =
@@ -1260,6 +1262,10 @@ impl ReachApp {
                     if ui.add_enabled(!busy, egui::Button::new("11. Test File Transfer, Resume & Non-Starvation (6s)")).clicked() {
                         crate::win::diag::spawn_file_transfer_test(self.shared.clone(), ctx.clone());
                     }
+
+                    if ui.add_enabled(!busy, egui::Button::new("12. Test Bidirectional Clipboard Sync (Text + PNG Image)")).clicked() {
+                        crate::win::diag::spawn_clipboard_sync_test(self.shared.clone(), ctx.clone());
+                    }
                 });
             });
 
@@ -1396,6 +1402,27 @@ impl ReachApp {
             "Inbox: {}  (Tip: drag & drop files anywhere onto this window while connected)",
             mgr.inbox_dir().display()
         ));
+        ui.add_space(6.0);
+
+        // Live Bidirectional Clipboard Sync status & per-session toggle
+        ui.group(|ui| {
+            let clip_mgr = mgr.clipboard();
+            let cb_status = clip_mgr.status();
+            let mut allow_cb = cb_status.enabled;
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Clipboard Sync (Text & Image):");
+                if ui.checkbox(&mut allow_cb, "Allow Bidirectional Sync").changed() {
+                    clip_mgr.set_enabled(allow_cb);
+                }
+                ui.weak(format!("Synced: {} item(s)", cb_status.synced_count));
+            });
+            let dir_txt = match cb_status.last_direction {
+                Some(TransferDirection::Send) => "↑ Sent: ",
+                Some(TransferDirection::Receive) => "↓ Received: ",
+                None => "",
+            };
+            ui.weak(format!("{dir_txt}{}", cb_status.last_summary));
+        });
         ui.add_space(8.0);
 
         let transfers = mgr.snapshots();

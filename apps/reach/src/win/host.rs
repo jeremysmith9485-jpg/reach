@@ -893,11 +893,13 @@ async fn handle_session(
         .ok()
         .and_then(|g| g.file_mgr.clone())
         .map(|mgr| {
+            mgr.clipboard().set_enabled(settings.allow_clipboard);
             let (tx, bridge) = crate::net_cfg::FileSessionBridge::start(
                 mgr,
                 conn.clone(),
                 sess_stop.clone(),
                 egui_ctx.clone(),
+                true,
             );
             if let Ok(mut g) = shared.lock() {
                 g.host_file_tx = Some(tx);

@@ -547,11 +547,13 @@ async fn run_net_client(
         .and_then(|g| g.file_mgr.clone())
         .map(|mgr| {
             mgr.set_allow_incoming(prefs.allow_files);
+            mgr.clipboard().set_enabled(prefs.allow_clipboard);
             let (tx, bridge) = crate::net_cfg::FileSessionBridge::start(
                 mgr,
                 conn.clone(),
                 stop.clone(),
                 Some(egui_ctx.clone()),
+                true,
             );
             if let Ok(mut g) = shared.lock() {
                 g.client_file_tx = Some(tx);

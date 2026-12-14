@@ -10,6 +10,7 @@ rust-version.workspace = true
 anyhow = "1"
 blake3 = "1"
 iroh = "1.7"
+png = "0.18"
 postcard = { version = "1", features = ["alloc"] }
 reach-log = { path = "../reach-log" }
 serde = { version = "1", features = ["derive"] }

@@ -1,6 +1,7 @@
 package dev.reach.android
 
 import android.app.Activity
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
 import android.media.AudioManager
@@ -45,6 +46,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -66,6 +68,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import uniffi.reach_android.ClipboardStatusInfo
 import uniffi.reach_android.FileTransferInfo
 import uniffi.reach_android.SessionSnapshot
 import uniffi.reach_android.buildDiagnosticReport
@@ -73,18 +76,24 @@ import uniffi.reach_android.cancelFileTransfer
 import uniffi.reach_android.clearFinishedFileTransfers
 import uniffi.reach_android.computeAndroidDisplayTarget
 import uniffi.reach_android.forceDisplayResize
+import uniffi.reach_android.getAllowClipboardSync
 import uniffi.reach_android.getAllowIncomingFiles
+import uniffi.reach_android.getClipboardStatus
 import uniffi.reach_android.getFileTransfers
 import uniffi.reach_android.getSessionSnapshot
 import uniffi.reach_android.requestDisplayResize
+import uniffi.reach_android.sendClipboardImagePng
+import uniffi.reach_android.sendClipboardText
 import uniffi.reach_android.sendFileFromPath
 import uniffi.reach_android.sendKeyHid
 import uniffi.reach_android.sendReleaseAll
+import uniffi.reach_android.setAllowClipboardSync
 import uniffi.reach_android.setAllowIncomingFiles
 import uniffi.reach_android.setAudioMuted
 import uniffi.reach_android.setMouseModePolicy
 import uniffi.reach_android.startSession
 import uniffi.reach_android.stopSession
+import uniffi.reach_android.takeIncomingClipboard
 import java.io.File
 
 private tailrec fun Context.findActivity(): Activity? = when (this) {
@@ -171,6 +180,32 @@ fun SessionScreen(
     var showFilesPanel by remember { mutableStateOf(false) }
     var fileTransfers by remember { mutableStateOf<List<FileTransferInfo>>(emptyList()) }
     var allowIncomingFiles by remember { mutableStateOf(getAllowIncomingFiles()) }
+    var allowClipboardSync by remember { mutableStateOf(getAllowClipboardSync()) }
+    var clipboardStatus by remember { mutableStateOf(getClipboardStatus()) }
+    var suppressLocalClipUntilMs by remember { mutableLongStateOf(0L) }
+
+    fun pushLocalClipboard(feedbackOnEmpty: Boolean) {
+        scope.launch(Dispatchers.IO) {
+            val clip = ClipboardHelper.readCurrentClip(context)
+            when (clip) {
+                is LocalClip.Text -> {
+                    val sent = runCatching { sendClipboardText(clip.text) }.getOrDefault(false)
+                    if (sent && feedbackOnEmpty) {
+                        withContext(Dispatchers.Main) { onExportFeedback("Clipboard text pushed to host") }
+                    }
+                }
+                is LocalClip.PngBytes -> {
+                    val sent = runCatching { sendClipboardImagePng(clip.bytes) }.getOrDefault(false)
+                    if (sent && feedbackOnEmpty) {
+                        withContext(Dispatchers.Main) { onExportFeedback("Clipboard image pushed to host") }
+                    }
+                }
+                null -> if (feedbackOnEmpty) {
+                    withContext(Dispatchers.Main) { onExportFeedback("Android clipboard is empty") }
+                }
+            }
+        }
+    }
 
     val pickFileLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -235,7 +270,15 @@ fun SessionScreen(
         val prevVolumeStream = activity?.volumeControlStream ?: AudioManager.USE_DEFAULT_STREAM_TYPE
         activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         activity?.volumeControlStream = AudioManager.STREAM_MUSIC
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
+            if (allowClipboardSync && System.currentTimeMillis() >= suppressLocalClipUntilMs) {
+                pushLocalClipboard(false)
+            }
+        }
+        cm?.addPrimaryClipChangedListener(clipListener)
         onDispose {
+            cm?.removePrimaryClipChangedListener(clipListener)
             releaseLatchedModifiers()
             sendReleaseAll()
             activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -288,6 +331,17 @@ fun SessionScreen(
                 }
             }
             fileTransfers = withContext(Dispatchers.IO) { getFileTransfers() }
+            val clipEv = withContext(Dispatchers.IO) { takeIncomingClipboard() }
+            if (clipEv != null && allowClipboardSync) {
+                suppressLocalClipUntilMs = System.currentTimeMillis() + 900L
+                val applied = withContext(Dispatchers.IO) {
+                    ClipboardHelper.applyIncomingClip(context, clipEv)
+                }
+                applied.onFailure {
+                    onExportFeedback("Clipboard apply failed: ${it.message}")
+                }
+            }
+            clipboardStatus = withContext(Dispatchers.IO) { getClipboardStatus() }
             delay(250)
         }
     }
@@ -654,6 +708,47 @@ fun SessionScreen(
                                     scope.launch(Dispatchers.IO) { setAllowIncomingFiles(allow) }
                                 },
                             )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 6.dp)) {
+                                Text("Clipboard sync (Text & Image)", color = Color(0xFFDDE5F2), fontSize = 12.sp)
+                                val clipSummary = clipboardStatus.lastSummary.ifEmpty { "Ready" }
+                                val dirPrefix = when (clipboardStatus.lastDirection) {
+                                    "send" -> "↑ "
+                                    "receive" -> "↓ "
+                                    else -> ""
+                                }
+                                Text(
+                                    text = "$dirPrefix$clipSummary",
+                                    color = Color(0xFFA0AEC0),
+                                    fontSize = 10.sp,
+                                    maxLines = 1,
+                                )
+                            }
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                OutlinedButton(
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    enabled = allowClipboardSync,
+                                    onClick = { pushLocalClipboard(true) },
+                                ) {
+                                    Text("Push Clip", fontSize = 11.sp)
+                                }
+                                Switch(
+                                    checked = allowClipboardSync,
+                                    onCheckedChange = { allow ->
+                                        allowClipboardSync = allow
+                                        scope.launch(Dispatchers.IO) { setAllowClipboardSync(allow) }
+                                    },
+                                )
+                            }
                         }
 
                         Column(

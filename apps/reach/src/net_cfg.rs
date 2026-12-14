@@ -110,10 +110,11 @@ fn short_relay_host(url: &str) -> &str {
     rest.split('/').next().unwrap_or(rest)
 }
 
-/// Manages incoming and outbound low-priority QUIC file transfers for an active session.
+/// Manages incoming and outbound low-priority QUIC file transfers and optional OS clipboard sync.
 pub struct FileSessionBridge {
     accept_task: tokio::task::JoinHandle<()>,
     send_task: tokio::task::JoinHandle<()>,
+    clipboard: Option<crate::clipboard::ClipboardBridge>,
 }
 
 impl FileSessionBridge {
@@ -122,7 +123,18 @@ impl FileSessionBridge {
         conn: Connection,
         stop: Arc<AtomicBool>,
         egui_ctx: Option<eframe::egui::Context>,
+        enable_os_clipboard: bool,
     ) -> (tokio::sync::mpsc::UnboundedSender<PathBuf>, Self) {
+        let clipboard = if enable_os_clipboard {
+            Some(crate::clipboard::ClipboardBridge::start(
+                Arc::clone(file_mgr.clipboard()),
+                conn.clone(),
+                Arc::clone(&stop),
+                egui_ctx.clone(),
+            ))
+        } else {
+            None
+        };
         let accept_task = file_mgr.spawn_accept_loop(conn.clone(), stop);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
         let send_task = tokio::spawn(async move {
@@ -140,11 +152,21 @@ impl FileSessionBridge {
                 });
             }
         });
-        (tx, Self { accept_task, send_task })
+        (
+            tx,
+            Self {
+                accept_task,
+                send_task,
+                clipboard,
+            },
+        )
     }
 
     pub fn stop(self) {
         self.accept_task.abort();
         self.send_task.abort();
+        if let Some(cb) = self.clipboard {
+            cb.stop();
+        }
     }
 }

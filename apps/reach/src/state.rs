@@ -125,6 +125,7 @@ pub struct HostSettings {
     pub live_resize_virtual: bool,
     pub freeze_on_fullscreen: bool,
     pub enable_audio: bool,
+    pub allow_clipboard: bool,
 }
 
 impl Default for HostSettings {
@@ -141,6 +142,7 @@ impl Default for HostSettings {
             live_resize_virtual: true,
             freeze_on_fullscreen: true,
             enable_audio: true,
+            allow_clipboard: true,
         }
     }
 }

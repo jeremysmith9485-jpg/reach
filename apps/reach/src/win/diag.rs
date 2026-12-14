@@ -1195,6 +1195,161 @@ async fn run_file_transfer_diag() -> Result<String> {
     ))
 }
 
+pub fn spawn_clipboard_sync_test(shared: SharedHandle, ctx: egui::Context) {
+    spawn_diag_task(shared, ctx, "Bidirectional Clipboard Sync Test", move || {
+        let rt = tokio::runtime::Runtime::new()?;
+        let summary = rt.block_on(run_clipboard_sync_diag())?;
+        reach_log::set_section("Clipboard Sync Test", &summary);
+        Ok(summary)
+    });
+}
+
+async fn run_clipboard_sync_diag() -> Result<String> {
+    use anyhow::Context;
+    use iroh::{Endpoint, EndpointAddr, RelayMode, TransportAddr};
+    use reach_files::{
+        decode_png_to_rgba, encode_rgba_to_png, hash_clipboard_png, hash_clipboard_rgba,
+        hash_clipboard_text, ClipboardPayload, FileTransferManager,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    const CLIP_DIAG_ALPN: &[u8] = b"reach-clip-diag/1";
+    let root = std::env::temp_dir().join(format!(
+        "reach-diag-clip-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root)?;
+
+    let ep_srv = Endpoint::builder(iroh::endpoint::presets::N0)
+        .relay_mode(RelayMode::Disabled)
+        .alpns(vec![CLIP_DIAG_ALPN.to_vec()])
+        .bind()
+        .await
+        .context("bind clip diag host")?;
+    let ep_cli = Endpoint::builder(iroh::endpoint::presets::N0)
+        .relay_mode(RelayMode::Disabled)
+        .alpns(vec![CLIP_DIAG_ALPN.to_vec()])
+        .bind()
+        .await
+        .context("bind clip diag client")?;
+
+    let addr = EndpointAddr::from_parts(
+        ep_srv.id(),
+        ep_srv.addr().ip_addrs().copied().map(TransportAddr::Ip),
+    );
+    let (srv_conn, cli_conn) = tokio::join!(
+        async { ep_srv.accept().await.unwrap().await.unwrap() },
+        async { ep_cli.connect(addr, CLIP_DIAG_ALPN).await.unwrap() }
+    );
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let srv_mgr = Arc::new(FileTransferManager::new(root.join("srv")));
+    let cli_mgr = Arc::new(FileTransferManager::new(root.join("cli")));
+    let t_srv = srv_mgr.spawn_accept_loop(srv_conn.clone(), stop.clone());
+    let t_cli = cli_mgr.spawn_accept_loop(cli_conn.clone(), stop.clone());
+
+    // 1. Client -> Host UTF-8 text + echo guard
+    let sample_txt = "Reach Clipboard Diag UTF-8 ✓";
+    let th = hash_clipboard_text(sample_txt);
+    anyhow::ensure!(
+        cli_mgr
+            .clipboard()
+            .send_payload(&cli_conn, th, None, ClipboardPayload::Text(sample_txt.into()))
+            .await?
+    );
+    let mut got_txt = None;
+    for _ in 0..40 {
+        if let Some(ev) = srv_mgr.clipboard().take_incoming() {
+            got_txt = Some(ev);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let got_txt = got_txt.context("server did not receive clipboard text")?;
+    anyhow::ensure!(got_txt.payload == ClipboardPayload::Text(sample_txt.into()));
+    anyhow::ensure!(
+        !srv_mgr.clipboard().mark_local_and_check_send(th, None),
+        "echo suppression failed for text"
+    );
+
+    // 2. Host -> Client 128x96 PNG image
+    let (w, h) = (128u32, 96u32);
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for i in 0..(w * h) {
+        rgba.extend_from_slice(&[(i % 251) as u8, ((i * 5) % 251) as u8, 0x33, 0xff]);
+    }
+    let rgba_hash = hash_clipboard_rgba(w, h, &rgba);
+    let png = encode_rgba_to_png(w, h, &rgba)?;
+    let png_len = png.len();
+    let png_hash = hash_clipboard_png(&png);
+    anyhow::ensure!(
+        srv_mgr
+            .clipboard()
+            .send_payload(
+                &srv_conn,
+                rgba_hash,
+                Some(png_hash),
+                ClipboardPayload::ImagePng { width: w, height: h, png },
+            )
+            .await?
+    );
+    let mut got_img = None;
+    for _ in 0..40 {
+        if let Some(ev) = cli_mgr.clipboard().take_incoming() {
+            got_img = Some(ev);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let got_img = got_img.context("client did not receive clipboard PNG")?;
+    match got_img.payload {
+        ClipboardPayload::ImagePng { width, height, png: rx_png } => {
+            anyhow::ensure!((width, height) == (w, h));
+            let (dw, dh, decoded) = decode_png_to_rgba(&rx_png)?;
+            anyhow::ensure!((dw, dh) == (w, h) && decoded == rgba);
+        }
+        other => anyhow::bail!("unexpected payload: {other:?}"),
+    }
+
+    // 3. Per-peer disable test
+    cli_mgr.clipboard().set_enabled(false);
+    anyhow::ensure!(
+        srv_mgr
+            .clipboard()
+            .send_payload(
+                &srv_conn,
+                hash_clipboard_text("disabled-check"),
+                None,
+                ClipboardPayload::Text("disabled-check".into()),
+            )
+            .await?
+    );
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    anyhow::ensure!(
+        cli_mgr.clipboard().take_incoming().is_none(),
+        "disabled clipboard peer should drop incoming updates"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = tokio::join!(t_srv, t_cli);
+    cli_conn.close(0u32.into(), b"done");
+    srv_conn.close(0u32.into(), b"done");
+    ep_cli.close().await;
+    ep_srv.close().await;
+    let _ = std::fs::remove_dir_all(&root);
+
+    Ok(format!(
+        "3/3 clipboard sync checks PASSED over real iroh QUIC (RCLP, priority=-50):\n\
+         1. Client -> Host UTF-8 text verified + BLAKE3 echo suppression OK\n\
+         2. Host -> Client {w}x{h} PNG ({png_len} B) lossless RGBA roundtrip verified\n\
+         3. Per-peer toggle (allow_clipboard=false) cleanly dropped incoming update"
+    ))
+}
+
 fn spawn_diag_task<F>(shared: SharedHandle, ctx: egui::Context, label: &'static str, f: F)
 where
     F: FnOnce() -> Result<String> + Send + 'static,

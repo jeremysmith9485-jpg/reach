@@ -715,11 +715,13 @@ async fn run_viewer_client(
         .and_then(|g| g.file_mgr.clone())
         .map(|mgr| {
             mgr.set_allow_incoming(prefs.allow_files);
+            mgr.clipboard().set_enabled(prefs.allow_clipboard);
             let (tx, bridge) = crate::net_cfg::FileSessionBridge::start(
                 mgr,
                 conn.clone(),
                 stop.clone(),
                 Some(egui_ctx.clone()),
+                !is_local_loopback,
             );
             if let Ok(mut sg) = shared.lock() {
                 sg.client_file_tx = Some(tx);

@@ -12,6 +12,7 @@ use iroh::endpoint::{Connection, RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
 
+use crate::clipboard::{ClipboardSyncManager, STREAM_MAGIC_CLIPBOARD};
 use crate::protocol::{
     bitmap_get, bitmap_len, bitmap_missing_indices, bitmap_received_bytes, bitmap_set, blake3_hex,
     expected_chunk_len, read_chunk_header_opt, read_msg, write_msg, ChunkHeader, ChunkStreamAck,
@@ -180,6 +181,7 @@ pub struct FileTransferManager {
     records: Mutex<HashMap<u64, TransferRecord>>,
     order: Mutex<VecDeque<u64>>,
     incoming: Mutex<HashMap<u64, Arc<IncomingTransfer>>>,
+    clipboard: Arc<ClipboardSyncManager>,
 }
 
 impl std::fmt::Debug for FileTransferManager {
@@ -187,6 +189,7 @@ impl std::fmt::Debug for FileTransferManager {
         f.debug_struct("FileTransferManager")
             .field("inbox_dir", &self.inbox_dir)
             .field("allow_incoming", &self.allow_incoming.load(Ordering::Relaxed))
+            .field("clipboard_enabled", &self.clipboard.is_enabled())
             .finish()
     }
 }
@@ -205,7 +208,12 @@ impl FileTransferManager {
             records: Mutex::new(HashMap::new()),
             order: Mutex::new(VecDeque::new()),
             incoming: Mutex::new(HashMap::new()),
+            clipboard: Arc::new(ClipboardSyncManager::new()),
         }
+    }
+
+    pub fn clipboard(&self) -> &Arc<ClipboardSyncManager> {
+        &self.clipboard
     }
 
     pub fn inbox_dir(&self) -> &Path {
@@ -359,6 +367,8 @@ impl FileTransferManager {
             self.handle_incoming_ctrl(send, recv).await
         } else if magic == STREAM_MAGIC_FILE_CHUNK {
             self.handle_incoming_chunk_stream(send, recv).await
+        } else if magic == STREAM_MAGIC_CLIPBOARD {
+            self.clipboard.handle_incoming_stream(send, recv).await
         } else {
             tracing::debug!("ignoring unknown secondary bi-stream magic {:?}", magic);
             Ok(())

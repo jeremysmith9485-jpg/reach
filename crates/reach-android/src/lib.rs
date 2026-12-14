@@ -208,6 +208,24 @@ impl Default for SessionSnapshot {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct ClipboardEventInfo {
+    pub seq: u64,
+    pub kind: String,
+    pub text: String,
+    pub width: u32,
+    pub height: u32,
+    pub png_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ClipboardStatusInfo {
+    pub enabled: bool,
+    pub last_direction: String,
+    pub last_summary: String,
+    pub synced_count: u64,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct FileTransferInfo {
     pub transfer_id: u64,
     pub direction: String,
@@ -371,6 +389,11 @@ impl VideoFrameQueue {
 struct ActiveSession {
     ctrl_tx: tokio::sync::mpsc::UnboundedSender<ClientMsg>,
     file_tx: tokio::sync::mpsc::UnboundedSender<PathBuf>,
+    clip_tx: tokio::sync::mpsc::UnboundedSender<(
+        [u8; 32],
+        Option<[u8; 32]>,
+        reach_files::ClipboardPayload,
+    )>,
     stop: Arc<AtomicBool>,
     snapshot: Arc<Mutex<SessionSnapshot>>,
     live_resize: bool,
@@ -707,9 +730,11 @@ pub fn update_host_settings(
 ) -> Result<SavedHostInfo, ReachCoreError> {
     with_core_state(|state| {
         let mut store = SavedHostStore::load(state.data_dir.join("saved_hosts.json"))?;
-        let allow_files = store
-            .get(&endpoint_id)
-            .map(|h| h.settings.allow_files)
+        let existing_settings = store.get(&endpoint_id).map(|h| h.settings.clone());
+        let allow_files = existing_settings.as_ref().map(|s| s.allow_files).unwrap_or(true);
+        let allow_clipboard = existing_settings
+            .as_ref()
+            .map(|s| s.allow_clipboard)
             .unwrap_or(true);
         let settings = PerHostSettings {
             codec: str_to_codec_pref(&codec_pref),
@@ -718,6 +743,7 @@ pub fn update_host_settings(
             audio_enabled,
             live_resize,
             allow_files,
+            allow_clipboard,
         };
         if !store.update_settings(&endpoint_id, settings)? {
             return Err(core_err(format!("saved host {} not found", short_id(&endpoint_id))));
@@ -1056,6 +1082,11 @@ pub fn start_session(
     let input_state = Arc::new(Mutex::new(input::AndroidInputState::new()));
     let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<ClientMsg>();
     let (file_tx, mut file_rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+    let (clip_tx, mut clip_rx) = tokio::sync::mpsc::unbounded_channel::<(
+        [u8; 32],
+        Option<[u8; 32]>,
+        reach_files::ClipboardPayload,
+    )>();
 
     {
         let mut slot = session_slot()
@@ -1064,6 +1095,7 @@ pub fn start_session(
         *slot = Some(ActiveSession {
             ctrl_tx: ctrl_tx.clone(),
             file_tx,
+            clip_tx,
             stop: stop.clone(),
             snapshot: snapshot.clone(),
             live_resize: settings.live_resize,
@@ -1096,6 +1128,7 @@ pub fn start_session(
             ctrl_bg,
             &mut ctrl_rx,
             &mut file_rx,
+            &mut clip_rx,
             file_mgr,
             vq_bg,
             am_bg,
@@ -1130,6 +1163,11 @@ async fn run_android_session(
     ctrl_tx: tokio::sync::mpsc::UnboundedSender<ClientMsg>,
     ctrl_rx: &mut tokio::sync::mpsc::UnboundedReceiver<ClientMsg>,
     file_rx: &mut tokio::sync::mpsc::UnboundedReceiver<PathBuf>,
+    clip_rx: &mut tokio::sync::mpsc::UnboundedReceiver<(
+        [u8; 32],
+        Option<[u8; 32]>,
+        reach_files::ClipboardPayload,
+    )>,
     file_mgr: Arc<reach_files::FileTransferManager>,
     video_queue: Arc<VideoFrameQueue>,
     audio_muted: Arc<AtomicBool>,
@@ -1150,6 +1188,7 @@ async fn run_android_session(
         *g = Some(conn.clone());
     }
     file_mgr.set_allow_incoming(settings.allow_files);
+    file_mgr.clipboard().set_enabled(settings.allow_clipboard);
     let file_accept_task = file_mgr.spawn_accept_loop(conn.clone(), stop.clone());
     let (mut send_stream, mut recv_stream) = conn.open_bi().await?;
 
@@ -1270,6 +1309,15 @@ async fn run_android_session(
                 tokio::spawn(async move {
                     if let Err(e) = mgr_f.send_file(&conn_f, path).await {
                         tracing::warn!("Android file send failed: {e:#}");
+                    }
+                });
+            }
+            Some((canon_h, sec_h, payload)) = clip_rx.recv() => {
+                let mgr_c = Arc::clone(&file_mgr);
+                let conn_c = conn.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = mgr_c.clipboard().send_payload(&conn_c, canon_h, sec_h, payload).await {
+                        tracing::debug!("Android clipboard send failed: {e:#}");
                     }
                 });
             }
@@ -1789,6 +1837,121 @@ pub fn clear_finished_file_transfers() {
         s.file_mgr.clear_finished();
         Ok(())
     });
+}
+
+#[uniffi::export]
+pub fn get_allow_clipboard_sync() -> bool {
+    with_core_state(|s| Ok(s.file_mgr.clipboard().is_enabled())).unwrap_or(true)
+}
+
+#[uniffi::export]
+pub fn set_allow_clipboard_sync(allow: bool) {
+    let _ = with_core_state(|s| {
+        s.file_mgr.clipboard().set_enabled(allow);
+        Ok(())
+    });
+}
+
+#[uniffi::export]
+pub fn get_clipboard_status() -> ClipboardStatusInfo {
+    with_core_state(|s| {
+        let st = s.file_mgr.clipboard().status();
+        Ok(ClipboardStatusInfo {
+            enabled: st.enabled,
+            last_direction: match st.last_direction {
+                Some(reach_files::TransferDirection::Send) => "send".into(),
+                Some(reach_files::TransferDirection::Receive) => "receive".into(),
+                None => String::new(),
+            },
+            last_summary: st.last_summary,
+            synced_count: st.synced_count,
+        })
+    })
+    .unwrap_or(ClipboardStatusInfo {
+        enabled: true,
+        last_direction: String::new(),
+        last_summary: String::new(),
+        synced_count: 0,
+    })
+}
+
+#[uniffi::export]
+pub fn take_incoming_clipboard() -> Option<ClipboardEventInfo> {
+    let ev = with_core_state(|s| Ok(s.file_mgr.clipboard().take_incoming())).ok()??;
+    Some(match ev.payload {
+        reach_files::ClipboardPayload::Text(text) => ClipboardEventInfo {
+            seq: ev.seq,
+            kind: "text".into(),
+            text,
+            width: 0,
+            height: 0,
+            png_bytes: Vec::new(),
+        },
+        reach_files::ClipboardPayload::ImagePng { width, height, png } => ClipboardEventInfo {
+            seq: ev.seq,
+            kind: "image_png".into(),
+            text: String::new(),
+            width,
+            height,
+            png_bytes: png,
+        },
+    })
+}
+
+#[uniffi::export]
+pub fn send_clipboard_text(text: String) -> Result<bool, ReachCoreError> {
+    if text.is_empty() || text.len() > reach_files::MAX_CLIPBOARD_BYTES {
+        return Ok(false);
+    }
+    let mgr = with_core_state(|s| Ok(Arc::clone(&s.file_mgr)))?;
+    let h = reach_files::hash_clipboard_text(&text);
+    if !mgr.clipboard().mark_local_and_check_send(h, None) {
+        return Ok(false);
+    }
+    let Ok(slot) = session_slot().lock() else {
+        return Err(core_err("session slot lock poisoned"));
+    };
+    let Some(active) = slot.as_ref() else {
+        return Ok(false);
+    };
+    active
+        .clip_tx
+        .send((h, None, reach_files::ClipboardPayload::Text(text)))
+        .map_err(|_| core_err("session clipboard channel closed"))?;
+    Ok(true)
+}
+
+#[uniffi::export]
+pub fn send_clipboard_image_png(png_bytes: Vec<u8>) -> Result<bool, ReachCoreError> {
+    if png_bytes.is_empty() || png_bytes.len() > reach_files::MAX_CLIPBOARD_BYTES {
+        return Ok(false);
+    }
+    let (width, height, rgba) = reach_files::decode_png_to_rgba(&png_bytes)?;
+    let canon_hash = reach_files::hash_clipboard_rgba(width, height, &rgba);
+    let png_hash = reach_files::hash_clipboard_png(&png_bytes);
+    let mgr = with_core_state(|s| Ok(Arc::clone(&s.file_mgr)))?;
+    if !mgr.clipboard().mark_local_and_check_send(canon_hash, Some(png_hash)) {
+        return Ok(false);
+    }
+    let Ok(slot) = session_slot().lock() else {
+        return Err(core_err("session slot lock poisoned"));
+    };
+    let Some(active) = slot.as_ref() else {
+        return Ok(false);
+    };
+    active
+        .clip_tx
+        .send((
+            canon_hash,
+            Some(png_hash),
+            reach_files::ClipboardPayload::ImagePng {
+                width,
+                height,
+                png: png_bytes,
+            },
+        ))
+        .map_err(|_| core_err("session clipboard channel closed"))?;
+    Ok(true)
 }
 
 #[uniffi::export]
