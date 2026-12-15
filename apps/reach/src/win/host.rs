@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,8 +16,8 @@ use reach_net::trust::{
     now_unix_secs, short_id, PairingSession, PairingTicket, TrustedPeerStore,
 };
 use reach_proto::control::{
-    encode_frame, ClientCaps, ClientMsg, Codec, DisplayRequest, FrameDecoder, HostMsg, MouseMode,
-    MouseModePolicy,
+    encode_frame, ClientCaps, ClientMsg, Codec, ColorTransfer, DisplayRequest, FrameDecoder,
+    HdrStaticMetadata, HostMsg, MouseMode, MouseModePolicy,
 };
 use reach_proto::datagram::{
     self, DatagramKind, GamepadStateDatagram, MicAudioHeader, MouseAbs, MouseRel, VideoFlags,
@@ -830,8 +830,9 @@ async fn handle_session(
         None
     };
 
+    let init_hz = resolve_target_hz(initial_display.refresh_mhz, settings.target_fps);
     if is_virtual && settings.live_resize_virtual {
-        if let Err(e) = vdd::set_mode(initial_display.width, initial_display.height, 60) {
+        if let Err(e) = vdd::set_mode(initial_display.width, initial_display.height, init_hz) {
             tracing::warn!("initial VDD resize failed: {e:#}");
             if format!("{e:#}").contains("SETMODE_ACCESS_DENIED") {
                 if let Ok(mut g) = shared.lock() {
@@ -909,6 +910,9 @@ async fn handle_session(
         (settings.bitrate_mbps as u64 * 1_000_000).max(3_000_000),
     ));
     let client_live_resize = Arc::new(AtomicBool::new(settings.live_resize_virtual));
+    let target_refresh_hz = Arc::new(AtomicU32::new(init_hz));
+    let client_hdr_supported = Arc::new(AtomicBool::new(false));
+    let client_hdr_enabled = Arc::new(AtomicBool::new(false));
     let (file_bridge, dnd_bridge) = match shared
         .lock()
         .ok()
@@ -1045,6 +1049,10 @@ async fn handle_session(
         let master_stop = master_stop.clone();
         let client_max_bps = client_max_bps.clone();
         let client_live_resize = client_live_resize.clone();
+        let target_refresh_hz = target_refresh_hz.clone();
+        let client_hdr_supported = client_hdr_supported.clone();
+        let client_hdr_enabled = client_hdr_enabled.clone();
+        let host_target_fps = settings.target_fps;
         let host_live_resize = settings.live_resize_virtual;
         let target_dev_ctrl = target_device.clone();
         let dnd_ctrl = dnd_bridge.clone();
@@ -1062,11 +1070,27 @@ async fn handle_session(
                         | ClientMsg::PairRequest { .. }
                         | ClientMsg::StatusProbe => {}
                         ClientMsg::SetStreamPrefs { max_bitrate_mbps, live_resize } => {
-                            let bps = (max_bitrate_mbps as u64 * 1_000_000).clamp(3_000_000, 80_000_000);
+                            let bps = (max_bitrate_mbps as u64 * 1_000_000).clamp(3_000_000, 120_000_000);
                             client_max_bps.store(bps, Ordering::Relaxed);
                             client_live_resize.store(host_live_resize && live_resize, Ordering::Relaxed);
                         }
+                        ClientMsg::SetVideoColorPrefs {
+                            target_refresh_mhz,
+                            hdr_p010_supported,
+                            hdr_enabled,
+                        } => {
+                            let hz = resolve_target_hz(target_refresh_mhz, host_target_fps);
+                            target_refresh_hz.store(hz, Ordering::Relaxed);
+                            client_hdr_supported.store(hdr_p010_supported, Ordering::Relaxed);
+                            client_hdr_enabled.store(hdr_enabled, Ordering::Relaxed);
+                        }
                         ClientMsg::Resize(req) => {
+                            if req.refresh_mhz > 0 {
+                                target_refresh_hz.store(
+                                    resolve_target_hz(req.refresh_mhz, host_target_fps),
+                                    Ordering::Relaxed,
+                                );
+                            }
                             *pending_resize.lock().unwrap() = Some((req, Instant::now()));
                         }
                         ClientMsg::ForceResize => {
@@ -1310,6 +1334,9 @@ async fn handle_session(
         let abr_kf_reqs = abr_kf_reqs.clone();
         let client_max_bps = client_max_bps.clone();
         let client_live_resize = client_live_resize.clone();
+        let target_refresh_hz = target_refresh_hz.clone();
+        let client_hdr_supported = client_hdr_supported.clone();
+        let client_hdr_enabled = client_hdr_enabled.clone();
         std::thread::Builder::new()
             .name("reach-host-capture".into())
             .spawn(move || {
@@ -1331,6 +1358,9 @@ async fn handle_session(
                     pending_resize,
                     client_max_bps,
                     client_live_resize,
+                    target_refresh_hz,
+                    client_hdr_supported,
+                    client_hdr_enabled,
                     !caps.cursor_forwarding,
                     egui_ctx,
                     is_service,
@@ -1384,6 +1414,44 @@ async fn handle_session(
     Ok(())
 }
 
+fn resolve_target_hz(req_mhz: u32, cap_fps: u32) -> u32 {
+    if cap_fps > 0 {
+        return cap_fps.clamp(30, 144);
+    }
+    if req_mhz >= 30_000 {
+        (req_mhz / 1000).clamp(30, 144)
+    } else {
+        60
+    }
+}
+
+fn emit_stream_color_info(
+    msg_tx: &mpsc::UnboundedSender<HostMsg>,
+    target_device: &str,
+    stream_gen: u8,
+    is_10bit: bool,
+) {
+    let hdr_metadata = if is_10bit {
+        let (_, max_nits) = vdd::query_monitor_hdr_info(target_device);
+        let mut meta = HdrStaticMetadata::default_bt2020_1000nit();
+        meta.max_luminance_nits = max_nits as u32;
+        meta.max_cll_nits = max_nits as u16;
+        Some(meta)
+    } else {
+        None
+    };
+    let _ = msg_tx.send(HostMsg::StreamColorInfo {
+        stream_gen,
+        bit_depth: if is_10bit { 10 } else { 8 },
+        transfer: if is_10bit {
+            ColorTransfer::Hdr10PqBt2020
+        } else {
+            ColorTransfer::SdrBt709
+        },
+        hdr_metadata,
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn capture_encode_loop(
     conn: Connection,
@@ -1403,6 +1471,9 @@ fn capture_encode_loop(
     pending_resize: Arc<Mutex<Option<(DisplayRequest, Instant)>>>,
     client_max_bps: Arc<AtomicU64>,
     client_live_resize: Arc<AtomicBool>,
+    target_refresh_hz: Arc<AtomicU32>,
+    client_hdr_supported: Arc<AtomicBool>,
+    client_hdr_enabled: Arc<AtomicBool>,
     capture_cursor: bool,
     egui_ctx: Option<egui::Context>,
     is_service: bool,
@@ -1410,7 +1481,17 @@ fn capture_encode_loop(
     if is_service {
         crate::win::service::attach_to_input_desktop();
     }
-    let mut cap = Capturer::open(settings.capture_backend, &target_device, capture_cursor)?;
+    let mut cur_hz = target_refresh_hz.load(Ordering::Relaxed).clamp(30, 144);
+    let initial_hdr = (settings.hdr_p010 || client_hdr_enabled.load(Ordering::Relaxed))
+        && client_hdr_supported.load(Ordering::Relaxed)
+        && codec != Codec::H264;
+    let mut want_hdr = initial_hdr;
+    let mut cap = Capturer::open_with_hdr(
+        settings.capture_backend,
+        &target_device,
+        capture_cursor,
+        settings.hdr_p010,
+    )?;
     tracing::info!("host capturer adapter: {}", cap.adapter_name());
     if settings.gpu_priority {
         gpu_priority::raise(cap.device());
@@ -1426,17 +1507,19 @@ fn capture_encode_loop(
     let mut last_abr_tick = Instant::now();
 
     let (mut cur_w, mut cur_h) = cap.size();
-    let mut enc = AmfEncoder::new(
+    let mut enc = AmfEncoder::new_with_input_format(
         &rt,
         cap.device(),
         &EncoderConfig {
             codec,
             width: cur_w & !1,
             height: cur_h & !1,
-            fps: 60,
+            fps: cur_hz,
             bitrate: abr.current_bps(),
+            hdr_p010: want_hdr,
         },
         true,
+        cap.dxgi_format(),
     )?;
 
     let mut stream_gen: u8 = 0;
@@ -1445,8 +1528,9 @@ fn capture_encode_loop(
         codec,
         width: cur_w & !1,
         height: cur_h & !1,
-        refresh_mhz: 60_000,
+        refresh_mhz: cur_hz * 1000,
     });
+    emit_stream_color_info(&msg_tx, &target_device, stream_gen, enc.is_10bit);
 
     let mut frame_id = 0u32;
     let mut gen_frames = 0u64;
@@ -1525,7 +1609,8 @@ fn capture_encode_loop(
                     let rw = (req.width & !1).clamp(640, 7680);
                     let rh = (req.height & !1).clamp(480, 4320);
                     if (rw, rh) != (cur_w & !1, cur_h & !1) {
-                        if let Err(e) = vdd::set_mode(rw, rh, 60) {
+                        let req_hz = target_refresh_hz.load(Ordering::Relaxed).clamp(30, 144);
+                        if let Err(e) = vdd::set_mode(rw, rh, req_hz) {
                             tracing::warn!("live resize to {rw}x{rh} failed: {e:#}");
                             if format!("{e:#}").contains("SETMODE_ACCESS_DENIED") {
                                 if let Ok(mut g) = shared.lock() {
@@ -1542,7 +1627,8 @@ fn capture_encode_loop(
                     let rw = (req.width & !1).clamp(640, 7680);
                     let rh = (req.height & !1).clamp(480, 4320);
                     if (rw, rh) != (cur_w & !1, cur_h & !1) {
-                        if let Err(e) = vdd::set_mode(rw, rh, 60) {
+                        let req_hz = target_refresh_hz.load(Ordering::Relaxed).clamp(30, 144);
+                        if let Err(e) = vdd::set_mode(rw, rh, req_hz) {
                             tracing::warn!("deferred resize to {rw}x{rh} failed: {e:#}");
                             if format!("{e:#}").contains("SETMODE_ACCESS_DENIED") {
                                 if let Ok(mut g) = shared.lock() {
@@ -1557,8 +1643,51 @@ fn capture_encode_loop(
             }
         }
 
+        // Dynamic refresh-rate or HDR P010 transition requested via SetVideoColorPrefs / Resize.
+        let desired_hz = target_refresh_hz.load(Ordering::Relaxed).clamp(30, 144);
+        let desired_hdr = (settings.hdr_p010 || client_hdr_enabled.load(Ordering::Relaxed))
+            && client_hdr_supported.load(Ordering::Relaxed)
+            && codec != Codec::H264;
+        if desired_hz != cur_hz || desired_hdr != want_hdr {
+            if desired_hz != cur_hz && is_virtual && settings.live_resize_virtual && !resize_frozen {
+                let _ = vdd::set_mode(cur_w & !1, cur_h & !1, desired_hz);
+            }
+            cur_hz = desired_hz;
+            want_hdr = desired_hdr;
+            stream_gen = stream_gen.wrapping_add(1);
+            gen_frames = 0;
+            enc = AmfEncoder::new_with_input_format(
+                &rt,
+                cap.device(),
+                &EncoderConfig {
+                    codec,
+                    width: cur_w & !1,
+                    height: cur_h & !1,
+                    fps: cur_hz,
+                    bitrate: abr.current_bps(),
+                    hdr_p010: want_hdr,
+                },
+                true,
+                cap.dxgi_format(),
+            )?;
+            force_keyframe.store(true, Ordering::Relaxed);
+            let _ = msg_tx.send(HostMsg::StreamStart {
+                stream_gen,
+                codec,
+                width: cur_w & !1,
+                height: cur_h & !1,
+                refresh_mhz: cur_hz * 1000,
+            });
+            emit_stream_color_info(&msg_tx, &target_device, stream_gen, enc.is_10bit);
+        }
+
         // Poll cursor shape & mode even when desktop is static.
-        if last_cursor_poll.elapsed() >= Duration::from_millis(16) {
+        let cursor_interval = if cur_hz >= 100 {
+            Duration::from_millis(8)
+        } else {
+            Duration::from_millis(16)
+        };
+        if last_cursor_poll.elapsed() >= cursor_interval {
             last_cursor_poll = Instant::now();
             let pol = *mouse_policy.lock().unwrap();
             cursor_msgs.clear();
@@ -1601,28 +1730,33 @@ fn capture_encode_loop(
             }
         }
 
-        let Some(frame) = cap.acquire(16)? else {
+        let acq_timeout = if cur_hz >= 100 { 6 } else { 14 };
+        let Some(frame) = cap.acquire(acq_timeout)? else {
             continue;
         };
 
         let fw = frame.width & !1;
         let fh = frame.height & !1;
-        if (fw, fh) != (cur_w & !1, cur_h & !1) && fw >= 64 && fh >= 64 {
+        if ((fw, fh) != (cur_w & !1, cur_h & !1) && fw >= 64 && fh >= 64)
+            || frame.dxgi_format != enc.capture_format
+        {
             cur_w = fw;
             cur_h = fh;
             stream_gen = stream_gen.wrapping_add(1);
             gen_frames = 0;
-            enc = AmfEncoder::new(
+            enc = AmfEncoder::new_with_input_format(
                 &rt,
                 cap.device(),
                 &EncoderConfig {
                     codec,
                     width: cur_w,
                     height: cur_h,
-                    fps: 60,
+                    fps: cur_hz,
                     bitrate: abr.current_bps(),
+                    hdr_p010: want_hdr,
                 },
                 true,
+                frame.dxgi_format,
             )?;
             force_keyframe.store(true, Ordering::Relaxed);
             let _ = msg_tx.send(HostMsg::StreamStart {
@@ -1630,8 +1764,9 @@ fn capture_encode_loop(
                 codec,
                 width: cur_w,
                 height: cur_h,
-                refresh_mhz: 60_000,
+                refresh_mhz: cur_hz * 1000,
             });
+            emit_stream_color_info(&msg_tx, &target_device, stream_gen, enc.is_10bit);
             last_rect = monitor_rect_for_device(&target_device);
         }
 
@@ -1662,11 +1797,15 @@ fn capture_encode_loop(
             parity_permille: parity_permille as u32,
             min_parity: 1,
         })?;
+        let mut flag_bits = if is_kf { VideoFlags::KEYFRAME } else { 0 };
+        if enc.is_10bit {
+            flag_bits |= VideoFlags::HDR_10BIT;
+        }
         let meta = FrameMeta {
             frame_id,
             capture_ts_us: cap_ts,
             stream_gen,
-            flags: VideoFlags(if is_kf { VideoFlags::KEYFRAME } else { 0 }),
+            flags: VideoFlags(flag_bits),
         };
         pk.packetize(&bits, meta, |d| {
             let now = Instant::now();
@@ -1694,9 +1833,15 @@ fn capture_encode_loop(
                 .as_ref()
                 .map(|s| format!(" | sim-drop {}/{}", s.dropped_loss, s.dropped_cap))
                 .unwrap_or_default();
+            let fmt_tag = if enc.is_10bit {
+                "P010-HDR"
+            } else if enc.bgra_direct {
+                "BGRA"
+            } else {
+                "NV12"
+            };
             let line = format!(
-                "[{path_badge}] {codec:?} {cur_w}x{cur_h} ({}) | {sent_frames} fps {mbps:.1} Mbps (target {:.1}M fec {:.0}%) | enc p50 {p50:.2}ms p99 {p99:.2}ms | bp-drops {dropped_bp}{sim_tag}",
-                if enc.bgra_direct { "BGRA" } else { "NV12" },
+                "[{path_badge}] {codec:?} {cur_w}x{cur_h}@{cur_hz}Hz ({fmt_tag}) | {sent_frames} fps {mbps:.1} Mbps (target {:.1}M fec {:.0}%) | enc p50 {p50:.2}ms p99 {p99:.2}ms | bp-drops {dropped_bp}{sim_tag}",
                 abr.current_bps() as f64 / 1e6,
                 parity_permille as f64 / 10.0,
                 path_badge = path.label,

@@ -7,9 +7,9 @@
 
 use anyhow::{Context, Result};
 
-/// WGSL shader rendering either planar BT.709 NV12 (`y_tex` + `uv_tex`, `mode == 0`)
-/// or `bgra_tex` (`mode == 1`) inside `video_rect`, plus optional alpha-blended
-/// `overlay_tex` inside `overlay_rect`.
+/// WGSL shader rendering planar BT.709 NV12 (`y_tex` + `uv_tex`, `mode == 0`),
+/// P010 10-bit (`mode == 3`), or `bgra_tex` (`mode == 1`) inside `video_rect`, plus optional
+/// alpha-blended `overlay_tex` inside `overlay_rect`.
 ///
 /// Authored directly in Vulkan clip coordinates (`y = -1` top, `y = +1` bottom)
 /// so SPIR-V emission uses `WriterFlags::empty()` without Y-flipping.
@@ -19,8 +19,8 @@ struct PresenterParams {
     overlay_rect: vec4<f32>,
     mode: u32,
     overlay_enabled: u32,
-    _pad0: u32,
-    _pad1: u32,
+    color_space: u32,
+    max_nits: f32,
 };
 
 @group(0) @binding(0) var samp: sampler;
@@ -34,6 +34,18 @@ struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
 };
+
+fn pq_eotf(e: vec3<f32>) -> vec3<f32> {
+    let m1 = 2610.0 / 16384.0;
+    let m2 = 2523.0 / 4096.0 * 128.0;
+    let c1 = 3424.0 / 4096.0;
+    let c2 = 2413.0 / 4096.0 * 32.0;
+    let c3 = 2392.0 / 4096.0 * 32.0;
+    let ep = pow(clamp(e, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / m2));
+    let num = max(ep - vec3<f32>(c1), vec3<f32>(0.0));
+    let den = max(vec3<f32>(c2) - c3 * ep, vec3<f32>(1e-5));
+    return pow(num / den, vec3<f32>(1.0 / m1)) * 10000.0;
+}
 
 @vertex
 fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
@@ -68,6 +80,32 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let g = clamp(y_val - 0.213249 * cb - 0.532909 * cr, 0.0, 1.0);
             let b = clamp(y_val + 2.112402 * cb, 0.0, 1.0);
             color = vec3<f32>(r, g, b);
+        } else if (params.mode == 3u) {
+            let y_raw = textureSampleLevel(y_tex, samp, v_uv, 0.0).r;
+            let uv_raw = textureSampleLevel(uv_tex, samp, v_uv, 0.0).rg;
+            let y_val = clamp((y_raw - (64.0 / 1023.0)) * (1023.0 / 876.0), 0.0, 1.0);
+            let cb = (uv_raw.x - (512.0 / 1023.0)) * (1023.0 / 896.0);
+            let cr = (uv_raw.y - (512.0 / 1023.0)) * (1023.0 / 896.0);
+            if (params.color_space == 0u) {
+                let r = clamp(y_val + 1.5748 * cr, 0.0, 1.0);
+                let g = clamp(y_val - 0.1873 * cb - 0.4681 * cr, 0.0, 1.0);
+                let b = clamp(y_val + 1.8556 * cb, 0.0, 1.0);
+                color = vec3<f32>(r, g, b);
+            } else {
+                let r_pq = clamp(y_val + 1.4746 * cr, 0.0, 1.0);
+                let g_pq = clamp(y_val - 0.16455 * cb - 0.57135 * cr, 0.0, 1.0);
+                let b_pq = clamp(y_val + 1.8814 * cb, 0.0, 1.0);
+                if (params.color_space == 2u) {
+                    color = vec3<f32>(r_pq, g_pq, b_pq);
+                } else {
+                    let lin2020 = pq_eotf(vec3<f32>(r_pq, g_pq, b_pq)) / max(params.max_nits, 200.0) * 1.4;
+                    let r709 = max(1.6605 * lin2020.r - 0.5876 * lin2020.g - 0.0728 * lin2020.b, 0.0);
+                    let g709 = max(-0.1246 * lin2020.r + 1.1329 * lin2020.g - 0.0083 * lin2020.b, 0.0);
+                    let b709 = max(-0.0182 * lin2020.r - 0.1006 * lin2020.g + 1.1187 * lin2020.b, 0.0);
+                    let mapped = vec3<f32>(r709, g709, b709) / (vec3<f32>(1.0) + vec3<f32>(r709, g709, b709));
+                    color = pow(clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+                }
+            }
         } else {
             color = textureSampleLevel(bgra_tex, samp, v_uv, 0.0).rgb;
         }
@@ -94,7 +132,8 @@ pub struct PresenterParamsGpu {
     pub overlay_rect: [f32; 4],
     pub mode: u32,
     pub overlay_enabled: u32,
-    pub _pad: [u32; 2],
+    pub color_space: u32,
+    pub max_nits: f32,
 }
 
 impl PresenterParamsGpu {

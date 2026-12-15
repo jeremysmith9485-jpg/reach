@@ -19,6 +19,7 @@ use reach_media::presenter_assets::{
 };
 use reach_media::{DecodedFrame, ExternalNv12SlotDesc};
 use reach_net::hosts::PresentationMode;
+use reach_proto::control::ColorTransfer;
 
 const FRAMES_IN_FLIGHT: usize = 2;
 const EXT_RING_SLOTS: usize = 2;
@@ -113,6 +114,9 @@ pub struct VulkanPresenter {
 
     ext_ring: Option<ExternalNv12Ring>,
     ext_generation: u64,
+    stream_transfer: ColorTransfer,
+    stream_max_nits: f32,
+    is_p010_tex: bool,
 }
 
 // VulkanPresenter is owned and driven exclusively from the single Wayland event-loop thread.
@@ -306,6 +310,9 @@ impl VulkanPresenter {
             frame_cursor: 0,
             ext_ring: None,
             ext_generation: 0,
+            stream_transfer: ColorTransfer::SdrBt709,
+            stream_max_nits: 1000.0,
+            is_p010_tex: false,
         };
 
         presenter.transition_initial_textures()?;
@@ -339,6 +346,11 @@ impl VulkanPresenter {
         let w = self.swapchain_extent.width.max(2);
         let h = self.swapchain_extent.height.max(2);
         self.recreate_swapchain(w, h, mode)
+    }
+
+    pub fn set_stream_color(&mut self, transfer: ColorTransfer, max_nits: f32) {
+        self.stream_transfer = transfer;
+        self.stream_max_nits = max_nits.max(200.0);
     }
 
     /// Allocate a 2-slot `DEVICE_LOCAL` NV12 export ring (`OPAQUE_FD`) so CUDA/NVDEC
@@ -480,11 +492,13 @@ impl VulkanPresenter {
         let fw = frame.width().max(2);
         let fh = frame.height().max(2);
         let mut desc_dirty = false;
-        let is_nv12 = !matches!(frame, DecodedFrame::Bgra(_));
+        let is_p010 = matches!(frame, DecodedFrame::P010(_));
+        let is_planar_yuv = !matches!(frame, DecodedFrame::Bgra(_));
 
-        if is_nv12 {
-            if self.y_tex.width != fw || self.y_tex.height != fh {
-                self.replace_video_nv12_textures(fw, fh)?;
+        if is_planar_yuv {
+            if self.y_tex.width != fw || self.y_tex.height != fh || self.is_p010_tex != is_p010 {
+                self.replace_video_yuv_textures(fw, fh, is_p010)?;
+                self.is_p010_tex = is_p010;
                 desc_dirty = true;
             }
         } else if self.bgra_tex.width != fw || self.bgra_tex.height != fh {
@@ -517,6 +531,7 @@ impl VulkanPresenter {
         let video_bytes = match frame {
             DecodedFrame::GpuNv12(_) => 0usize,
             DecodedFrame::Nv12(nv) => nv.y.len() + nv.uv.len(),
+            DecodedFrame::P010(p) => p.y.len() + p.uv.len(),
             DecodedFrame::Bgra(b) => b.data.len(),
         };
         let ov_bytes = if upload_overlay {
@@ -541,6 +556,15 @@ impl VulkanPresenter {
                         nv.uv.len(),
                     );
                     ov_offset = (nv.y.len() + nv.uv.len()) as u64;
+                }
+                DecodedFrame::P010(p) => {
+                    std::ptr::copy_nonoverlapping(p.y.as_ptr(), mapped, p.y.len());
+                    std::ptr::copy_nonoverlapping(
+                        p.uv.as_ptr(),
+                        mapped.add(p.y.len()),
+                        p.uv.len(),
+                    );
+                    ov_offset = (p.y.len() + p.uv.len()) as u64;
                 }
                 DecodedFrame::Bgra(b) => {
                     std::ptr::copy_nonoverlapping(b.data.as_ptr(), mapped, b.data.len());
@@ -596,12 +620,21 @@ impl VulkanPresenter {
             [0.0, 0.0, 0.0, 0.0]
         };
 
+        let frame_is_hdr = matches!(frame, DecodedFrame::P010(p) if p.is_hdr_pq);
+        let hdr_tonemap = is_p010 && (frame_is_hdr || self.stream_transfer == ColorTransfer::Hdr10PqBt2020);
         let params = PresenterParamsGpu {
             video_rect,
             overlay_rect,
-            mode: if is_nv12 { 0 } else { 1 },
+            mode: if is_p010 {
+                3
+            } else if is_planar_yuv {
+                0
+            } else {
+                1
+            },
             overlay_enabled: u32::from(overlay.is_some()),
-            _pad: [0, 0],
+            color_space: if hdr_tonemap { 1 } else { 0 },
+            max_nits: self.stream_max_nits.max(200.0),
         };
         unsafe {
             std::ptr::copy_nonoverlapping(
@@ -636,13 +669,13 @@ impl VulkanPresenter {
                     .and_then(|r| r.slots.get(slot.slot_index))
                     .map(|s| s.buffer);
                 if let Some(ext_buf) = valid_ring {
-                    self.record_nv12_upload(
+                    self.record_planar_upload(
                         cmd,
                         ext_buf,
                         0,
                         slot.y_stride,
                         slot.uv_offset,
-                        slot.uv_stride,
+                        (slot.uv_stride / 2).max(fw / 2),
                         fw,
                         fh,
                     );
@@ -652,13 +685,25 @@ impl VulkanPresenter {
                 }
             }
             DecodedFrame::Nv12(nv) => {
-                self.record_nv12_upload(
+                self.record_planar_upload(
                     cmd,
                     staging_buf,
                     0,
                     nv.y_stride,
                     nv.y.len() as u64,
-                    nv.uv_stride,
+                    (nv.uv_stride / 2).max(fw / 2),
+                    fw,
+                    fh,
+                );
+            }
+            DecodedFrame::P010(p) => {
+                self.record_planar_upload(
+                    cmd,
+                    staging_buf,
+                    0,
+                    (p.y_stride / 2).max(fw),
+                    p.y.len() as u64,
+                    (p.uv_stride / 4).max(fw / 2),
                     fw,
                     fh,
                 );
@@ -751,14 +796,14 @@ impl VulkanPresenter {
         Ok(())
     }
 
-    fn record_nv12_upload(
+    fn record_planar_upload(
         &self,
         cmd: vk::CommandBuffer,
         buf: vk::Buffer,
         y_offset: u64,
         y_row_texels: u32,
         uv_offset: u64,
-        uv_row_bytes: u32,
+        uv_row_texels: u32,
         fw: u32,
         fh: u32,
     ) {
@@ -795,10 +840,9 @@ impl VulkanPresenter {
                 layer_count: 1,
             })
             .image_extent(vk::Extent3D { width: fw, height: fh, depth: 1 });
-        // Note: R8G8_UNORM is 2 bytes per texel, so `buffer_row_length` in texels is uv_row_bytes / 2.
         let copy_uv = vk::BufferImageCopy::default()
             .buffer_offset(uv_offset)
-            .buffer_row_length((uv_row_bytes / 2).max(fw / 2))
+            .buffer_row_length(uv_row_texels.max(fw / 2))
             .image_subresource(vk::ImageSubresourceLayers {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
                 mip_level: 0,
@@ -1151,16 +1195,12 @@ impl VulkanPresenter {
         Ok(())
     }
 
-    fn replace_video_nv12_textures(&mut self, w: u32, h: u32) -> Result<()> {
+    fn replace_video_yuv_textures(&mut self, w: u32, h: u32, p010: bool) -> Result<()> {
         unsafe { self.device.device_wait_idle() }?;
-        let new_y = create_image(&self.device, &self.mem_props, w, h, vk::Format::R8_UNORM)?;
-        let new_uv = create_image(
-            &self.device,
-            &self.mem_props,
-            w / 2,
-            h / 2,
-            vk::Format::R8G8_UNORM,
-        )?;
+        let y_fmt = if p010 { vk::Format::R16_UNORM } else { vk::Format::R8_UNORM };
+        let uv_fmt = if p010 { vk::Format::R16G16_UNORM } else { vk::Format::R8G8_UNORM };
+        let new_y = create_image(&self.device, &self.mem_props, w, h, y_fmt)?;
+        let new_uv = create_image(&self.device, &self.mem_props, w / 2, h / 2, uv_fmt)?;
         let old_y = std::mem::replace(&mut self.y_tex, new_y);
         let old_uv = std::mem::replace(&mut self.uv_tex, new_uv);
         destroy_gpu_image(&self.device, old_y);

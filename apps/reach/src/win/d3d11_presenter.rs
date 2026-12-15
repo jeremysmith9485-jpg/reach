@@ -16,8 +16,9 @@ use reach_media::mf_dec::{probe_d3d11va, D3D11VaProbe};
 use reach_media::presenter_assets::{
     compute_aspect_fit_rect, OverlaySurface, PresenterParamsGpu,
 };
-use reach_media::{D3D11Nv12Frame, DecodedFrame};
+use reach_media::{D3D11Nv12Frame, D3D11P010Frame, DecodedFrame};
 use reach_net::hosts::PresentationMode;
+use reach_proto::control::HdrStaticMetadata;
 use windows::core::{s, Interface, PCSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, HWND};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -27,9 +28,11 @@ use windows::Win32::Graphics::Direct3D::{
 };
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12,
-    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM,
-    DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+    DXGI_ALPHA_MODE_IGNORE, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_FORMAT_R10G10B10A2_UNORM,
+    DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
+    DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::Threading::WaitForSingleObjectEx;
@@ -40,8 +43,8 @@ cbuffer PresenterParams : register(b0) {
     float4 overlay_rect;
     uint   mode;
     uint   overlay_enabled;
-    uint   _pad0;
-    uint   _pad1;
+    uint   color_space;
+    float  max_nits;
 };
 
 SamplerState samp : register(s0);
@@ -54,6 +57,18 @@ struct VsOut {
     float4 pos : SV_POSITION;
     float2 uv  : TEXCOORD0;
 };
+
+float3 pq_eotf(float3 e) {
+    float m1 = 2610.0 / 16384.0;
+    float m2 = 2523.0 / 4096.0 * 128.0;
+    float c1 = 3424.0 / 4096.0;
+    float c2 = 2413.0 / 4096.0 * 32.0;
+    float c3 = 2392.0 / 4096.0 * 32.0;
+    float3 ep = pow(saturate(e), 1.0 / m2);
+    float3 num = max(ep - c1, 0.0);
+    float3 den = max(c2 - c3 * ep, 1e-5);
+    return pow(num / den, 1.0 / m1) * 10000.0;
+}
 
 VsOut vs_main(uint vid : SV_VertexID) {
     VsOut o;
@@ -86,6 +101,32 @@ float4 ps_main(VsOut inp) : SV_TARGET {
             float g = saturate(y_val - 0.213249 * cb - 0.532909 * cr);
             float b = saturate(y_val + 2.112402 * cb);
             color = float3(r, g, b);
+        } else if (mode == 3u) {
+            float  y_raw  = y_tex.SampleLevel(samp, v_uv, 0.0);
+            float2 uv_raw = uv_tex.SampleLevel(samp, v_uv, 0.0);
+            float y_val = saturate((y_raw - (64.0 / 1023.0)) * (1023.0 / 876.0));
+            float cb = (uv_raw.x - (512.0 / 1023.0)) * (1023.0 / 896.0);
+            float cr = (uv_raw.y - (512.0 / 1023.0)) * (1023.0 / 896.0);
+            if (color_space == 0u) {
+                float r = saturate(y_val + 1.5748 * cr);
+                float g = saturate(y_val - 0.1873 * cb - 0.4681 * cr);
+                float b = saturate(y_val + 1.8556 * cb);
+                color = float3(r, g, b);
+            } else {
+                float r_pq = saturate(y_val + 1.4746 * cr);
+                float g_pq = saturate(y_val - 0.16455 * cb - 0.57135 * cr);
+                float b_pq = saturate(y_val + 1.8814 * cb);
+                if (color_space == 2u) {
+                    color = float3(r_pq, g_pq, b_pq);
+                } else {
+                    float3 lin2020 = pq_eotf(float3(r_pq, g_pq, b_pq)) / max(max_nits, 200.0) * 1.4;
+                    float r709 = max(1.6605 * lin2020.r - 0.5876 * lin2020.g - 0.0728 * lin2020.b, 0.0);
+                    float g709 = max(-0.1246 * lin2020.r + 1.1329 * lin2020.g - 0.0083 * lin2020.b, 0.0);
+                    float b709 = max(-0.0182 * lin2020.r - 0.1006 * lin2020.g + 1.1187 * lin2020.b, 0.0);
+                    float3 mapped = float3(r709, g709, b709) / (1.0 + float3(r709, g709, b709));
+                    color = pow(saturate(mapped), 1.0 / 2.2);
+                }
+            }
         } else {
             color = bgra_tex.SampleLevel(samp, v_uv, 0.0).rgb;
         }
@@ -110,11 +151,13 @@ pub struct D3D11PresenterProbe {
     pub vendor_id: u32,
     pub tearing_supported: bool,
     pub nv12_srv_supported: bool,
+    pub p010_srv_supported: bool,
+    pub hdr_display_active: bool,
     pub d3d11va: D3D11VaProbe,
     pub summary: String,
 }
 
-/// Probe primary DXGI adapter capabilities: Flip-Model tearing, NV12 SRVs, and D3D11VA profiles.
+/// Probe primary DXGI adapter capabilities: Flip-Model tearing, NV12/P010 SRVs, HDR10 output, and D3D11VA profiles.
 pub fn probe_d3d11_presenter() -> D3D11PresenterProbe {
     match probe_d3d11_inner() {
         Ok(p) => p,
@@ -123,19 +166,18 @@ pub fn probe_d3d11_presenter() -> D3D11PresenterProbe {
             vendor_id: 0,
             tearing_supported: false,
             nv12_srv_supported: false,
+            p010_srv_supported: false,
+            hdr_display_active: false,
             d3d11va: D3D11VaProbe::default(),
             summary: format!("D3D11 Flip-Model probe failed: {e:#}"),
         },
     }
 }
 
-fn probe_d3d11_inner() -> Result<D3D11PresenterProbe> {
-    let (factory, adapter, adapter_name, vendor_id) = pick_hardware_adapter()?;
-    let tearing_supported = query_tearing_support(&factory);
-    let (device, _ctx) = create_d3d11_device_on(&adapter)?;
-    let nv12_srv_supported = unsafe {
+fn check_format_srv(device: &ID3D11Device, fmt: DXGI_FORMAT) -> bool {
+    unsafe {
         let mut sup = D3D11_FEATURE_DATA_FORMAT_SUPPORT {
-            InFormat: DXGI_FORMAT_NV12,
+            InFormat: fmt,
             OutFormatSupport: 0,
         };
         device
@@ -146,12 +188,40 @@ fn probe_d3d11_inner() -> Result<D3D11PresenterProbe> {
             )
             .is_ok()
             && (sup.OutFormatSupport & (D3D11_FORMAT_SUPPORT_SHADER_SAMPLE.0 as u32)) != 0
-    };
+    }
+}
+
+fn query_adapter_hdr_output(adapter: &IDXGIAdapter1) -> bool {
+    unsafe {
+        let mut oi = 0;
+        while let Ok(out) = adapter.EnumOutputs(oi) {
+            if let Ok(o6) = out.cast::<IDXGIOutput6>() {
+                if let Ok(desc) = o6.GetDesc1() {
+                    if desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
+                        return true;
+                    }
+                }
+            }
+            oi += 1;
+        }
+    }
+    false
+}
+
+fn probe_d3d11_inner() -> Result<D3D11PresenterProbe> {
+    let (factory, adapter, adapter_name, vendor_id) = pick_hardware_adapter()?;
+    let tearing_supported = query_tearing_support(&factory);
+    let hdr_display_active = query_adapter_hdr_output(&adapter);
+    let (device, _ctx) = create_d3d11_device_on(&adapter)?;
+    let nv12_srv_supported = check_format_srv(&device, DXGI_FORMAT_NV12);
+    let p010_srv_supported = check_format_srv(&device, DXGI_FORMAT_P010);
     let d3d11va = probe_d3d11va(&device);
     let summary = format!(
-        "Adapter: {adapter_name} (0x{vendor_id:04X}) | Flip-Discard Tearing={} | NV12 SRV={} | {}",
+        "Adapter: {adapter_name} (0x{vendor_id:04X}) | Flip-Discard Tearing={} | NV12 SRV={} | P010 SRV={} | HDR10 Display={} | {}",
         tearing_supported,
         nv12_srv_supported,
+        p010_srv_supported,
+        hdr_display_active,
         d3d11va.summary()
     );
     Ok(D3D11PresenterProbe {
@@ -159,6 +229,8 @@ fn probe_d3d11_inner() -> Result<D3D11PresenterProbe> {
         vendor_id,
         tearing_supported,
         nv12_srv_supported,
+        p010_srv_supported,
+        hdr_display_active,
         d3d11va,
         summary,
     })
@@ -362,6 +434,8 @@ unsafe fn upload_dynamic_rows(
 enum ActiveSource {
     None,
     Nv12,
+    P010Gpu,
+    P010Dyn,
     Bgra,
 }
 
@@ -396,6 +470,12 @@ pub struct D3D11Presenter {
     // Dynamic staging NV12 textures (CPU Nv12Frame -> GPU shader)
     dyn_nv12_tex: Option<(u32, u32, ID3D11Texture2D, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11ShaderResourceView)>,
 
+    // GPU zero-copy P010 target (D3D11_USAGE_DEFAULT + DXGI_FORMAT_P010)
+    gpu_p010_tex: Option<(u32, u32, ID3D11Texture2D, ID3D11ShaderResourceView, ID3D11ShaderResourceView)>,
+
+    // Dynamic staging P010 textures (CPU P010Frame -> GPU shader)
+    dyn_p010_tex: Option<(u32, u32, ID3D11Texture2D, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11ShaderResourceView)>,
+
     // Dynamic BGRA texture (CPU BgraFrame fallback)
     dyn_bgra_tex: Option<(u32, u32, ID3D11Texture2D, ID3D11ShaderResourceView)>,
 
@@ -405,6 +485,9 @@ pub struct D3D11Presenter {
 
     active_source: ActiveSource,
     src_using_gpu_nv12: bool,
+    stream_is_hdr_pq: bool,
+    swapchain_hdr_passthrough: bool,
+    hdr_max_nits: f32,
     video_size: (u32, u32),
     color_path_label: &'static str,
 }
@@ -552,11 +635,16 @@ impl D3D11Presenter {
             dummy_ov_srv,
             gpu_nv12_tex: None,
             dyn_nv12_tex: None,
+            gpu_p010_tex: None,
+            dyn_p010_tex: None,
             dyn_bgra_tex: None,
             overlay_tex: None,
             overlay_size: (0, 0),
             active_source: ActiveSource::None,
             src_using_gpu_nv12: false,
+            stream_is_hdr_pq: false,
+            swapchain_hdr_passthrough: false,
+            hdr_max_nits: 1000.0,
             video_size: (0, 0),
             color_path_label: "Init",
         };
@@ -633,9 +721,137 @@ impl D3D11Presenter {
         self.create_backbuffer_rtv()
     }
 
+    pub fn set_stream_color(&mut self, is_hdr: bool, metadata: Option<HdrStaticMetadata>) {
+        self.stream_is_hdr_pq = is_hdr;
+        self.hdr_max_nits = metadata
+            .map(|m| m.max_luminance_nits.max(200) as f32)
+            .unwrap_or(1000.0);
+
+        let monitor_hdr = unsafe {
+            self.swapchain
+                .GetContainingOutput()
+                .ok()
+                .and_then(|o| o.cast::<IDXGIOutput6>().ok())
+                .and_then(|o6| o6.GetDesc1().ok())
+                .map(|d| d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+                .unwrap_or(false)
+        };
+
+        let want_passthrough = is_hdr && monitor_hdr;
+        if want_passthrough != self.swapchain_hdr_passthrough {
+            let new_fmt = if want_passthrough {
+                DXGI_FORMAT_R10G10B10A2_UNORM
+            } else {
+                DXGI_FORMAT_B8G8R8A8_UNORM
+            };
+            unsafe {
+                self.ctx.OMSetRenderTargets(None, None);
+                self.rtv = None;
+                let res = self.swapchain.ResizeBuffers(
+                    0,
+                    self.width,
+                    self.height,
+                    new_fmt,
+                    DXGI_SWAP_CHAIN_FLAG(self.swapchain_flags as i32),
+                );
+                if res.is_ok() {
+                    if let Ok(sc3) = self.swapchain.cast::<IDXGISwapChain3>() {
+                        let cs = if want_passthrough {
+                            DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                        } else {
+                            DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+                        };
+                        let _ = sc3.SetColorSpace1(cs);
+                    }
+                    self.swapchain_hdr_passthrough = want_passthrough;
+                    let _ = self.create_backbuffer_rtv();
+                } else {
+                    self.swapchain_hdr_passthrough = false;
+                    let _ = self.create_backbuffer_rtv();
+                }
+            }
+        }
+
+        if self.swapchain_hdr_passthrough {
+            if let Some(m) = metadata {
+                if let Ok(sc4) = self.swapchain.cast::<IDXGISwapChain4>() {
+                    let meta = DXGI_HDR_METADATA_HDR10 {
+                        RedPrimary: [m.rx, m.ry],
+                        GreenPrimary: [m.gx, m.gy],
+                        BluePrimary: [m.bx, m.by],
+                        WhitePoint: [m.wx, m.wy],
+                        MaxMasteringLuminance: m.max_luminance_nits,
+                        MinMasteringLuminance: m.min_luminance_10000,
+                        MaxContentLightLevel: m.max_cll_nits,
+                        MaxFrameAverageLightLevel: m.max_fall_nits,
+                    };
+                    unsafe {
+                        let slice = std::slice::from_raw_parts(
+                            (&meta as *const DXGI_HDR_METADATA_HDR10).cast::<u8>(),
+                            std::mem::size_of::<DXGI_HDR_METADATA_HDR10>(),
+                        );
+                        let _ = sc4.SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, Some(slice));
+                    }
+                }
+            }
+        }
+    }
+
     pub fn upload_frame(&mut self, frame: &DecodedFrame) -> Result<()> {
         match frame {
             DecodedFrame::D3D11Nv12(f) => self.upload_d3d11_nv12(f),
+            DecodedFrame::D3D11P010(f) => self.upload_d3d11_p010(f),
+            DecodedFrame::P010(p) => {
+                let w = (p.width & !1).max(2);
+                let h = (p.height & !1).max(2);
+                let recreate = self
+                    .dyn_p010_tex
+                    .as_ref()
+                    .map(|(tw, th, ..)| *tw != w || *th != h)
+                    .unwrap_or(true);
+                if recreate {
+                    let (y_t, y_s) =
+                        create_dynamic_tex(&self.device, w, h, DXGI_FORMAT_R16_UNORM, None, 0)?;
+                    let (uv_t, uv_s) = create_dynamic_tex(
+                        &self.device,
+                        w / 2,
+                        h / 2,
+                        DXGI_FORMAT_R16G16_UNORM,
+                        None,
+                        0,
+                    )?;
+                    self.dyn_p010_tex = Some((w, h, y_t, y_s, uv_t, uv_s));
+                }
+                let (_, _, y_t, _, uv_t, _) = self.dyn_p010_tex.as_ref().unwrap();
+                unsafe {
+                    upload_dynamic_rows(
+                        &self.ctx,
+                        y_t,
+                        h,
+                        (w as usize) * 2,
+                        p.y_stride as usize,
+                        &p.y,
+                    )?;
+                    upload_dynamic_rows(
+                        &self.ctx,
+                        uv_t,
+                        h / 2,
+                        (w as usize) * 2,
+                        p.uv_stride as usize,
+                        &p.uv,
+                    )?;
+                }
+                self.stream_is_hdr_pq = self.stream_is_hdr_pq || p.is_hdr_pq;
+                self.active_source = ActiveSource::P010Dyn;
+                self.src_using_gpu_nv12 = false;
+                self.video_size = (w, h);
+                self.color_path_label = if self.swapchain_hdr_passthrough {
+                    "P010 HDR10 Native"
+                } else {
+                    "P010 HDR->SDR ToneMap"
+                };
+                Ok(())
+            }
             DecodedFrame::Nv12(nv) => {
                 let w = nv.width.max(2);
                 let h = nv.height.max(2);
@@ -778,6 +994,71 @@ impl D3D11Presenter {
         Ok(())
     }
 
+    fn upload_d3d11_p010(&mut self, f: &D3D11P010Frame) -> Result<()> {
+        let w = (f.width & !1).max(2);
+        let h = (f.height & !1).max(2);
+        let recreate = self
+            .gpu_p010_tex
+            .as_ref()
+            .map(|(tw, th, ..)| *tw != w || *th != h)
+            .unwrap_or(true);
+        if recreate {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_P010,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut tex = None;
+            unsafe {
+                self.device
+                    .CreateTexture2D(&desc, None, Some(&mut tex))
+                    .context("CreateTexture2D presenter P010")?;
+            }
+            let tex = tex.context("null presenter P010 texture")?;
+            let y_srv = make_2d_srv(&self.device, &tex, DXGI_FORMAT_R16_UNORM)?;
+            let uv_srv = make_2d_srv(&self.device, &tex, DXGI_FORMAT_R16G16_UNORM)?;
+            self.gpu_p010_tex = Some((w, h, tex, y_srv, uv_srv));
+        }
+        let (_, _, dst_tex, _, _) = self.gpu_p010_tex.as_ref().unwrap();
+        let src_box = D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: w,
+            bottom: h,
+            back: 1,
+        };
+        unsafe {
+            self.ctx.CopySubresourceRegion(
+                dst_tex,
+                0,
+                0,
+                0,
+                0,
+                &f.texture,
+                f.subresource_index,
+                Some(&src_box),
+            );
+        }
+        self.stream_is_hdr_pq = self.stream_is_hdr_pq || f.is_hdr_pq;
+        self.active_source = ActiveSource::P010Gpu;
+        self.src_using_gpu_nv12 = false;
+        self.video_size = (w, h);
+        self.color_path_label = if self.swapchain_hdr_passthrough {
+            "P010 D3D11 HDR10 Zero-Copy"
+        } else {
+            "P010 D3D11 ToneMap"
+        };
+        Ok(())
+    }
+
     pub fn update_overlay(&mut self, surf: &OverlaySurface) -> Result<()> {
         let w = surf.width.max(1);
         let h = surf.height.max(1);
@@ -832,29 +1113,51 @@ impl D3D11Presenter {
         } else {
             [0.0; 4]
         };
-        let mode_id = match self.active_source {
-            ActiveSource::Nv12 => 0,
-            ActiveSource::Bgra => 1,
-            ActiveSource::None => 2,
+        let (mode_id, color_space_id) = match self.active_source {
+            ActiveSource::Nv12 => (0u32, 0u32),
+            ActiveSource::P010Gpu | ActiveSource::P010Dyn => {
+                let cs = if !self.stream_is_hdr_pq {
+                    0u32
+                } else if self.swapchain_hdr_passthrough {
+                    2u32
+                } else {
+                    1u32
+                };
+                (3u32, cs)
+            }
+            ActiveSource::Bgra => (1u32, 0u32),
+            ActiveSource::None => (2u32, 0u32),
         };
         let params = PresenterParamsGpu {
             video_rect: vid_rect,
             overlay_rect: ov_rect,
             mode: mode_id,
             overlay_enabled: u32::from(has_ov),
-            _pad: [0, 0],
+            color_space: color_space_id,
+            max_nits: self.hdr_max_nits,
         };
 
-        let (y_srv, uv_srv) = if self.src_using_gpu_nv12 {
-            self.gpu_nv12_tex
+        let (y_srv, uv_srv) = match self.active_source {
+            ActiveSource::P010Gpu => self
+                .gpu_p010_tex
                 .as_ref()
                 .map(|(_, _, _, y, uv)| (y.clone(), uv.clone()))
-                .unwrap_or_else(|| (self.dummy_r8_srv.clone(), self.dummy_rg8_srv.clone()))
-        } else {
-            self.dyn_nv12_tex
+                .unwrap_or_else(|| (self.dummy_r8_srv.clone(), self.dummy_rg8_srv.clone())),
+            ActiveSource::P010Dyn => self
+                .dyn_p010_tex
                 .as_ref()
                 .map(|(_, _, _, y, _, uv)| (y.clone(), uv.clone()))
-                .unwrap_or_else(|| (self.dummy_r8_srv.clone(), self.dummy_rg8_srv.clone()))
+                .unwrap_or_else(|| (self.dummy_r8_srv.clone(), self.dummy_rg8_srv.clone())),
+            _ if self.src_using_gpu_nv12 => self
+                .gpu_nv12_tex
+                .as_ref()
+                .map(|(_, _, _, y, uv)| (y.clone(), uv.clone()))
+                .unwrap_or_else(|| (self.dummy_r8_srv.clone(), self.dummy_rg8_srv.clone())),
+            _ => self
+                .dyn_nv12_tex
+                .as_ref()
+                .map(|(_, _, _, y, _, uv)| (y.clone(), uv.clone()))
+                .unwrap_or_else(|| (self.dummy_r8_srv.clone(), self.dummy_rg8_srv.clone())),
         };
         let bgra_srv = self
             .dyn_bgra_tex

@@ -20,8 +20,8 @@ use reach_net::relay::RelaySettingsStore;
 use reach_net::ticket::ConnectionTicket;
 use reach_net::trust::{short_id, PairingSession, PairingTicket, TrustedPeerStore};
 use reach_proto::control::{
-    encode_frame, ClientCaps, ClientMsg, Codec, DisplayRequest, FrameDecoder, HostMsg, MouseButton,
-    MouseMode, MouseModePolicy,
+    encode_frame, ClientCaps, ClientMsg, Codec, ColorTransfer, DisplayRequest, FrameDecoder,
+    HostMsg, MouseButton, MouseMode, MouseModePolicy,
 };
 use reach_proto::datagram::{self, DatagramKind};
 use reach_proto::PROTOCOL_VERSION;
@@ -103,6 +103,8 @@ pub struct SavedHostInfo {
     pub presentation_mode: String,
     pub audio_enabled: bool,
     pub live_resize: bool,
+    pub target_fps: u32,
+    pub hdr_enabled: bool,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -187,6 +189,7 @@ pub struct EncodedVideoFrame {
     pub frame_id: u32,
     pub capture_ts_us: u64,
     pub is_keyframe: bool,
+    pub is_hdr_10bit: bool,
     pub data: Vec<u8>,
 }
 
@@ -204,6 +207,8 @@ pub struct SessionSnapshot {
     pub stream_width: u32,
     pub stream_height: u32,
     pub stream_refresh_hz: u32,
+    pub stream_bit_depth: u32,
+    pub stream_hdr: bool,
     pub requested_width: u32,
     pub requested_height: u32,
     pub requested_scale_permille: u32,
@@ -253,6 +258,8 @@ impl Default for SessionSnapshot {
             stream_width: 0,
             stream_height: 0,
             stream_refresh_hz: 0,
+            stream_bit_depth: 8,
+            stream_hdr: false,
             requested_width: 0,
             requested_height: 0,
             requested_scale_permille: 1000,
@@ -476,6 +483,7 @@ struct ActiveSession {
     stop: Arc<AtomicBool>,
     snapshot: Arc<Mutex<SessionSnapshot>>,
     live_resize: bool,
+    target_fps: u32,
     last_resize: Arc<Mutex<Option<DisplayRequest>>>,
     video_queue: Arc<VideoFrameQueue>,
     audio_muted: Arc<AtomicBool>,
@@ -623,6 +631,8 @@ fn saved_host_to_info(h: &SavedHost) -> SavedHostInfo {
         presentation_mode: presentation_to_str(h.settings.presentation).into(),
         audio_enabled: h.settings.audio_enabled,
         live_resize: h.settings.live_resize,
+        target_fps: h.settings.target_fps,
+        hdr_enabled: h.settings.hdr_enabled,
     }
 }
 
@@ -767,7 +777,7 @@ pub fn compute_android_display_target(
     let raw_permille = (density_dpi.max(120) as f32 / 160.0) * 1000.0;
     let snapped_steps = ((raw_permille / 250.0).round() as u32).clamp(4, 12);
     let scale_permille = snapped_steps * 250;
-    let refresh_mhz = (refresh_hz.clamp(30.0, 240.0) * 1000.0).round() as u32;
+    let refresh_mhz = (refresh_hz.clamp(30.0, 144.0) * 1000.0).round() as u32;
     AndroidDisplayTarget { width, height, scale_permille, refresh_mhz }
 }
 
@@ -808,6 +818,8 @@ pub fn update_host_settings(
     presentation_mode: String,
     audio_enabled: bool,
     live_resize: bool,
+    target_fps: u32,
+    hdr_enabled: bool,
 ) -> Result<SavedHostInfo, ReachCoreError> {
     with_core_state(|state| {
         let mut store = SavedHostStore::load(state.data_dir.join("saved_hosts.json"))?;
@@ -823,6 +835,8 @@ pub fn update_host_settings(
             presentation: str_to_presentation(&presentation_mode),
             audio_enabled,
             live_resize,
+            target_fps: target_fps.min(144),
+            hdr_enabled,
             allow_files,
             allow_clipboard,
         };
@@ -1136,11 +1150,16 @@ pub fn start_session(
     let advertised_codecs = settings.codec.apply_to_supported(&parsed_codecs);
 
     let target = compute_android_display_target(width_px, height_px, density_dpi, refresh_hz);
+    let init_refresh_mhz = if settings.target_fps > 0 {
+        (settings.target_fps * 1000).clamp(30_000, 144_000)
+    } else {
+        target.refresh_mhz
+    };
     let init_display = DisplayRequest {
         width: target.width,
         height: target.height,
         scale_permille: target.scale_permille as u16,
-        refresh_mhz: target.refresh_mhz,
+        refresh_mhz: init_refresh_mhz,
     };
 
     let initial_snap = SessionSnapshot {
@@ -1185,6 +1204,7 @@ pub fn start_session(
             stop: stop.clone(),
             snapshot: snapshot.clone(),
             live_resize: settings.live_resize,
+            target_fps: settings.target_fps,
             last_resize: last_resize.clone(),
             video_queue: video_queue.clone(),
             audio_muted: audio_muted.clone(),
@@ -1308,6 +1328,14 @@ async fn run_android_session(
         },
         &mut wire,
     )?;
+    encode_frame(
+        &ClientMsg::SetVideoColorPrefs {
+            target_refresh_mhz: init_display.refresh_mhz,
+            hdr_p010_supported: true,
+            hdr_enabled: settings.hdr_enabled,
+        },
+        &mut wire,
+    )?;
     send_stream.write_all(&wire).await?;
 
     let epoch = Instant::now();
@@ -1319,6 +1347,7 @@ async fn run_android_session(
     let mut rx_frames_window = 0u32;
     let mut current_width = 0u32;
     let mut current_height = 0u32;
+    let mut current_hdr_10bit = false;
     let mut stream_started = false;
     let mut saw_prestart_video = false;
     let mut last_kf_request = Instant::now() - Duration::from_secs(5);
@@ -1498,6 +1527,14 @@ async fn run_android_session(
                                         g.stream_refresh_hz = refresh_mhz / 1000;
                                     }
                                 }
+                                HostMsg::StreamColorInfo { bit_depth, transfer, .. } => {
+                                    current_hdr_10bit =
+                                        bit_depth >= 10 && transfer == ColorTransfer::Hdr10PqBt2020;
+                                    if let Ok(mut g) = snapshot.lock() {
+                                        g.stream_bit_depth = bit_depth as u32;
+                                        g.stream_hdr = current_hdr_10bit;
+                                    }
+                                }
                                 HostMsg::ResizeFrozen(frozen) => {
                                     if let Ok(mut g) = snapshot.lock() {
                                         g.resize_frozen = frozen;
@@ -1619,6 +1656,8 @@ async fn run_android_session(
                                             Codec::H264 => "h264",
                                         };
                                         let frame_id = frame.frame_id;
+                                        let is_hdr_10bit =
+                                            frame.flags.hdr_10bit() || current_hdr_10bit;
                                         let needs_kf = video_queue.push(EncodedVideoFrame {
                                             codec: codec_key.into(),
                                             width: current_width,
@@ -1627,6 +1666,7 @@ async fn run_android_session(
                                             frame_id,
                                             capture_ts_us: frame.capture_ts_us,
                                             is_keyframe,
+                                            is_hdr_10bit,
                                             data: payload,
                                         });
                                         if needs_kf
@@ -2033,12 +2073,6 @@ pub fn request_display_resize(
     refresh_hz: f32,
 ) -> bool {
     let target = compute_android_display_target(width_px, height_px, density_dpi, refresh_hz);
-    let req = DisplayRequest {
-        width: target.width,
-        height: target.height,
-        scale_permille: target.scale_permille as u16,
-        refresh_mhz: target.refresh_mhz,
-    };
     let Ok(slot) = session_slot().lock() else {
         return false;
     };
@@ -2048,6 +2082,17 @@ pub fn request_display_resize(
     if !active.live_resize || active.stop.load(Ordering::Relaxed) {
         return false;
     }
+    let req_refresh_mhz = if active.target_fps > 0 {
+        (active.target_fps * 1000).clamp(30_000, 144_000)
+    } else {
+        target.refresh_mhz
+    };
+    let req = DisplayRequest {
+        width: target.width,
+        height: target.height,
+        scale_permille: target.scale_permille as u16,
+        refresh_mhz: req_refresh_mhz,
+    };
     if let Ok(mut last) = active.last_resize.lock() {
         if *last == Some(req) {
             return false;
@@ -2565,14 +2610,18 @@ mod tests {
         let updated = update_host_settings(
             saved.endpoint_id.clone(),
             "av1".into(),
-            55,
+            100,
             "smooth".into(),
             false,
             false,
+            144,
+            true,
         )
         .unwrap();
         assert_eq!(updated.codec_pref, "av1");
-        assert_eq!(updated.max_bitrate_mbps, 55);
+        assert_eq!(updated.max_bitrate_mbps, 100);
+        assert_eq!(updated.target_fps, 144);
+        assert!(updated.hdr_enabled);
         assert_eq!(updated.presentation_mode, "smooth");
         assert!(!updated.audio_enabled);
         assert!(!updated.live_resize);
@@ -2601,6 +2650,9 @@ mod tests {
         let split = compute_android_display_target(1279, 1599, 280, 60.0);
         assert_eq!((split.width, split.height, split.scale_permille), (1278, 1598, 1750));
 
+        let hi = compute_android_display_target(2560, 1600, 320, 144.0);
+        assert_eq!(hi.refresh_mhz, 144_000);
+
         let tiny = compute_android_display_target(400, 300, 160, 10.0);
         assert_eq!(
             (tiny.width, tiny.height, tiny.scale_permille, tiny.refresh_mhz),
@@ -2618,6 +2670,7 @@ mod tests {
             frame_id,
             capture_ts_us: frame_id as u64 * 16_666,
             is_keyframe,
+            is_hdr_10bit: false,
             data: vec![1, 2, 3],
         };
 

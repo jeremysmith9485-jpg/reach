@@ -22,8 +22,8 @@ use reach_net::fec::Reassembler;
 use reach_net::hosts::{PerHostSettings, PresentationMode};
 use reach_net::ticket::ConnectionTicket;
 use reach_proto::control::{
-    encode_frame, ClientCaps, ClientMsg, Codec, DisplayRequest, DragFileMeta, FrameDecoder,
-    HostMsg, MouseButton, MouseMode, MouseModePolicy,
+    encode_frame, ClientCaps, ClientMsg, Codec, ColorTransfer, DisplayRequest, DragFileMeta,
+    FrameDecoder, HostMsg, MouseButton, MouseMode, MouseModePolicy,
 };
 use reach_proto::datagram::{self, DatagramKind, MouseAbs, MouseRel};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
@@ -244,6 +244,14 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         WindowMode::OfflineHyprlandTest => PresentationMode::LowestLatency,
         WindowMode::LiveStream { prefs, .. } => prefs.presentation,
     };
+    let target_fps_override = match &mode {
+        WindowMode::OfflineHyprlandTest => 0,
+        WindowMode::LiveStream { prefs, .. } => prefs.target_fps,
+    };
+    let hdr_enabled = match &mode {
+        WindowMode::OfflineHyprlandTest => false,
+        WindowMode::LiveStream { prefs, .. } => prefs.hdr_enabled,
+    };
 
     let fractional = fractional_mgr.as_ref().map(|m| m.get_fractional_scale(&surface, &qh, ()));
     let viewport = viewporter.as_ref().map(|v| v.get_viewport(&surface, &qh, ()));
@@ -403,6 +411,12 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         enter_serial: 0,
         is_live,
         live_resize: want_live_resize,
+        detected_refresh_mhz: 60_000,
+        target_fps_override,
+        hdr_enabled,
+        stream_refresh_hz: 60,
+        stream_bit_depth: 8,
+        stream_hdr: false,
         to_net: to_net_tx,
         audio_muted,
         mic_enabled,
@@ -512,7 +526,7 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
                         width: phys.0,
                         height: phys.1,
                         scale_permille: ((app.scale120 as u32 * 1000 + 60) / 120) as u16,
-                        refresh_mhz: 60_000,
+                        refresh_mhz: app.effective_refresh_mhz(),
                     };
                     if app.last_resize_sent != Some(req) {
                         app.last_resize_sent = Some(req);
@@ -656,6 +670,11 @@ async fn run_net_client(
 
     let (mut send_stream, mut recv_stream) = conn.open_bi().await.context("open_bi control")?;
 
+    let initial_refresh_mhz = if prefs.target_fps > 0 {
+        (prefs.target_fps * 1000).clamp(30_000, 144_000)
+    } else {
+        60_000
+    };
     let hello = ClientMsg::Hello {
         version: reach_proto::PROTOCOL_VERSION,
         caps: ClientCaps {
@@ -669,7 +688,7 @@ async fn run_net_client(
             width: 1280,
             height: 720,
             scale_permille: 1000,
-            refresh_mhz: 60_000,
+            refresh_mhz: initial_refresh_mhz,
         },
     };
     let mut wire = Vec::new();
@@ -678,6 +697,14 @@ async fn run_net_client(
         &ClientMsg::SetStreamPrefs {
             max_bitrate_mbps: prefs.max_bitrate_mbps,
             live_resize: prefs.live_resize,
+        },
+        &mut wire,
+    )?;
+    encode_frame(
+        &ClientMsg::SetVideoColorPrefs {
+            target_refresh_mhz: initial_refresh_mhz,
+            hdr_p010_supported: true,
+            hdr_enabled: prefs.hdr_enabled,
         },
         &mut wire,
     )?;
@@ -1256,6 +1283,12 @@ struct App {
     enter_serial: u32,
     is_live: bool,
     live_resize: bool,
+    detected_refresh_mhz: u32,
+    target_fps_override: u32,
+    hdr_enabled: bool,
+    stream_refresh_hz: u32,
+    stream_bit_depth: u8,
+    stream_hdr: bool,
     to_net: Option<mpsc::Sender<WaylandToNet>>,
     audio_muted: Arc<AtomicBool>,
     mic_enabled: Arc<AtomicBool>,
@@ -1292,6 +1325,37 @@ impl App {
         }
     }
 
+    fn effective_refresh_mhz(&self) -> u32 {
+        if self.target_fps_override > 0 {
+            (self.target_fps_override * 1000).clamp(30_000, 144_000)
+        } else {
+            self.detected_refresh_mhz.clamp(30_000, 144_000)
+        }
+    }
+
+    fn refresh_from_output(&mut self, output: &wl_output::WlOutput) {
+        if let Some(info) = self.output_state.info(output) {
+            if let Some(m) = info.modes.iter().find(|m| m.current) {
+                let mhz = (m.refresh_rate.max(30_000) as u32).clamp(30_000, 144_000);
+                if mhz != self.detected_refresh_mhz {
+                    self.detected_refresh_mhz = mhz;
+                    tracing::info!("Wayland output '{}' refresh: {} Hz", info.model, mhz / 1000);
+                    let eff = self.effective_refresh_mhz();
+                    if self.is_live {
+                        self.send_ctrl(ClientMsg::SetVideoColorPrefs {
+                            target_refresh_mhz: eff,
+                            hdr_p010_supported: true,
+                            hdr_enabled: self.hdr_enabled,
+                        });
+                        if self.live_resize && self.configured {
+                            self.last_size_change = Some(Instant::now());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn norm_from_surface(&self, x: f64, y: f64) -> (u16, u16) {
         let nx = (x / self.logical.0.max(1) as f64).clamp(0.0, 1.0);
         let ny = (y / self.logical.1.max(1) as f64).clamp(0.0, 1.0);
@@ -1302,6 +1366,21 @@ impl App {
         match msg {
             HostMsg::Welcome { host_name, .. } => {
                 self.window.set_title(&format!("Reach — {host_name}"));
+            }
+            HostMsg::StreamStart { refresh_mhz, .. } => {
+                self.stream_refresh_hz = (refresh_mhz / 1000).clamp(30, 144);
+                self.overlay_dirty = true;
+            }
+            HostMsg::StreamColorInfo { bit_depth, transfer, hdr_metadata, .. } => {
+                self.stream_bit_depth = bit_depth;
+                self.stream_hdr = transfer == ColorTransfer::Hdr10PqBt2020;
+                self.overlay_dirty = true;
+                let max_nits = hdr_metadata
+                    .map(|m| m.max_luminance_nits.max(200) as f32)
+                    .unwrap_or(1000.0);
+                if let Some(vk) = self.vulkan.as_mut() {
+                    vk.set_stream_color(transfer, max_nits);
+                }
             }
             HostMsg::CursorShape { id, width, height, hotspot_x, hotspot_y, rgba } => {
                 let mut argb = vec![0u8; rgba.len()];
@@ -1510,10 +1589,20 @@ impl App {
             } else {
                 self.latest_stats.decoder_name.clone()
             },
-            codec_label: if self.latest_stats.codec_label.is_empty() {
-                "--".into()
-            } else {
-                self.latest_stats.codec_label.clone()
+            codec_label: {
+                let base = if self.latest_stats.codec_label.is_empty() {
+                    "--"
+                } else {
+                    self.latest_stats.codec_label.as_str()
+                };
+                let hdr_tag = if self.stream_hdr {
+                    " HDR10"
+                } else if self.stream_bit_depth >= 10 {
+                    " 10b"
+                } else {
+                    ""
+                };
+                format!("{base} {}Hz{hdr_tag}", self.stream_refresh_hz)
             },
             width: self.latest_stats.video_w,
             height: self.latest_stats.video_h,
@@ -1610,6 +1699,13 @@ impl App {
             let color_path = match frame {
                 DecodedFrame::GpuNv12(_) => "NV12 Zero-Copy",
                 DecodedFrame::Nv12(_) => "NV12 GPU",
+                DecodedFrame::P010(p) => {
+                    if p.is_hdr_pq || self.stream_hdr {
+                        "P010 HDR10->SDR"
+                    } else {
+                        "P010 10-bit"
+                    }
+                }
                 DecodedFrame::Bgra(_) => "BGRA GPU",
             };
             let ov_dirty = self.overlay_dirty;
@@ -1658,6 +1754,24 @@ impl App {
                 }
                 Err(e) => {
                     tracing::warn!("wl_shm NV12->BGRA conversion failed: {e:#}");
+                    return;
+                }
+            },
+            DecodedFrame::P010(p) => match reach_media::p010_to_bgra(
+                &p.y,
+                p.y_stride,
+                &p.uv,
+                p.uv_stride,
+                p.width,
+                p.height,
+                p.is_hdr_pq || self.stream_hdr,
+            ) {
+                Ok(b) => {
+                    converted = b;
+                    &converted
+                }
+                Err(e) => {
+                    tracing::warn!("wl_shm P010->BGRA conversion failed: {e:#}");
                     return;
                 }
             },
@@ -1720,7 +1834,9 @@ impl CompositorHandler for App {
     }
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
-    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, output: &wl_output::WlOutput) {
+        self.refresh_from_output(output);
+    }
     fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
 }
 
@@ -1728,8 +1844,12 @@ impl OutputHandler for App {
     fn output_state(&mut self) -> &mut OutputState {
         &mut self.output_state
     }
-    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
-    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        self.refresh_from_output(&output);
+    }
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        self.refresh_from_output(&output);
+    }
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
 }
 

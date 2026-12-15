@@ -138,6 +138,7 @@ private class LowLatencyVideoDecoder(private val surface: Surface) {
         val width: Int,
         val height: Int,
         val streamGen: UInt,
+        val isHdr10Bit: Boolean,
     )
 
     fun start() {
@@ -176,6 +177,7 @@ private class LowLatencyVideoDecoder(private val surface: Surface) {
                     width = frame.width.toInt().coerceAtLeast(16),
                     height = frame.height.toInt().coerceAtLeast(16),
                     streamGen = frame.streamGen,
+                    isHdr10Bit = frame.isHdr10bit,
                 )
 
                 if (activeKey != cfg || activeCodec == null) {
@@ -213,8 +215,27 @@ private class LowLatencyVideoDecoder(private val surface: Surface) {
         else -> MediaFormat.MIMETYPE_VIDEO_AVC
     }
 
-    private fun selectDecoder(mime: String): MediaCodec {
+    private fun supportsHdr10Profile(mime: String, caps: MediaCodecInfo.CodecCapabilities): Boolean {
+        val levels = caps.profileLevels ?: return false
+        return when {
+            mime.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true) -> levels.any {
+                it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 ||
+                    it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10 ||
+                    it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus
+            }
+            mime.equals("video/av01", ignoreCase = true) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> levels.any {
+                it.profile == MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10 ||
+                    it.profile == MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10HDR10 ||
+                    it.profile == MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10HDR10Plus
+            }
+            else -> false
+        }
+    }
+
+    private fun selectDecoder(mime: String, requireHdr10: Boolean): MediaCodec {
         val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+        var bestHwHdrLowLat: MediaCodecInfo? = null
+        var bestHwHdr: MediaCodecInfo? = null
         var bestHwLowLat: MediaCodecInfo? = null
         var bestHw: MediaCodecInfo? = null
 
@@ -222,22 +243,33 @@ private class LowLatencyVideoDecoder(private val surface: Surface) {
             if (info.isEncoder) continue
             if (!info.supportedTypes.any { it.equals(mime, ignoreCase = true) }) continue
             val isHw = !info.isSoftwareOnly
+            if (!isHw) continue
             val caps = runCatching { info.getCapabilitiesForType(mime) }.getOrNull()
             val hasLowLatFeature = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && caps != null) {
                 caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)
             } else {
                 false
             }
-            if (isHw && hasLowLatFeature) {
-                bestHwLowLat = info
-                break
+            val hasHdr10 = requireHdr10 && caps != null && supportsHdr10Profile(mime, caps)
+            if (hasHdr10 && hasLowLatFeature && bestHwHdrLowLat == null) {
+                bestHwHdrLowLat = info
             }
-            if (isHw && bestHw == null) {
+            if (hasHdr10 && bestHwHdr == null) {
+                bestHwHdr = info
+            }
+            if (hasLowLatFeature && bestHwLowLat == null) {
+                bestHwLowLat = info
+            }
+            if (bestHw == null) {
                 bestHw = info
             }
         }
 
-        val chosen = bestHwLowLat ?: bestHw
+        val chosen = if (requireHdr10) {
+            bestHwHdrLowLat ?: bestHwHdr ?: bestHwLowLat ?: bestHw
+        } else {
+            bestHwLowLat ?: bestHw
+        }
         return if (chosen != null) {
             MediaCodec.createByCodecName(chosen.name)
         } else {
@@ -245,10 +277,21 @@ private class LowLatencyVideoDecoder(private val surface: Surface) {
         }
     }
 
-    private fun buildFormat(mime: String, width: Int, height: Int, includeVendorKeys: Boolean): MediaFormat {
+    private fun buildFormat(
+        mime: String,
+        width: Int,
+        height: Int,
+        isHdr10Bit: Boolean,
+        includeVendorKeys: Boolean,
+    ): MediaFormat {
         return MediaFormat.createVideoFormat(mime, width, height).apply {
             setInteger(MediaFormat.KEY_PRIORITY, 0)
             setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+            if (isHdr10Bit) {
+                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
+                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_ST2084)
+                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             }
@@ -270,7 +313,7 @@ private class LowLatencyVideoDecoder(private val surface: Surface) {
 
         if (!surface.isValid) return
         val mime = mimeForCodec(cfg.codec)
-        val codec = selectDecoder(mime)
+        val codec = selectDecoder(mime, cfg.isHdr10Bit)
         val name = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             codec.canonicalName
         } else {
@@ -279,11 +322,21 @@ private class LowLatencyVideoDecoder(private val surface: Surface) {
 
         var vendorKeysApplied = true
         try {
-            codec.configure(buildFormat(mime, cfg.width, cfg.height, includeVendorKeys = true), surface, null, 0)
+            codec.configure(
+                buildFormat(mime, cfg.width, cfg.height, cfg.isHdr10Bit, includeVendorKeys = true),
+                surface,
+                null,
+                0,
+            )
         } catch (_: Throwable) {
             vendorKeysApplied = false
             codec.reset()
-            codec.configure(buildFormat(mime, cfg.width, cfg.height, includeVendorKeys = false), surface, null, 0)
+            codec.configure(
+                buildFormat(mime, cfg.width, cfg.height, cfg.isHdr10Bit, includeVendorKeys = false),
+                surface,
+                null,
+                0,
+            )
         }
         runCatching { codec.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT) }
         codec.start()
@@ -292,7 +345,7 @@ private class LowLatencyVideoDecoder(private val surface: Surface) {
         activeCodecName = name
         activeKey = cfg
         logInfo(
-            "Android MediaCodec started: $name ($mime ${cfg.width}x${cfg.height}, vendorLowLat=$vendorKeysApplied)",
+            "Android MediaCodec started: $name ($mime ${cfg.width}x${cfg.height}, hdr10=${cfg.isHdr10Bit}, vendorLowLat=$vendorKeysApplied)",
         )
         reportDecodeStats(0u, 0.0, 0.0, name)
     }

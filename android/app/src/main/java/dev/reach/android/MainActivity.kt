@@ -333,7 +333,7 @@ fun ReachAndroidApp(
     editingHost?.let { host ->
         HostSettingsDialog(
             host = host,
-            onSave = { codec, bitrate, pres, audio, liveResize ->
+            onSave = { codec, bitrate, pres, audio, liveResize, targetFps, hdrEnabled ->
                 scope.launch {
                     withContext(Dispatchers.IO) {
                         updateHostSettings(
@@ -343,6 +343,8 @@ fun ReachAndroidApp(
                             pres,
                             audio,
                             liveResize,
+                            targetFps.toUInt(),
+                            hdrEnabled,
                         )
                     }
                     editingHost = null
@@ -656,8 +658,10 @@ private fun HostsTab(
                                         "${host.shortId} • $pairTag$lanTag",
                                         style = MaterialTheme.typography.bodySmall,
                                     )
+                                    val hzLabel = if (host.targetFps > 0u) "${host.targetFps}Hz" else "Auto Hz"
+                                    val hdrLabel = if (host.hdrEnabled) " • HDR10" else ""
                                     Text(
-                                        "${host.codecPref.uppercase()} • ${host.maxBitrateMbps} Mbps • ${if (host.presentationMode == "smooth") "Smooth" else "Low-Lat"} • Resize=${if (host.liveResize) "On" else "Off"}",
+                                        "${host.codecPref.uppercase()} • ${host.maxBitrateMbps} Mbps • $hzLabel$hdrLabel • ${if (host.presentationMode == "smooth") "Smooth" else "Low-Lat"} • Resize=${if (host.liveResize) "On" else "Off"}",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )

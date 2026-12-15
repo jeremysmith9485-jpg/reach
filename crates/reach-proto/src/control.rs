@@ -62,6 +62,55 @@ pub enum MouseModePolicy {
     ForceRelative,
 }
 
+/// Video transfer characteristic & color primaries signaled on the stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ColorTransfer {
+    #[default]
+    SdrBt709,
+    Hdr10PqBt2020,
+}
+
+/// SMPTE ST.2086 / CTA-861.3 static HDR10 mastering display + content light metadata.
+///
+/// Primaries use standard CTA-861.3 / SMPTE ST.2086 normalized units (`0.00002` per step;
+/// e.g. BT.2020 Red `(0.708, 0.292)` -> `(35400, 14600)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HdrStaticMetadata {
+    pub rx: u16,
+    pub ry: u16,
+    pub gx: u16,
+    pub gy: u16,
+    pub bx: u16,
+    pub by: u16,
+    pub wx: u16,
+    pub wy: u16,
+    /// Maximum mastering display luminance in nits (e.g. `1000`).
+    pub max_luminance_nits: u32,
+    /// Minimum mastering display luminance in 0.0001 nits (e.g. `50` = 0.005 nits).
+    pub min_luminance_10000: u32,
+    pub max_cll_nits: u16,
+    pub max_fall_nits: u16,
+}
+
+impl HdrStaticMetadata {
+    pub fn default_bt2020_1000nit() -> Self {
+        Self {
+            rx: 35400,
+            ry: 14600,
+            gx: 8500,
+            gy: 39850,
+            bx: 6550,
+            by: 2300,
+            wx: 15635,
+            wy: 16450,
+            max_luminance_nits: 1000,
+            min_luminance_10000: 50,
+            max_cll_nits: 1000,
+            max_fall_nits: 400,
+        }
+    }
+}
+
 /// Metadata for a single file offered over a remote drag-and-drop session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DragFileMeta {
@@ -120,6 +169,8 @@ pub enum ClientMsg {
     GamepadDisconnect { pad_id: u8 },
     /// Enable or disable client microphone capture -> host virtual microphone.
     MicEnable { enabled: bool, sample_rate: u32, channels: u8 },
+    /// Negotiate high-refresh target and 10-bit P010 HDR10 preference.
+    SetVideoColorPrefs { target_refresh_mhz: u32, hdr_p010_supported: bool, hdr_enabled: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,6 +210,13 @@ pub enum HostMsg {
     GamepadStatus { pad_id: u8, connected: bool, backend: String },
     /// Host status of the virtual microphone output sink.
     MicStatus { active: bool, device_name: String, message: String },
+    /// Color space / bit-depth metadata for the active stream generation.
+    StreamColorInfo {
+        stream_gen: u8,
+        bit_depth: u8,
+        transfer: ColorTransfer,
+        hdr_metadata: Option<HdrStaticMetadata>,
+    },
 }
 
 #[derive(Debug)]
@@ -453,6 +511,32 @@ mod tests {
             active: true,
             device_name: "CABLE Input (VB-Audio Virtual Cable)".into(),
             message: "Virtual Mic active".into(),
+        };
+        wire.clear();
+        encode_frame(&hmsg, &mut wire).unwrap();
+        let mut hdec = FrameDecoder::new();
+        hdec.push(&wire);
+        assert_eq!(hdec.next::<HostMsg>().unwrap(), Some(hmsg));
+    }
+
+    #[test]
+    fn hdr_color_and_high_refresh_messages_roundtrip() {
+        let cmsg = ClientMsg::SetVideoColorPrefs {
+            target_refresh_mhz: 144_000,
+            hdr_p010_supported: true,
+            hdr_enabled: true,
+        };
+        let mut wire = Vec::new();
+        encode_frame(&cmsg, &mut wire).unwrap();
+        let mut dec = FrameDecoder::new();
+        dec.push(&wire);
+        assert_eq!(dec.next::<ClientMsg>().unwrap(), Some(cmsg));
+
+        let hmsg = HostMsg::StreamColorInfo {
+            stream_gen: 3,
+            bit_depth: 10,
+            transfer: ColorTransfer::Hdr10PqBt2020,
+            hdr_metadata: Some(HdrStaticMetadata::default_bt2020_1000nit()),
         };
         wire.clear();
         encode_frame(&hmsg, &mut wire).unwrap();

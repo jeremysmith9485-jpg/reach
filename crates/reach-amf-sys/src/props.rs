@@ -34,6 +34,12 @@ wide! {
     CONVERTER_OUTPUT_SIZE = "OutputSize";
     CONVERTER_COLOR_PROFILE = "ColorProfile";
     CONVERTER_OUTPUT_COLOR_RANGE = "OutputColorRange";
+    CONVERTER_INPUT_COLOR_RANGE = "InputColorRange";
+    CONVERTER_INPUT_TRANSFER_CHAR = "InputTransferChar";
+    CONVERTER_INPUT_COLOR_PRIMARIES = "InputColorPrimaries";
+    CONVERTER_OUTPUT_TRANSFER_CHAR = "OutputTransferChar";
+    CONVERTER_OUTPUT_COLOR_PRIMARIES = "OutputColorPrimaries";
+    CONVERTER_USE_DECODER_HDR_METADATA = "UseDecoderHDRMetadata";
 }
 
 // H.264 / AVC encoder
@@ -90,6 +96,14 @@ wide! {
     HEVC_INSERT_HEADER = "HevcInsertHeader";
     /// Per-output-buffer: IDR / I / P.
     HEVC_OUTPUT_DATA_TYPE = "HevcOutputDataType";
+    HEVC_COLOR_BIT_DEPTH = "HevcColorBitDepth";
+    HEVC_IN_COLOR_PROFILE = "HevcInColorProfile";
+    HEVC_IN_TRANSFER_CHAR = "HevcInColorTransferChar";
+    HEVC_IN_COLOR_PRIMARIES = "HevcInColorPrimaries";
+    HEVC_OUT_COLOR_PROFILE = "HevcOutColorProfile";
+    HEVC_OUT_TRANSFER_CHAR = "HevcOutColorTransferChar";
+    HEVC_OUT_COLOR_PRIMARIES = "HevcOutColorPrimaries";
+    HEVC_IN_HDR_METADATA = "HevcInHDRMetadata";
 }
 
 // AV1 encoder
@@ -117,6 +131,15 @@ wide! {
     AV1_FORCE_INSERT_SEQUENCE_HEADER = "Av1ForceInsertSequenceHeader";
     /// Per-output-buffer.
     AV1_OUTPUT_FRAME_TYPE = "Av1OutputFrameType";
+    AV1_PROFILE = "Av1Profile";
+    AV1_COLOR_BIT_DEPTH = "Av1ColorBitDepth";
+    AV1_IN_COLOR_PROFILE = "Av1InputColorProfile";
+    AV1_IN_TRANSFER_CHAR = "Av1InputColorTransferChar";
+    AV1_IN_COLOR_PRIMARIES = "Av1InputColorPrimaries";
+    AV1_OUT_COLOR_PROFILE = "Av1OutputColorProfile";
+    AV1_OUT_TRANSFER_CHAR = "Av1OutputColorTransferChar";
+    AV1_OUT_COLOR_PRIMARIES = "Av1OutputColorPrimaries";
+    AV1_IN_HDR_METADATA = "Av1InHDRMetadata";
 }
 
 // Hardware video decoders (UVD / VCN)

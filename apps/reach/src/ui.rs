@@ -542,9 +542,24 @@ impl ReachApp {
                                 }
                             });
                     });
-                    ui.add(egui::Slider::new(&mut s.bitrate_mbps, 5..=80).text("Max Bitrate (Mbps)"));
+                    ui.add(egui::Slider::new(&mut s.bitrate_mbps, 5..=120).text("Max Bitrate (Mbps)"));
+                    ui.horizontal(|ui| {
+                        let fps_label = if s.target_fps == 0 {
+                            "Auto (Match Client)".to_string()
+                        } else {
+                            format!("{} Hz", s.target_fps)
+                        };
+                        egui::ComboBox::from_label("Target Refresh")
+                            .selected_text(fps_label)
+                            .show_ui(ui, |ui| {
+                                for (hz, lbl) in [(0u32, "Auto (Match Client)"), (60, "60 Hz"), (120, "120 Hz"), (144, "144 Hz")] {
+                                    ui.selectable_value(&mut s.target_fps, hz, lbl);
+                                }
+                            });
+                    });
                     ui.horizontal_wrapped(|ui| {
                         ui.checkbox(&mut s.adaptive_bitrate, "Adaptive Bitrate & FEC");
+                        ui.checkbox(&mut s.hdr_p010, "HDR 10-bit (P010 HEVC/AV1)");
                         ui.checkbox(&mut s.enable_audio, "Stream Desktop Audio (PipeWire Monitor)");
                         ui.checkbox(&mut s.enable_gamepads, "Virtual Gamepads (uinput)");
                         ui.checkbox(&mut s.live_resize_virtual, "Live Client-Driven Resize");
@@ -975,7 +990,20 @@ impl ReachApp {
                         }
                     });
 
-                ui.add(egui::Slider::new(&mut s.bitrate_mbps, 5..=80).text("Max Mbps bitrate"));
+                ui.add(egui::Slider::new(&mut s.bitrate_mbps, 5..=120).text("Max Mbps bitrate"));
+                let host_fps_lbl = if s.target_fps == 0 {
+                    "Auto (Match Client)".to_string()
+                } else {
+                    format!("{} Hz", s.target_fps)
+                };
+                egui::ComboBox::from_label("Target Refresh Rate")
+                    .selected_text(host_fps_lbl)
+                    .show_ui(ui, |ui| {
+                        for (hz, lbl) in [(0u32, "Auto (Match Client)"), (60, "60 Hz"), (120, "120 Hz"), (144, "144 Hz")] {
+                            ui.selectable_value(&mut s.target_fps, hz, lbl);
+                        }
+                    });
+                ui.checkbox(&mut s.hdr_p010, "HDR 10-bit (P010 for HEVC / AV1)");
                 ui.checkbox(&mut s.adaptive_bitrate, "Adaptive Bitrate & FEC (auto-scale on congestion or packet loss)");
                 egui::ComboBox::from_label("Network Impairment Simulator")
                     .selected_text(s.net_sim.label())
@@ -1396,9 +1424,21 @@ impl ReachApp {
                                     }
                                 });
                             ui.add(
-                                egui::Slider::new(&mut edited.max_bitrate_mbps, 5..=80)
+                                egui::Slider::new(&mut edited.max_bitrate_mbps, 5..=120)
                                     .text("Max Mbps bitrate"),
                             );
+                            let client_fps_lbl = if edited.target_fps == 0 {
+                                "Auto (Match Display)".to_string()
+                            } else {
+                                format!("{} Hz", edited.target_fps)
+                            };
+                            egui::ComboBox::from_id_salt(format!("fps_{}", saved.endpoint_id))
+                                .selected_text(client_fps_lbl)
+                                .show_ui(ui, |ui| {
+                                    for (hz, lbl) in [(0u32, "Auto (Match Display)"), (60, "60 Hz"), (120, "120 Hz"), (144, "144 Hz")] {
+                                        ui.selectable_value(&mut edited.target_fps, hz, lbl);
+                                    }
+                                });
                             egui::ComboBox::from_id_salt(format!("pres_{}", saved.endpoint_id))
                                 .selected_text(edited.presentation.label())
                                 .show_ui(ui, |ui| {
@@ -1406,6 +1446,7 @@ impl ReachApp {
                                         ui.selectable_value(&mut edited.presentation, p, p.label());
                                     }
                                 });
+                            ui.checkbox(&mut edited.hdr_enabled, "Prefer HDR 10-bit (P010 PQ)");
                             ui.checkbox(&mut edited.audio_enabled, "Enable host audio");
                             ui.checkbox(&mut edited.live_resize, "Live-resize host display to match window");
                             ui.checkbox(&mut edited.allow_files, "Allow file transfers for this host");

@@ -14,11 +14,14 @@ use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_1;
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
-use crate::{nv12_to_bgra, BgraFrame, D3D11Nv12Frame, DecodedFrame, Nv12Frame, VideoDecoder};
+use crate::{
+    nv12_to_bgra, p010_to_bgra, BgraFrame, D3D11Nv12Frame, D3D11P010Frame, DecodedFrame,
+    Nv12Frame, P010Frame, VideoDecoder,
+};
 
 macro_rules! vcall {
     ($obj:expr, $method:ident $(, $arg:expr)*) => {{
@@ -166,7 +169,8 @@ pub struct AmfDecoder {
     d3d11: ID3D11Device,
     d3d11_ctx: ID3D11DeviceContext,
     zero_copy_d3d11: bool,
-    dx11_ring: [Option<ID3D11Texture2D>; 2],
+    is_10bit: bool,
+    dx11_ring: [Option<(DXGI_FORMAT, ID3D11Texture2D)>; 2],
     dx11_ring_idx: usize,
 }
 
@@ -174,23 +178,38 @@ unsafe impl Send for AmfDecoder {}
 
 impl AmfDecoder {
     pub fn new(codec: Codec, width: u32, height: u32) -> Result<Self> {
-        let d3d11 = create_d3d11_device()?;
-        Self::init_internal(codec, width, height, d3d11, false)
+        Self::new_hdr(codec, width, height, false)
     }
 
-    /// Initialize AMF hardware decoder sharing `shared_device` for zero-copy D3D11 NV12 output.
+    pub fn new_hdr(codec: Codec, width: u32, height: u32, hdr_p010: bool) -> Result<Self> {
+        let d3d11 = create_d3d11_device()?;
+        Self::init_internal(codec, width, height, d3d11, false, hdr_p010)
+    }
+
+    /// Initialize AMF hardware decoder sharing `shared_device` for zero-copy D3D11 NV12/P010 output.
     pub fn new_with_device(
         codec: Codec,
         width: u32,
         height: u32,
         shared_device: ID3D11Device,
     ) -> Result<Self> {
+        Self::new_with_device_hdr(codec, width, height, shared_device, false)
+    }
+
+    /// Initialize AMF hardware decoder sharing `shared_device`, optionally targeting 10-bit P010.
+    pub fn new_with_device_hdr(
+        codec: Codec,
+        width: u32,
+        height: u32,
+        shared_device: ID3D11Device,
+        hdr_p010: bool,
+    ) -> Result<Self> {
         unsafe {
             if let Ok(mt) = shared_device.cast::<ID3D11Multithread>() {
                 let _ = mt.SetMultithreadProtected(true);
             }
         }
-        Self::init_internal(codec, width, height, shared_device, true)
+        Self::init_internal(codec, width, height, shared_device, true, hdr_p010)
     }
 
     fn init_internal(
@@ -199,6 +218,7 @@ impl AmfDecoder {
         height: u32,
         d3d11: ID3D11Device,
         zero_copy_d3d11: bool,
+        hdr_p010: bool,
     ) -> Result<Self> {
         let w = (width & !1).max(64);
         let h = (height & !1).max(64);
@@ -233,13 +253,25 @@ impl AmfDecoder {
             let _ = vcall!(ps, SetProperty, props::DECODER_LOW_LATENCY.as_ptr(), v_bool(true));
             let _ = vcall!(ps, SetProperty, props::DECODER_SURFACE_COPY.as_ptr(), v_bool(true));
 
-            check(
-                vcall!(comp.0.as_ptr(), Init, AMF_SURFACE_FORMAT::AMF_SURFACE_NV12, w as i32, h as i32),
-                "Decoder Init",
-            )?;
+            let mut is_10bit = false;
+            if hdr_p010 && codec != Codec::H264 {
+                if vcall!(comp.0.as_ptr(), Init, AMF_SURFACE_FORMAT::AMF_SURFACE_P010, w as i32, h as i32)
+                    == AMF_RESULT::AMF_OK
+                {
+                    is_10bit = true;
+                } else {
+                    tracing::warn!("AMF P010 decoder init failed for {codec:?}; falling back to NV12");
+                }
+            }
+            if !is_10bit {
+                check(
+                    vcall!(comp.0.as_ptr(), Init, AMF_SURFACE_FORMAT::AMF_SURFACE_NV12, w as i32, h as i32),
+                    "Decoder Init",
+                )?;
+            }
 
             tracing::info!(
-                "AMF hardware decoder initialized ({codec:?} {w}x{h}, zero_copy_d3d11={zero_copy_d3d11})"
+                "AMF hardware decoder initialized ({codec:?} {w}x{h}, 10bit={is_10bit}, zero_copy_d3d11={zero_copy_d3d11})",
             );
             Ok(Self {
                 codec,
@@ -250,20 +282,21 @@ impl AmfDecoder {
                 d3d11,
                 d3d11_ctx,
                 zero_copy_d3d11,
+                is_10bit,
                 dx11_ring: [None, None],
                 dx11_ring_idx: 0,
             })
         }
     }
 
-    fn ensure_dx11_ring_tex(&mut self, w: u32, h: u32) -> Result<ID3D11Texture2D> {
+    fn ensure_dx11_ring_tex(&mut self, w: u32, h: u32, fmt: DXGI_FORMAT) -> Result<ID3D11Texture2D> {
         let slot = self.dx11_ring_idx % self.dx11_ring.len();
         self.dx11_ring_idx = self.dx11_ring_idx.wrapping_add(1);
         let recreate = match &self.dx11_ring[slot] {
-            Some(tex) => unsafe {
+            Some((cur_fmt, tex)) => unsafe {
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
                 tex.GetDesc(&mut desc);
-                desc.Width != w || desc.Height != h
+                *cur_fmt != fmt || desc.Width != w || desc.Height != h
             },
             None => true,
         };
@@ -273,7 +306,7 @@ impl AmfDecoder {
                 Height: h,
                 MipLevels: 1,
                 ArraySize: 1,
-                Format: DXGI_FORMAT_NV12,
+                Format: fmt,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
@@ -284,13 +317,14 @@ impl AmfDecoder {
             unsafe {
                 self.d3d11
                     .CreateTexture2D(&desc, None, Some(&mut tex))
-                    .context("CreateTexture2D AMF NV12 SRV")?;
+                    .context("CreateTexture2D AMF ring SRV")?;
             }
-            self.dx11_ring[slot] = tex;
+            self.dx11_ring[slot] = tex.map(|t| (fmt, t));
         }
         self.dx11_ring[slot]
-            .clone()
-            .context("AMF D3D11 NV12 ring texture missing")
+            .as_ref()
+            .map(|(_, t)| t.clone())
+            .context("AMF D3D11 ring texture missing")
     }
 
     fn try_query_raw_frame(&mut self, allow_d3d11: bool) -> Result<Option<DecodedFrame>> {
@@ -336,12 +370,12 @@ impl AmfDecoder {
                                     src_tex.GetDesc(&mut desc);
                                     let w = (y_w & !1).max(2);
                                     let h = (y_h & !1).max(2);
-                                    if desc.Format == DXGI_FORMAT_NV12
+                                    if (desc.Format == DXGI_FORMAT_NV12 || desc.Format == DXGI_FORMAT_P010)
                                         && desc.ArraySize == 1
                                         && off_x + w <= desc.Width
                                         && off_y + h <= desc.Height
                                     {
-                                        let dst_tex = self.ensure_dx11_ring_tex(w, h)?;
+                                        let dst_tex = self.ensure_dx11_ring_tex(w, h, desc.Format)?;
                                         let src_box = D3D11_BOX {
                                             left: off_x,
                                             top: off_y,
@@ -360,6 +394,15 @@ impl AmfDecoder {
                                             0,
                                             Some(&src_box),
                                         );
+                                        if desc.Format == DXGI_FORMAT_P010 {
+                                            return Ok(Some(DecodedFrame::D3D11P010(D3D11P010Frame {
+                                                texture: dst_tex,
+                                                subresource_index: 0,
+                                                width: w,
+                                                height: h,
+                                                is_hdr_pq: self.is_10bit,
+                                            })));
+                                        }
                                         return Ok(Some(DecodedFrame::D3D11Nv12(D3D11Nv12Frame {
                                             texture: dst_tex,
                                             subresource_index: 0,
@@ -415,19 +458,32 @@ impl AmfDecoder {
 
             let y_len = y_pitch * h as usize;
             let uv_len = uv_pitch * (h as usize / 2);
-            let y_ptr = y_nat.add(y_off_y * y_pitch + y_off_x);
-            let uv_ptr = uv_nat.add(uv_off_y * uv_pitch + uv_off_x);
+            let pix_bytes = if self.is_10bit { 2usize } else { 1usize };
+            let y_ptr = y_nat.add(y_off_y * y_pitch + y_off_x * pix_bytes);
+            let uv_ptr = uv_nat.add(uv_off_y * uv_pitch + uv_off_x * pix_bytes);
             let y_slice = std::slice::from_raw_parts(y_ptr, y_len);
             let uv_slice = std::slice::from_raw_parts(uv_ptr, uv_len);
 
-            Ok(Some(DecodedFrame::Nv12(Nv12Frame {
-                width: w,
-                height: h,
-                y_stride: y_pitch as u32,
-                uv_stride: uv_pitch as u32,
-                y: y_slice.to_vec(),
-                uv: uv_slice.to_vec(),
-            })))
+            if self.is_10bit {
+                Ok(Some(DecodedFrame::P010(P010Frame {
+                    width: w,
+                    height: h,
+                    y_stride: y_pitch as u32,
+                    uv_stride: uv_pitch as u32,
+                    y: y_slice.to_vec(),
+                    uv: uv_slice.to_vec(),
+                    is_hdr_pq: true,
+                })))
+            } else {
+                Ok(Some(DecodedFrame::Nv12(Nv12Frame {
+                    width: w,
+                    height: h,
+                    y_stride: y_pitch as u32,
+                    uv_stride: uv_pitch as u32,
+                    y: y_slice.to_vec(),
+                    uv: uv_slice.to_vec(),
+                })))
+            }
         }
     }
 
@@ -544,8 +600,19 @@ impl VideoDecoder for AmfDecoder {
                 nv.width,
                 nv.height,
             )?)),
+            DecodedFrame::P010(p) => Ok(Some(p010_to_bgra(
+                &p.y,
+                p.y_stride,
+                &p.uv,
+                p.uv_stride,
+                p.width,
+                p.height,
+                p.is_hdr_pq,
+            )?)),
             DecodedFrame::Bgra(b) => Ok(Some(b)),
-            DecodedFrame::D3D11Nv12(_) | DecodedFrame::GpuNv12(_) => Ok(None),
+            DecodedFrame::D3D11Nv12(_) | DecodedFrame::D3D11P010(_) | DecodedFrame::GpuNv12(_) => {
+                Ok(None)
+            }
         }
     }
 }

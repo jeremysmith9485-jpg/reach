@@ -3,9 +3,11 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use windows::core::{BOOL, PCWSTR};
+use windows::core::{BOOL, Interface, PCWSTR};
 use windows::Win32::Devices::Display::*;
 use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, LPARAM, RECT};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput6};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -209,7 +211,7 @@ pub fn is_vdd_device_present() -> bool {
     false
 }
 
-fn mode_listed(device: &str, w: u32, h: u32) -> (bool, bool) {
+fn mode_listed(device: &str, w: u32, h: u32, hz: u32) -> (bool, bool) {
     let name = wide(device);
     let (mut normal, mut raw) = (false, false);
     for (flags, hit) in [(0u32, &mut normal), (EDS_RAWMODE.0, &mut raw)] {
@@ -227,13 +229,40 @@ fn mode_listed(device: &str, w: u32, h: u32) -> (bool, bool) {
             {
                 break;
             }
-            if dm.dmPelsWidth == w && dm.dmPelsHeight == h {
+            if dm.dmPelsWidth == w && dm.dmPelsHeight == h && dm.dmDisplayFrequency == hz {
                 *hit = true;
                 break;
             }
         }
     }
     (normal, raw)
+}
+
+/// Query whether a given display output is currently in HDR10 (BT.2020 ST.2084 PQ) mode
+/// and its reported max luminance (nits).
+pub fn query_monitor_hdr_info(device: &str) -> (bool, f32) {
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            return (false, 400.0);
+        };
+        let mut ai = 0;
+        while let Ok(adapter) = factory.EnumAdapters1(ai) {
+            let mut oi = 0;
+            while let Ok(output) = adapter.EnumOutputs(oi) {
+                if let Ok(o6) = output.cast::<IDXGIOutput6>() {
+                    if let Ok(desc) = o6.GetDesc1() {
+                        if from_wide(&desc.DeviceName) == device {
+                            let is_hdr = desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+                            return (is_hdr, desc.MaxLuminance.max(200.0));
+                        }
+                    }
+                }
+                oi += 1;
+            }
+            ai += 1;
+        }
+    }
+    (false, 400.0)
 }
 
 pub fn set_mode(w: u32, h: u32, hz: u32) -> Result<Duration> {
@@ -249,7 +278,7 @@ pub fn set_mode(w: u32, h: u32, hz: u32) -> Result<Duration> {
     let wait_start = Instant::now();
     let mut listed = (false, false);
     while wait_start.elapsed() < Duration::from_millis(1200) {
-        listed = mode_listed(&vd.entry.device_name, w, h);
+        listed = mode_listed(&vd.entry.device_name, w, h, hz);
         if listed.0 {
             break;
         }

@@ -2,7 +2,7 @@
 
 #![allow(dead_code)]
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,8 +18,8 @@ use reach_net::fec::{FrameMeta, Packetizer, PacketizerConfig};
 use reach_net::ticket::ConnectionTicket;
 use reach_net::trust::{now_unix_secs, short_id, PairingSession, PairingTicket, TrustedPeerStore};
 use reach_proto::control::{
-    encode_frame, ClientCaps, ClientMsg, Codec, DisplayRequest, FrameDecoder, HostMsg,
-    MouseModePolicy,
+    encode_frame, ClientCaps, ClientMsg, Codec, ColorTransfer, DisplayRequest, FrameDecoder,
+    HdrStaticMetadata, HostMsg, MouseModePolicy,
 };
 use reach_proto::datagram::{
     self, DatagramKind, GamepadStateDatagram, MouseAbs, MouseRel, VideoFlags,
@@ -751,6 +751,14 @@ async fn handle_session(
         (settings.bitrate_mbps as u64 * 1_000_000).max(3_000_000),
     ));
     let client_live_resize = Arc::new(AtomicBool::new(settings.live_resize_virtual));
+    let initial_fps = if settings.target_fps > 0 {
+        settings.target_fps.clamp(30, 144)
+    } else {
+        (initial_display.refresh_mhz / 1000).clamp(30, 144)
+    };
+    let target_fps = Arc::new(AtomicU32::new(initial_fps));
+    let client_hdr_supported = Arc::new(AtomicBool::new(false));
+    let client_hdr_enabled = Arc::new(AtomicBool::new(false));
 
     let file_bridge = match shared.lock().ok().and_then(|g| g.file_mgr.clone()) {
         Some(mgr) => {
@@ -832,6 +840,10 @@ async fn handle_session(
         let client_max_bps = client_max_bps.clone();
         let client_live_resize = client_live_resize.clone();
         let host_live_resize = settings.live_resize_virtual;
+        let target_fps = target_fps.clone();
+        let host_target_fps = settings.target_fps;
+        let client_hdr_supported = client_hdr_supported.clone();
+        let client_hdr_enabled = client_hdr_enabled.clone();
         tokio::spawn(async move {
             let mut buf = [0u8; 8192];
             while !sess_stop.load(Ordering::Relaxed) && !master_stop.load(Ordering::Relaxed) {
@@ -842,10 +854,24 @@ async fn handle_session(
                             live_resize,
                         } => {
                             let bps =
-                                (max_bitrate_mbps as u64 * 1_000_000).clamp(3_000_000, 80_000_000);
+                                (max_bitrate_mbps as u64 * 1_000_000).clamp(3_000_000, 120_000_000);
                             client_max_bps.store(bps, Ordering::Relaxed);
                             client_live_resize
                                 .store(host_live_resize && live_resize, Ordering::Relaxed);
+                        }
+                        ClientMsg::SetVideoColorPrefs {
+                            target_refresh_mhz,
+                            hdr_p010_supported,
+                            hdr_enabled,
+                        } => {
+                            if host_target_fps == 0 {
+                                target_fps.store(
+                                    (target_refresh_mhz / 1000).clamp(30, 144),
+                                    Ordering::Relaxed,
+                                );
+                            }
+                            client_hdr_supported.store(hdr_p010_supported, Ordering::Relaxed);
+                            client_hdr_enabled.store(hdr_enabled, Ordering::Relaxed);
                         }
                         ClientMsg::Resize(req) => {
                             resize_planner.lock().unwrap().queue(req, Instant::now());
@@ -995,6 +1021,9 @@ async fn handle_session(
                     capture_cursor,
                     client_max_bps,
                     client_live_resize,
+                    target_fps,
+                    client_hdr_supported,
+                    client_hdr_enabled,
                     ctx,
                 ) {
                     tracing::error!("Linux capture+encode loop ended with error: {e:#}");
@@ -1077,6 +1106,9 @@ fn capture_encode_loop(
     capture_cursor: bool,
     client_max_bps: Arc<AtomicU64>,
     client_live_resize: Arc<AtomicBool>,
+    target_fps: Arc<AtomicU32>,
+    client_hdr_supported: Arc<AtomicBool>,
+    client_hdr_enabled: Arc<AtomicBool>,
     egui_ctx: Option<egui::Context>,
 ) -> Result<()> {
     // Optionally spin up a Hyprland virtual display sized cleanly to the client window.
@@ -1128,14 +1160,62 @@ fn capture_encode_loop(
     let mut net_sim = settings.net_sim.config().map(NetImpairment::new);
     let mut last_abr_tick = Instant::now();
 
-    let mut enc = create_linux_encoder(LinuxEncoderConfig {
-        codec: requested_codec,
-        width: cur_w,
-        height: cur_h,
-        fps: 60,
-        bitrate_bps: abr.current_bps(),
-    })?;
-    let actual_codec = enc.codec();
+    let mut cur_fps = target_fps.load(Ordering::Relaxed).clamp(30, 144);
+    let mut hdr_init_failed = false;
+    let build_linux_enc = |codec: Codec, w: u32, h: u32, fps: u32, bps: u64, want_hdr: bool|
+        -> Result<(Box<dyn super::encode::LinuxEncoder>, bool)>
+    {
+        if want_hdr && codec != Codec::H264 {
+            match create_linux_encoder(LinuxEncoderConfig {
+                codec,
+                width: w,
+                height: h,
+                fps,
+                bitrate_bps: bps,
+                hdr_p010: true,
+            }) {
+                Ok(enc) => {
+                    let is_10b = enc.codec() != Codec::H264 && enc.is_hardware();
+                    return Ok((enc, is_10b));
+                }
+                Err(e) => {
+                    tracing::warn!("Linux 10-bit P010 encoder init failed, falling back to 8-bit SDR: {e:#}");
+                }
+            }
+        }
+        let enc = create_linux_encoder(LinuxEncoderConfig {
+            codec,
+            width: w,
+            height: h,
+            fps,
+            bitrate_bps: bps,
+            hdr_p010: false,
+        })?;
+        Ok((enc, false))
+    };
+    let want_hdr_now = settings.hdr_p010
+        && client_hdr_supported.load(Ordering::Relaxed)
+        && client_hdr_enabled.load(Ordering::Relaxed)
+        && requested_codec != Codec::H264;
+    let (mut enc, mut active_hdr_p010) =
+        build_linux_enc(requested_codec, cur_w, cur_h, cur_fps, abr.current_bps(), want_hdr_now)?;
+    if want_hdr_now && !active_hdr_p010 {
+        hdr_init_failed = true;
+    }
+    let mut actual_codec = enc.codec();
+
+    let send_color_info = |tx: &mpsc::UnboundedSender<HostMsg>, sgen: u8, hdr: bool| {
+        let _ = tx.send(HostMsg::StreamColorInfo {
+            stream_gen: sgen,
+            bit_depth: if hdr { 10 } else { 8 },
+            transfer: if hdr {
+                ColorTransfer::Hdr10PqBt2020
+            } else {
+                ColorTransfer::SdrBt709
+            },
+            hdr_metadata: hdr.then(HdrStaticMetadata::default_bt2020_1000nit),
+        });
+    };
 
     let mut stream_gen: u8 = 0;
     let _ = msg_tx.send(HostMsg::StreamStart {
@@ -1143,8 +1223,9 @@ fn capture_encode_loop(
         codec: actual_codec,
         width: cur_w,
         height: cur_h,
-        refresh_mhz: 60_000,
+        refresh_mhz: cur_fps * 1000,
     });
+    send_color_info(&msg_tx, stream_gen, active_hdr_p010);
 
     let mut pending_first = Some(first_frame);
     let mut frame_id = 0u32;
@@ -1234,9 +1315,34 @@ fn capture_encode_loop(
 
         let fw = (frame.width & !1).max(64);
         let fh = (frame.height & !1).max(64);
-        if (fw, fh) != (cur_w, cur_h) {
+        let next_fps = target_fps.load(Ordering::Relaxed).clamp(30, 144);
+        let next_hdr = settings.hdr_p010
+            && client_hdr_supported.load(Ordering::Relaxed)
+            && client_hdr_enabled.load(Ordering::Relaxed)
+            && requested_codec != Codec::H264
+            && !hdr_init_failed;
+        if (fw, fh) != (cur_w, cur_h) || next_fps != cur_fps || next_hdr != active_hdr_p010 {
+            let need_rebuild = next_fps != cur_fps || next_hdr != active_hdr_p010;
             cur_w = fw;
             cur_h = fh;
+            cur_fps = next_fps;
+            if need_rebuild {
+                if let Ok((new_enc, hdr_ok)) = build_linux_enc(
+                    requested_codec,
+                    cur_w,
+                    cur_h,
+                    cur_fps,
+                    abr.current_bps(),
+                    next_hdr,
+                ) {
+                    enc = new_enc;
+                    active_hdr_p010 = hdr_ok;
+                    if next_hdr && !hdr_ok {
+                        hdr_init_failed = true;
+                    }
+                    actual_codec = enc.codec();
+                }
+            }
             stream_gen = stream_gen.wrapping_add(1);
             gen_frames = 0;
             force_keyframe.store(true, Ordering::Relaxed);
@@ -1245,8 +1351,9 @@ fn capture_encode_loop(
                 codec: actual_codec,
                 width: cur_w,
                 height: cur_h,
-                refresh_mhz: 60_000,
+                refresh_mhz: cur_fps * 1000,
             });
+            send_color_info(&msg_tx, stream_gen, active_hdr_p010);
         }
 
         let cap_ts = epoch.elapsed().as_micros() as u64;
@@ -1274,11 +1381,15 @@ fn capture_encode_loop(
             parity_permille: parity_permille as u32,
             min_parity: 1,
         })?;
+        let mut flag_bits = if is_kf { VideoFlags::KEYFRAME } else { 0 };
+        if active_hdr_p010 {
+            flag_bits |= VideoFlags::HDR_10BIT;
+        }
         let meta = FrameMeta {
             frame_id,
             capture_ts_us: cap_ts,
             stream_gen,
-            flags: VideoFlags(if is_kf { VideoFlags::KEYFRAME } else { 0 }),
+            flags: VideoFlags(flag_bits),
         };
         pk.packetize(&bits, meta, |d| {
             let now = Instant::now();
@@ -1406,6 +1517,7 @@ mod tests {
                     height: 240,
                     fps: 60,
                     bitrate_bps: 4_000_000,
+                    hdr_p010: false,
                 })
                 .unwrap();
                 let mut bits = Vec::new();

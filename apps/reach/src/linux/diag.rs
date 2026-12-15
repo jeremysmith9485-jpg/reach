@@ -281,6 +281,7 @@ fn run_linux_capture_encode_bench() -> anyhow::Result<String> {
         height: h,
         fps: 60,
         bitrate_bps: 20_000_000,
+        hdr_p010: false,
     })?;
 
     let mut bits = Vec::with_capacity(512 * 1024);

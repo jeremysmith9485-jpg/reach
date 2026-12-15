@@ -8,6 +8,10 @@ use reach_amf_sys::*;
 use reach_proto::control::Codec;
 use windows::core::{Interface, PCSTR, PCWSTR};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
+    DXGI_FORMAT_R16G16B16A16_FLOAT,
+};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 fn check(r: AMF_RESULT, what: &str) -> Result<()> {
@@ -251,6 +255,21 @@ pub struct EncoderConfig {
     pub height: u32,
     pub fps: u32,
     pub bitrate: u64,
+    pub hdr_p010: bool,
+}
+
+fn vbv_bytes_for(bitrate: u64, fps: u32) -> i64 {
+    let div = if fps >= 90 { 16 } else { 8 };
+    let floor = if fps >= 90 { 800_000 } else { 1_500_000 };
+    (bitrate / div).max(floor) as i64
+}
+
+pub fn dxgi_to_amf_surface_format(fmt: DXGI_FORMAT) -> AMF_SURFACE_FORMAT {
+    match fmt {
+        DXGI_FORMAT_R16G16B16A16_FLOAT => AMF_SURFACE_FORMAT::AMF_SURFACE_RGBA_F16,
+        DXGI_FORMAT_R10G10B10A2_UNORM => AMF_SURFACE_FORMAT::AMF_SURFACE_R10G10B10A2,
+        _ => AMF_SURFACE_FORMAT::AMF_SURFACE_BGRA,
+    }
 }
 
 fn create_encoder_with_fmt(
@@ -258,9 +277,10 @@ fn create_encoder_with_fmt(
     ctx: &Ctx,
     cfg: &EncoderConfig,
     input: AMF_SURFACE_FORMAT,
+    is_10bit: bool,
 ) -> Result<Component> {
     use reach_amf_sys::props::*;
-    let vbv = (cfg.bitrate / 8).max(1_500_000) as i64;
+    let vbv = vbv_bytes_for(cfg.bitrate, cfg.fps);
     let peak = (cfg.bitrate.saturating_mul(12) / 10) as i64;
     match cfg.codec {
         Codec::H264 => {
@@ -300,6 +320,32 @@ fn create_encoder_with_fmt(
                 HEVC_USAGE,
                 v_i64(AMF_VIDEO_ENCODER_HEVC_USAGE_ENUM::AMF_VIDEO_ENCODER_HEVC_USAGE_ULTRA_LOW_LATENCY.0 as i64),
             )?;
+            if is_10bit {
+                e.try_set(
+                    HEVC_PROFILE,
+                    v_i64(AMF_VIDEO_ENCODER_HEVC_PROFILE_ENUM::AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN_10.0 as i64),
+                );
+                e.try_set(
+                    HEVC_COLOR_BIT_DEPTH,
+                    v_i64(AMF_COLOR_BIT_DEPTH_ENUM::AMF_COLOR_BIT_DEPTH_10.0 as i64),
+                );
+                e.try_set(
+                    HEVC_IN_COLOR_PRIMARIES,
+                    v_i64(AMF_COLOR_PRIMARIES_ENUM::AMF_COLOR_PRIMARIES_BT2020.0 as i64),
+                );
+                e.try_set(
+                    HEVC_OUT_COLOR_PRIMARIES,
+                    v_i64(AMF_COLOR_PRIMARIES_ENUM::AMF_COLOR_PRIMARIES_BT2020.0 as i64),
+                );
+                e.try_set(
+                    HEVC_IN_TRANSFER_CHAR,
+                    v_i64(AMF_COLOR_TRANSFER_CHARACTERISTIC_ENUM::AMF_COLOR_TRANSFER_CHARACTERISTIC_SMPTE2084.0 as i64),
+                );
+                e.try_set(
+                    HEVC_OUT_TRANSFER_CHAR,
+                    v_i64(AMF_COLOR_TRANSFER_CHARACTERISTIC_ENUM::AMF_COLOR_TRANSFER_CHARACTERISTIC_SMPTE2084.0 as i64),
+                );
+            }
             e.set(HEVC_FRAMESIZE, v_size(cfg.width, cfg.height))?;
             e.set(HEVC_FRAMERATE, v_rate(cfg.fps, 1))?;
             e.try_set(
@@ -335,6 +381,32 @@ fn create_encoder_with_fmt(
                 AV1_USAGE,
                 v_i64(AMF_VIDEO_ENCODER_AV1_USAGE_ENUM::AMF_VIDEO_ENCODER_AV1_USAGE_ULTRA_LOW_LATENCY.0 as i64),
             )?;
+            if is_10bit {
+                e.try_set(
+                    AV1_PROFILE,
+                    v_i64(AMF_VIDEO_ENCODER_AV1_PROFILE_ENUM::AMF_VIDEO_ENCODER_AV1_PROFILE_MAIN.0 as i64),
+                );
+                e.try_set(
+                    AV1_COLOR_BIT_DEPTH,
+                    v_i64(AMF_COLOR_BIT_DEPTH_ENUM::AMF_COLOR_BIT_DEPTH_10.0 as i64),
+                );
+                e.try_set(
+                    AV1_IN_COLOR_PRIMARIES,
+                    v_i64(AMF_COLOR_PRIMARIES_ENUM::AMF_COLOR_PRIMARIES_BT2020.0 as i64),
+                );
+                e.try_set(
+                    AV1_OUT_COLOR_PRIMARIES,
+                    v_i64(AMF_COLOR_PRIMARIES_ENUM::AMF_COLOR_PRIMARIES_BT2020.0 as i64),
+                );
+                e.try_set(
+                    AV1_IN_TRANSFER_CHAR,
+                    v_i64(AMF_COLOR_TRANSFER_CHARACTERISTIC_ENUM::AMF_COLOR_TRANSFER_CHARACTERISTIC_SMPTE2084.0 as i64),
+                );
+                e.try_set(
+                    AV1_OUT_TRANSFER_CHAR,
+                    v_i64(AMF_COLOR_TRANSFER_CHARACTERISTIC_ENUM::AMF_COLOR_TRANSFER_CHARACTERISTIC_SMPTE2084.0 as i64),
+                );
+            }
             e.set(AV1_FRAMESIZE, v_size(cfg.width, cfg.height))?;
             e.set(AV1_FRAMERATE, v_rate(cfg.fps, 1))?;
             e.try_set(
@@ -372,18 +444,49 @@ fn create_encoder_with_fmt(
     }
 }
 
-pub fn create_converter(rt: &Runtime, ctx: &Ctx, w: u32, h: u32) -> Result<Component> {
+pub fn create_converter_fmt(
+    rt: &Runtime,
+    ctx: &Ctx,
+    w: u32,
+    h: u32,
+    in_fmt: AMF_SURFACE_FORMAT,
+    out_p010: bool,
+) -> Result<Component> {
     use reach_amf_sys::props::*;
     let c = rt.component(ctx, VIDEO_CONVERTER)?;
-    c.set(CONVERTER_OUTPUT_FORMAT, v_i64(AMF_SURFACE_FORMAT::AMF_SURFACE_NV12.0 as i64))?;
+    let out_fmt = if out_p010 {
+        AMF_SURFACE_FORMAT::AMF_SURFACE_P010
+    } else {
+        AMF_SURFACE_FORMAT::AMF_SURFACE_NV12
+    };
+    c.set(CONVERTER_OUTPUT_FORMAT, v_i64(out_fmt.0 as i64))?;
     c.set(CONVERTER_MEMORY_TYPE, v_i64(AMF_MEMORY_TYPE::AMF_MEMORY_DX11.0 as i64))?;
     c.set(CONVERTER_OUTPUT_SIZE, v_size(w, h))?;
-    c.try_set(
-        CONVERTER_COLOR_PROFILE,
-        v_i64(AMF_VIDEO_CONVERTER_COLOR_PROFILE_ENUM::AMF_VIDEO_CONVERTER_COLOR_PROFILE_709.0 as i64),
-    );
-    c.init(AMF_SURFACE_FORMAT::AMF_SURFACE_BGRA, w, h)?;
+    if out_p010 {
+        c.try_set(
+            CONVERTER_COLOR_PROFILE,
+            v_i64(AMF_VIDEO_CONVERTER_COLOR_PROFILE_ENUM::AMF_VIDEO_CONVERTER_COLOR_PROFILE_2020.0 as i64),
+        );
+        c.try_set(
+            CONVERTER_OUTPUT_COLOR_PRIMARIES,
+            v_i64(AMF_COLOR_PRIMARIES_ENUM::AMF_COLOR_PRIMARIES_BT2020.0 as i64),
+        );
+        c.try_set(
+            CONVERTER_OUTPUT_TRANSFER_CHAR,
+            v_i64(AMF_COLOR_TRANSFER_CHARACTERISTIC_ENUM::AMF_COLOR_TRANSFER_CHARACTERISTIC_SMPTE2084.0 as i64),
+        );
+    } else {
+        c.try_set(
+            CONVERTER_COLOR_PROFILE,
+            v_i64(AMF_VIDEO_CONVERTER_COLOR_PROFILE_ENUM::AMF_VIDEO_CONVERTER_COLOR_PROFILE_709.0 as i64),
+        );
+    }
+    c.init(in_fmt, w, h)?;
     Ok(c)
+}
+
+pub fn create_converter(rt: &Runtime, ctx: &Ctx, w: u32, h: u32) -> Result<Component> {
+    create_converter_fmt(rt, ctx, w, h, AMF_SURFACE_FORMAT::AMF_SURFACE_BGRA, false)
 }
 
 /// Complete encoding pipeline bound to one D3D11 device + resolution.
@@ -393,34 +496,82 @@ pub struct AmfEncoder {
     conv: Option<Component>,
     ctx: Ctx,
     codec: Codec,
+    pub fps: u32,
     pub bgra_direct: bool,
+    pub is_10bit: bool,
+    pub capture_format: DXGI_FORMAT,
     pts: i64,
 }
 
 impl AmfEncoder {
     pub fn new(rt: &Runtime, device: &ID3D11Device, cfg: &EncoderConfig, prefer_bgra_direct: bool) -> Result<Self> {
+        Self::new_with_input_format(rt, device, cfg, prefer_bgra_direct, DXGI_FORMAT_B8G8R8A8_UNORM)
+    }
+
+    pub fn new_with_input_format(
+        rt: &Runtime,
+        device: &ID3D11Device,
+        cfg: &EncoderConfig,
+        prefer_bgra_direct: bool,
+        capture_format: DXGI_FORMAT,
+    ) -> Result<Self> {
         let ctx = rt.context_dx11(device)?;
-        if prefer_bgra_direct {
-            if let Ok(enc) = create_encoder_with_fmt(rt, &ctx, cfg, AMF_SURFACE_FORMAT::AMF_SURFACE_BGRA) {
+        let in_surf_fmt = dxgi_to_amf_surface_format(capture_format);
+
+        // Try 10-bit P010 HDR10 first when requested on HEVC/AV1.
+        if cfg.hdr_p010 && cfg.codec != Codec::H264 {
+            if let Ok(conv) = create_converter_fmt(rt, &ctx, cfg.width, cfg.height, in_surf_fmt, true) {
+                if let Ok(enc) = create_encoder_with_fmt(rt, &ctx, cfg, AMF_SURFACE_FORMAT::AMF_SURFACE_P010, true) {
+                    tracing::info!(
+                        "AMF 10-bit P010 HDR10 encoder active ({:?} {}x{}@{}Hz, in={in_surf_fmt:?})",
+                        cfg.codec, cfg.width, cfg.height, cfg.fps
+                    );
+                    return Ok(Self {
+                        enc,
+                        conv: Some(conv),
+                        ctx,
+                        codec: cfg.codec,
+                        fps: cfg.fps,
+                        bgra_direct: false,
+                        is_10bit: true,
+                        capture_format,
+                        pts: 0,
+                    });
+                }
+            }
+            tracing::warn!(
+                "AMF 10-bit P010 init unavailable for {:?} {}x{}, falling back to 8-bit SDR",
+                cfg.codec, cfg.width, cfg.height
+            );
+        }
+
+        if prefer_bgra_direct && in_surf_fmt == AMF_SURFACE_FORMAT::AMF_SURFACE_BGRA {
+            if let Ok(enc) = create_encoder_with_fmt(rt, &ctx, cfg, AMF_SURFACE_FORMAT::AMF_SURFACE_BGRA, false) {
                 return Ok(Self {
                     enc,
                     conv: None,
                     ctx,
                     codec: cfg.codec,
+                    fps: cfg.fps,
                     bgra_direct: true,
+                    is_10bit: false,
+                    capture_format,
                     pts: 0,
                 });
             }
             tracing::info!("AMF BGRA-direct unavailable for {:?} {}x{}, falling back to NV12 converter", cfg.codec, cfg.width, cfg.height);
         }
-        let conv = create_converter(rt, &ctx, cfg.width, cfg.height)?;
-        let enc = create_encoder_with_fmt(rt, &ctx, cfg, AMF_SURFACE_FORMAT::AMF_SURFACE_NV12)?;
+        let conv = create_converter_fmt(rt, &ctx, cfg.width, cfg.height, in_surf_fmt, false)?;
+        let enc = create_encoder_with_fmt(rt, &ctx, cfg, AMF_SURFACE_FORMAT::AMF_SURFACE_NV12, false)?;
         Ok(Self {
             enc,
             conv: Some(conv),
             ctx,
             codec: cfg.codec,
+            fps: cfg.fps,
             bgra_direct: false,
+            is_10bit: false,
+            capture_format,
             pts: 0,
         })
     }
@@ -428,7 +579,7 @@ impl AmfEncoder {
     pub fn set_bitrate(&mut self, bitrate: u64) {
         use reach_amf_sys::props::*;
         let peak = bitrate.saturating_mul(12) / 10;
-        let vbv = (bitrate / 8).max(1_500_000);
+        let vbv = vbv_bytes_for(bitrate, self.fps) as u64;
         match self.codec {
             Codec::H264 => {
                 self.enc.try_set(AVC_TARGET_BITRATE, v_i64(bitrate as i64));
@@ -534,4 +685,25 @@ pub fn is_keyframe(codec: Codec, d: &Data) -> bool {
         Codec::Av1 => d.get_i64(AV1_OUTPUT_FRAME_TYPE)
             == Some(AMF_VIDEO_ENCODER_AV1_OUTPUT_FRAME_TYPE_ENUM::AMF_VIDEO_ENCODER_AV1_OUTPUT_FRAME_TYPE_KEY.0 as i64),
     }
+}
+
+pub fn probe_10bit_p010(rt: &Runtime, device: &ID3D11Device) -> (bool, bool) {
+    let check = |codec: Codec| -> bool {
+        AmfEncoder::new(
+            rt,
+            device,
+            &EncoderConfig {
+                codec,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                bitrate: 20_000_000,
+                hdr_p010: true,
+            },
+            false,
+        )
+        .map(|e| e.is_10bit)
+        .unwrap_or(false)
+    };
+    (check(Codec::Hevc), check(Codec::Av1))
 }

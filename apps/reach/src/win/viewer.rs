@@ -14,13 +14,13 @@ use iroh::{EndpointAddr, EndpointId, RelayUrl, TransportAddr};
 use reach_input::win_scancode_to_hid;
 use reach_media::audio::{peak_dbfs, AudioOpusDecoder};
 use reach_media::presenter_assets::{compute_aspect_fit_rect, render_stats_overlay, StatsOverlayData};
-use reach_media::{create_decoder_with_d3d11, supported_client_codecs, DecodedFrame};
+use reach_media::{create_decoder_with_d3d11_hdr, supported_client_codecs, DecodedFrame};
 use reach_net::fec::Reassembler;
 use reach_net::hosts::{PerHostSettings, PresentationMode};
 use reach_net::ticket::ConnectionTicket;
 use reach_proto::control::{
-    encode_frame, ClientCaps, ClientMsg, Codec, DisplayRequest, DragFileMeta, FrameDecoder,
-    HostMsg, MouseButton, MouseMode,
+    encode_frame, ClientCaps, ClientMsg, Codec, ColorTransfer, DisplayRequest, DragFileMeta,
+    FrameDecoder, HdrStaticMetadata, HostMsg, MouseButton, MouseMode,
 };
 use reach_proto::datagram::{self, AudioHeader, DatagramKind, MouseAbs, MouseRel};
 use windows::core::{w, PCWSTR};
@@ -75,6 +75,10 @@ enum HostEvent {
         id: Option<u64>,
     },
     MouseMode(MouseMode),
+    StreamColor {
+        is_hdr: bool,
+        metadata: Option<HdrStaticMetadata>,
+    },
     DragOutOffer {
         offer_id: u64,
         files: Vec<DragFileMeta>,
@@ -92,6 +96,8 @@ struct ViewerShared {
     decoder_name: String,
     codec: Option<Codec>,
     stream_size: (u32, u32),
+    stream_refresh_hz: u32,
+    stream_hdr: bool,
     resize_frozen: bool,
     fps: u64,
     decode_p50_ms: f64,
@@ -116,6 +122,8 @@ impl Default for ViewerShared {
             decoder_name: "init".into(),
             codec: None,
             stream_size: (0, 0),
+            stream_refresh_hz: 60,
+            stream_hdr: false,
             resize_frozen: false,
             fps: 0,
             decode_p50_ms: 0.0,
@@ -377,6 +385,7 @@ struct WindowState {
     simulate_fullscreen: bool,
     test_card: Option<TestCardController>,
     last_phys: (u32, u32),
+    target_hz: u32,
     last_sent_req: Option<DisplayRequest>,
     last_resize_at: Option<Instant>,
     abs_seq: u32,
@@ -408,11 +417,13 @@ impl WindowState {
         let lock_tag = if self.pointer_lock.locked { " [LOCKED]" } else { "" };
         let fw_tag = if self.forward_all_kb { " [FW-ALL]" } else { "" };
         let new_title = format!(
-            "{} | {} | {} | {} fps | {}{}{}{}  (Ctrl+Alt: S=stats P=tearing M=mouse K=win-keys Z=unlock A=mute R=resize)",
+            "{} | {} | {} | {} fps ({}Hz){} | {}{}{}{}  (Ctrl+Alt: S=stats P=tearing M=mouse K=win-keys Z=unlock A=mute R=resize)",
             snap.base_title,
             mode_lbl,
             color_lbl,
             snap.fps,
+            snap.stream_refresh_hz,
+            if snap.stream_hdr { " HDR10" } else { "" },
             if self.forward_input { "Input:ON" } else { "Input:OFF" },
             lock_tag,
             fw_tag,
@@ -459,10 +470,17 @@ impl WindowState {
                 low_latency_mode: self.presenter.presentation_mode() == PresentationMode::LowestLatency,
                 color_path_label: color_lbl.into(),
                 decoder_name: snap.decoder_name.clone(),
-                codec_label: snap
-                    .codec
-                    .map(|c| format!("{c:?}").to_uppercase())
-                    .unwrap_or_else(|| "--".into()),
+                codec_label: {
+                    let base = snap
+                        .codec
+                        .map(|c| format!("{c:?}").to_uppercase())
+                        .unwrap_or_else(|| "--".into());
+                    format!(
+                        "{base}@{}Hz{}",
+                        snap.stream_refresh_hz,
+                        if snap.stream_hdr { " HDR10" } else { "" }
+                    )
+                },
                 width: snap.stream_size.0,
                 height: snap.stream_size.1,
                 fps: snap.fps as u32,
@@ -651,6 +669,18 @@ fn run_d3d11_window(
     };
     let _ = dev_tx.try_send(Some(presenter.device()));
 
+    let mon_hz = unsafe { query_hwnd_refresh_hz(hwnd) };
+    let target_hz = if prefs.target_fps > 0 {
+        prefs.target_fps.clamp(30, 144)
+    } else {
+        mon_hz
+    };
+    let _ = to_net.send(ToNet::Ctrl(ClientMsg::SetVideoColorPrefs {
+        target_refresh_mhz: target_hz * 1000,
+        hdr_p010_supported: true,
+        hdr_enabled: prefs.hdr_enabled,
+    }));
+
     let (ll_key_tx, ll_key_rx) = mpsc::channel::<(u16, bool)>();
     let mut state = Box::new(WindowState {
         hwnd,
@@ -677,6 +707,7 @@ fn run_d3d11_window(
         simulate_fullscreen: false,
         test_card,
         last_phys: (cw, ch),
+        target_hz,
         last_sent_req: None,
         last_resize_at: None,
         abs_seq: 0,
@@ -785,6 +816,11 @@ extern "system" fn viewer_wnd_proc(
                                 st.cursor_cache
                                     .apply_now(false, !st.is_local_loopback);
                             }
+                            st.sync_overlay_and_title(true);
+                            st.present_now();
+                        }
+                        HostEvent::StreamColor { is_hdr, metadata } => {
+                            st.presenter.set_stream_color(is_hdr, metadata);
                             st.sync_overlay_and_title(true);
                             st.present_now();
                         }
@@ -961,7 +997,7 @@ extern "system" fn viewer_wnd_proc(
                             width: st.last_phys.0,
                             height: st.last_phys.1,
                             scale_permille,
-                            refresh_mhz: 60_000,
+                            refresh_mhz: st.target_hz * 1000,
                         };
                         if st.last_sent_req != Some(req) {
                             st.last_sent_req = Some(req);
@@ -1313,6 +1349,11 @@ async fn run_viewer_client(
     }
 
     let (mut send_stream, mut recv_stream) = conn.open_bi().await.context("open_bi control")?;
+    let init_hz = if prefs.target_fps > 0 {
+        prefs.target_fps.clamp(30, 144)
+    } else {
+        60
+    };
     let hello = ClientMsg::Hello {
         version: reach_proto::PROTOCOL_VERSION,
         caps: ClientCaps {
@@ -1326,7 +1367,7 @@ async fn run_viewer_client(
             width: 1280,
             height: 720,
             scale_permille: 1000,
-            refresh_mhz: 60_000,
+            refresh_mhz: init_hz * 1000,
         },
     };
     let mut wire = Vec::new();
@@ -1335,6 +1376,14 @@ async fn run_viewer_client(
         &ClientMsg::SetStreamPrefs {
             max_bitrate_mbps: prefs.max_bitrate_mbps,
             live_resize: prefs.live_resize,
+        },
+        &mut wire,
+    )?;
+    encode_frame(
+        &ClientMsg::SetVideoColorPrefs {
+            target_refresh_mhz: init_hz * 1000,
+            hdr_p010_supported: true,
+            hdr_enabled: prefs.hdr_enabled,
         },
         &mut wire,
     )?;
@@ -1435,7 +1484,7 @@ async fn run_viewer_client(
 
     // Video decode thread: outputs zero-copy D3D11Nv12 / Nv12 directly to D3D11Presenter.
     let (vframe_tx, vframe_rx) = mpsc::channel::<(Vec<u8>, u64)>();
-    let (vcodec_tx, vcodec_rx) = mpsc::channel::<(Codec, u32, u32)>();
+    let (vcodec_tx, vcodec_rx) = mpsc::channel::<(Codec, u32, u32, bool)>();
     let stop_vdec = stop.clone();
     let vs_vdec = vs.clone();
     let shared_vdec = shared.clone();
@@ -1454,21 +1503,23 @@ async fn run_viewer_client(
         .spawn(move || {
             let mut dec: Option<Box<dyn reach_media::VideoDecoder>> = None;
             let mut cur_dim = (0u32, 0u32);
+            let mut cur_hdr = false;
             let mut hist = Histogram::<u64>::new_with_bounds(1, 10_000_000, 3).unwrap();
             let mut fps = 0u64;
             let mut last_rep = Instant::now();
             let mut last_kf_req = Instant::now() - Duration::from_secs(1);
 
             while !stop_vdec.load(Ordering::Relaxed) {
-                while let Ok((c, w, h)) = vcodec_rx.try_recv() {
-                    if dec.as_ref().map(|d| d.codec()) != Some(c) || cur_dim != (w, h) {
-                        match create_decoder_with_d3d11(c, w, h, d3d11_device.clone()) {
+                while let Ok((c, w, h, hdr)) = vcodec_rx.try_recv() {
+                    if dec.as_ref().map(|d| d.codec()) != Some(c) || cur_dim != (w, h) || cur_hdr != hdr {
+                        match create_decoder_with_d3d11_hdr(c, w, h, d3d11_device.clone(), hdr) {
                             Ok(d) => {
                                 tracing::info!(
-                                    "Windows D3D11 viewer decoder: {} ({c:?} {w}x{h})",
+                                    "Windows D3D11 viewer decoder: {} ({c:?} {w}x{h} hdr={hdr})",
                                     d.name()
                                 );
                                 cur_dim = (w, h);
+                                cur_hdr = hdr;
                                 if let Ok(mut g) = vs_vdec.lock() {
                                     g.decoder_name = d.name().to_string();
                                     g.codec = Some(c);
@@ -1630,6 +1681,7 @@ async fn run_viewer_client(
     let mut ctrl_buf = [0u8; 8192];
     let mut reasm = Reassembler::new();
     let mut last_lost = 0u64;
+    let mut last_stream_cfg: Option<(Codec, u32, u32, bool)> = None;
 
     while !stop.load(Ordering::Relaxed) {
         tokio::select! {
@@ -1639,8 +1691,40 @@ async fn run_viewer_client(
                         dec_ctrl.push(&ctrl_buf[..n]);
                         while let Ok(Some(msg)) = dec_ctrl.next::<HostMsg>() {
                             match msg {
-                                HostMsg::StreamStart { codec, width, height, .. } => {
-                                    let _ = vcodec_tx.send((codec, width, height));
+                                HostMsg::StreamStart { codec, width, height, refresh_mhz, .. } => {
+                                    let hdr = last_stream_cfg.map(|t| t.3).unwrap_or(false);
+                                    last_stream_cfg = Some((codec, width, height, hdr));
+                                    if let Ok(mut g) = vs.lock() {
+                                        g.stream_refresh_hz = (refresh_mhz / 1000).max(30);
+                                        g.overlay_dirty = true;
+                                    }
+                                    let _ = vcodec_tx.send((codec, width, height, hdr));
+                                }
+                                HostMsg::StreamColorInfo { bit_depth, transfer, hdr_metadata, .. } => {
+                                    let is_hdr = transfer == ColorTransfer::Hdr10PqBt2020 || bit_depth >= 10;
+                                    if let Ok(mut g) = vs.lock() {
+                                        g.stream_hdr = is_hdr;
+                                        g.overlay_dirty = true;
+                                    }
+                                    if let Some((c, w, h, _)) = last_stream_cfg {
+                                        last_stream_cfg = Some((c, w, h, is_hdr));
+                                        let _ = vcodec_tx.send((c, w, h, is_hdr));
+                                    }
+                                    let _ = host_ev_tx.send(HostEvent::StreamColor {
+                                        is_hdr,
+                                        metadata: hdr_metadata,
+                                    });
+                                    let raw = hwnd_raw.load(Ordering::Relaxed);
+                                    if raw != 0 {
+                                        unsafe {
+                                            let _ = PostMessageW(
+                                                Some(HWND(raw as *mut c_void)),
+                                                WM_APP_HOST_EVENT,
+                                                WPARAM(0),
+                                                LPARAM(0),
+                                            );
+                                        }
+                                    }
                                 }
                                 HostMsg::CursorShape { id, width, height, hotspot_x, hotspot_y, rgba } => {
                                     let _ = host_ev_tx.send(HostEvent::CursorShape {
@@ -1835,4 +1919,33 @@ async fn run_viewer_client(
     }
     ep.close().await;
     Ok(())
+}
+
+unsafe fn query_hwnd_refresh_hz(hwnd: HWND) -> u32 {
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplaySettingsExW, GetMonitorInfoW, MonitorFromWindow, DEVMODEW,
+        ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_FLAGS, MONITORINFOEXW,
+        MONITOR_DEFAULTTONEAREST,
+    };
+    let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFOEXW::default();
+    mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    if GetMonitorInfoW(hmon, (&mut mi as *mut MONITORINFOEXW).cast()).as_bool() {
+        let mut dm = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        if EnumDisplaySettingsExW(
+            PCWSTR(mi.szDevice.as_ptr()),
+            ENUM_CURRENT_SETTINGS,
+            &mut dm,
+            ENUM_DISPLAY_SETTINGS_FLAGS(0),
+        )
+        .as_bool()
+            && dm.dmDisplayFrequency >= 30
+        {
+            return dm.dmDisplayFrequency.clamp(30, 144);
+        }
+    }
+    60
 }

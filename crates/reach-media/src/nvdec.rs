@@ -13,7 +13,7 @@ use libloading::Library;
 use reach_nvdec_sys::*;
 use reach_proto::control::Codec;
 
-use crate::{nv12_to_bgra, BgraFrame, DecodedFrame, Nv12Frame, VideoDecoder};
+use crate::{nv12_to_bgra, p010_to_bgra, BgraFrame, DecodedFrame, Nv12Frame, P010Frame, VideoDecoder};
 #[cfg(target_os = "linux")]
 use crate::{ExternalNv12SlotDesc, GpuNv12Slot};
 
@@ -25,6 +25,7 @@ const CUVID_PKT_ENDOFPICTURE: CUvideopacketflags = CUvideopacketflags::CUVID_PKT
 const CHROMA_420: cudaVideoChromaFormat = cudaVideoChromaFormat_enum::cudaVideoChromaFormat_420;
 const PREFER_CUVID: cudaVideoCreateFlags = cudaVideoCreateFlags_enum::cudaVideoCreate_PreferCUVID;
 const FMT_NV12: cudaVideoSurfaceFormat = cudaVideoSurfaceFormat_enum::cudaVideoSurfaceFormat_NV12;
+const FMT_P016: cudaVideoSurfaceFormat = cudaVideoSurfaceFormat_enum::cudaVideoSurfaceFormat_P016;
 const DEINT_WEAVE: cudaVideoDeinterlaceMode = cudaVideoDeinterlaceMode_enum::cudaVideoDeinterlaceMode_Weave;
 
 #[cfg(target_os = "linux")]
@@ -147,6 +148,7 @@ fn to_cuda_codec(c: Codec) -> cudaVideoCodec {
 pub struct NvdecCodecCaps {
     pub codec: Codec,
     pub supported: bool,
+    pub supports_10bit: bool,
     pub max_width: u32,
     pub max_height: u32,
     pub num_nvdecs: u8,
@@ -179,8 +181,8 @@ impl NvdecProbeReport {
         for c in &self.codecs {
             if c.supported {
                 lines.push(format!(
-                    "  {:?}: supported (max {}x{}, {} engine(s))",
-                    c.codec, c.max_width, c.max_height, c.num_nvdecs
+                    "  {:?}: supported (max {}x{}, {} engine(s), 10bit={})",
+                    c.codec, c.max_width, c.max_height, c.num_nvdecs, c.supports_10bit
                 ));
             } else {
                 lines.push(format!("  {:?}: NOT supported", c.codec));
@@ -243,9 +245,17 @@ pub fn probe() -> NvdecProbeReport {
             caps.eChromaFormat = CHROMA_420;
             caps.nBitDepthMinus8 = 0;
             let ok = (api.cuvid_get_decoder_caps)(&mut caps) == CUDA_SUCCESS && caps.bIsSupported != 0;
+            let mut caps10: CUVIDDECODECAPS = std::mem::zeroed();
+            caps10.eCodecType = to_cuda_codec(codec);
+            caps10.eChromaFormat = CHROMA_420;
+            caps10.nBitDepthMinus8 = 2;
+            let ok_10 = codec != Codec::H264
+                && (api.cuvid_get_decoder_caps)(&mut caps10) == CUDA_SUCCESS
+                && caps10.bIsSupported != 0;
             codecs.push(NvdecCodecCaps {
                 codec,
                 supported: ok,
+                supports_10bit: ok_10,
                 max_width: caps.nMaxWidth,
                 max_height: caps.nMaxHeight,
                 num_nvdecs: caps.nNumNVDECs,
@@ -282,6 +292,7 @@ struct NvState {
     coded_h: u32,
     visible_w: u32,
     visible_h: u32,
+    is_10bit: bool,
     y_buf: Vec<u8>,
     uv_buf: Vec<u8>,
     want_raw: bool,
@@ -363,6 +374,7 @@ impl NvdecDecoder {
                 coded_h: 0,
                 visible_w: 0,
                 visible_h: 0,
+                is_10bit: false,
                 y_buf: Vec::new(),
                 uv_buf: Vec::new(),
                 want_raw: false,
@@ -561,12 +573,13 @@ unsafe extern "C" fn seq_callback(user: *mut c_void, fmt: *mut CUVIDEOFORMAT) ->
     let vis_h = (fmt.display_area.bottom - fmt.display_area.top).max(2) as u32;
     let num_surfs = (fmt.min_num_decode_surfaces as u32).max(8);
 
-    // If dimensions and decoder exist unchanged, keep the existing decoder.
+    let is_10bit = fmt.bit_depth_luma_minus8 > 0;
     if !state.decoder.is_null()
         && state.coded_w == fmt.coded_width
         && state.coded_h == fmt.coded_height
         && state.visible_w == vis_w
         && state.visible_h == vis_h
+        && state.is_10bit == is_10bit
     {
         return num_surfs as c_int;
     }
@@ -588,7 +601,7 @@ unsafe extern "C" fn seq_callback(user: *mut c_void, fmt: *mut CUVIDEOFORMAT) ->
         info.ChromaFormat = fmt.chroma_format;
         info.ulCreationFlags = PREFER_CUVID.0 as _;
         info.bitDepthMinus8 = fmt.bit_depth_luma_minus8 as _;
-        info.OutputFormat = FMT_NV12;
+        info.OutputFormat = if is_10bit { FMT_P016 } else { FMT_NV12 };
         info.DeinterlaceMode = DEINT_WEAVE;
         // Keep target == coded dimensions so non-macroblock-aligned resolutions work cleanly;
         // we crop to (visible_w, visible_h) when copying from CUDA memory.
@@ -610,9 +623,10 @@ unsafe extern "C" fn seq_callback(user: *mut c_void, fmt: *mut CUVIDEOFORMAT) ->
         state.coded_h = fmt.coded_height;
         state.visible_w = vis_w;
         state.visible_h = vis_h;
+        state.is_10bit = is_10bit;
         tracing::info!(
-            "NVDEC configured: coded {}x{}, visible {}x{}, surfs={}",
-            state.coded_w, state.coded_h, state.visible_w, state.visible_h, num_surfs
+            "NVDEC configured: coded {}x{}, visible {}x{}, 10bit={}, surfs={}",
+            state.coded_w, state.coded_h, state.visible_w, state.visible_h, state.is_10bit, num_surfs
         );
     }
     // CUVID requires returning the number of decode surfaces (>0) on success; 0 means error!
@@ -672,7 +686,7 @@ unsafe extern "C" fn display_callback(user: *mut c_void, disp: *mut CUVIDPARSERD
         let uv_h = h / 2;
 
         #[cfg(target_os = "linux")]
-        if state.want_raw {
+        if state.want_raw && !state.is_10bit {
             if let (Some(ring), Some(sync_fn)) =
                 (state.ext_ring.as_ref(), state.api.cu_ctx_synchronize)
             {
@@ -731,8 +745,10 @@ unsafe extern "C" fn display_callback(user: *mut c_void, disp: *mut CUVIDPARSERD
             }
         }
 
-        state.y_buf.resize(w * h, 0);
-        state.uv_buf.resize(w * uv_h, 0);
+        let bpp = if state.is_10bit { 2usize } else { 1usize };
+        let row_bytes = w * bpp;
+        state.y_buf.resize(row_bytes * h, 0);
+        state.uv_buf.resize(row_bytes * uv_h, 0);
 
         let mut cp_y: CUDA_MEMCPY2D = std::mem::zeroed();
         cp_y.srcMemoryType = CU_MEMORYTYPE_DEVICE;
@@ -740,8 +756,8 @@ unsafe extern "C" fn display_callback(user: *mut c_void, disp: *mut CUVIDPARSERD
         cp_y.srcPitch = pitch as usize;
         cp_y.dstMemoryType = CU_MEMORYTYPE_HOST;
         cp_y.dstHost = state.y_buf.as_mut_ptr().cast();
-        cp_y.dstPitch = w;
-        cp_y.WidthInBytes = w;
+        cp_y.dstPitch = row_bytes;
+        cp_y.WidthInBytes = row_bytes;
         cp_y.Height = h;
 
         let mut cp_uv: CUDA_MEMCPY2D = std::mem::zeroed();
@@ -750,8 +766,8 @@ unsafe extern "C" fn display_callback(user: *mut c_void, disp: *mut CUVIDPARSERD
         cp_uv.srcPitch = pitch as usize;
         cp_uv.dstMemoryType = CU_MEMORYTYPE_HOST;
         cp_uv.dstHost = state.uv_buf.as_mut_ptr().cast();
-        cp_uv.dstPitch = w;
-        cp_uv.WidthInBytes = w;
+        cp_uv.dstPitch = row_bytes;
+        cp_uv.WidthInBytes = row_bytes;
         cp_uv.Height = uv_h;
 
         let r1 = (state.api.cu_memcpy_2d)(&cp_y);
@@ -761,6 +777,38 @@ unsafe extern "C" fn display_callback(user: *mut c_void, disp: *mut CUVIDPARSERD
         if r1 != CUDA_SUCCESS || r2 != CUDA_SUCCESS {
             state.last_error = Some(format!("cuMemcpy2D_v2 failed: {}/{}", r1.0, r2.0));
             return 0;
+        }
+
+        if state.is_10bit {
+            let stride = row_bytes as u32;
+            if state.want_raw {
+                state.raw_frames.push_back(DecodedFrame::P010(P010Frame {
+                    width: state.visible_w,
+                    height: state.visible_h,
+                    y_stride: stride,
+                    uv_stride: stride,
+                    y: state.y_buf.clone(),
+                    uv: state.uv_buf.clone(),
+                    is_hdr_pq: true,
+                }));
+                return 1;
+            }
+            match p010_to_bgra(
+                &state.y_buf,
+                stride,
+                &state.uv_buf,
+                stride,
+                state.visible_w,
+                state.visible_h,
+                true,
+            ) {
+                Ok(frame) => state.frames.push_back(frame),
+                Err(e) => {
+                    state.last_error = Some(format!("{e:#}"));
+                    return 0;
+                }
+            }
+            return 1;
         }
 
         if state.want_raw {

@@ -46,6 +46,7 @@ pub struct LinuxEncoderConfig {
     pub height: u32,
     pub fps: u32,
     pub bitrate_bps: u64,
+    pub hdr_p010: bool,
 }
 
 pub trait LinuxEncoder: Send {
@@ -517,6 +518,7 @@ pub struct FfmpegHwEncoder {
     height: u32,
     fps: u32,
     bitrate_bps: u64,
+    hdr_p010: bool,
     render_node: Option<String>,
     proc: Option<FfmpegProc>,
     scratch_row_buf: Vec<u8>,
@@ -526,7 +528,7 @@ impl FfmpegHwEncoder {
     fn spawn(kind: HwKind, cfg: LinuxEncoderConfig, render_node: Option<String>) -> Result<Self> {
         let w = (cfg.width & !1).max(64);
         let h = (cfg.height & !1).max(64);
-        let fps = cfg.fps.clamp(15, 120);
+        let fps = cfg.fps.clamp(30, 144);
         let proc = FfmpegProc::spawn(kind, cfg, render_node.as_deref())?;
         Ok(Self {
             kind,
@@ -535,6 +537,7 @@ impl FfmpegHwEncoder {
             height: h,
             fps,
             bitrate_bps: cfg.bitrate_bps,
+            hdr_p010: cfg.hdr_p010,
             render_node,
             proc: Some(proc),
             scratch_row_buf: Vec::with_capacity((w as usize) * (h as usize) * 4),
@@ -551,6 +554,7 @@ impl FfmpegHwEncoder {
                 height: self.height,
                 fps: self.fps,
                 bitrate_bps: self.bitrate_bps,
+                hdr_p010: self.hdr_p010,
             },
             self.render_node.as_deref(),
         )?;
@@ -573,9 +577,9 @@ impl FfmpegProc {
     fn spawn(kind: HwKind, cfg: LinuxEncoderConfig, render_node: Option<&str>) -> Result<Self> {
         let w = (cfg.width & !1).max(64);
         let h = (cfg.height & !1).max(64);
-        let fps = cfg.fps.clamp(15, 120);
-        let kbps = (cfg.bitrate_bps / 1000).clamp(1_000, 100_000);
-        let bufsize = (kbps / 2).max(500);
+        let fps = cfg.fps.clamp(30, 144);
+        let kbps = (cfg.bitrate_bps / 1000).clamp(1_000, 120_000);
+        let bufsize = (kbps / 2).max(1_000);
 
         let mut cmd = Command::new("ffmpeg");
         cmd.args([
@@ -659,6 +663,22 @@ impl FfmpegProc {
                     &fps.to_string(),
                     "-aud",
                     "1",
+                ]);
+                if cfg.hdr_p010 {
+                    cmd.args([
+                        "-profile:v",
+                        "main10",
+                        "-pix_fmt",
+                        "p010le",
+                        "-color_primaries",
+                        "bt2020",
+                        "-color_trc",
+                        "smpte2084",
+                        "-colorspace",
+                        "bt2020nc",
+                    ]);
+                }
+                cmd.args([
                     "-b:v",
                     &format!("{kbps}k"),
                     "-maxrate",
@@ -686,6 +706,20 @@ impl FfmpegProc {
                     "0",
                     "-g",
                     &fps.to_string(),
+                ]);
+                if cfg.hdr_p010 {
+                    cmd.args([
+                        "-pix_fmt",
+                        "p010le",
+                        "-color_primaries",
+                        "bt2020",
+                        "-color_trc",
+                        "smpte2084",
+                        "-colorspace",
+                        "bt2020nc",
+                    ]);
+                }
+                cmd.args([
                     "-b:v",
                     &format!("{kbps}k"),
                     "-maxrate",
@@ -727,9 +761,14 @@ impl FfmpegProc {
                 ]);
             }
             (HwKind::Vaapi, Codec::Hevc) => {
+                let vf = if cfg.hdr_p010 {
+                    "format=p010,hwupload"
+                } else {
+                    "format=nv12,hwupload"
+                };
                 cmd.args([
                     "-vf",
-                    "format=nv12,hwupload",
+                    vf,
                     "-c:v",
                     "hevc_vaapi",
                     "-rc_mode",
@@ -740,6 +779,20 @@ impl FfmpegProc {
                     &fps.to_string(),
                     "-aud",
                     "1",
+                ]);
+                if cfg.hdr_p010 {
+                    cmd.args([
+                        "-profile:v",
+                        "main10",
+                        "-color_primaries",
+                        "bt2020",
+                        "-color_trc",
+                        "smpte2084",
+                        "-colorspace",
+                        "bt2020nc",
+                    ]);
+                }
+                cmd.args([
                     "-b:v",
                     &format!("{kbps}k"),
                     "-maxrate",
@@ -754,9 +807,14 @@ impl FfmpegProc {
                 ]);
             }
             (HwKind::Vaapi, Codec::Av1) => {
+                let vf = if cfg.hdr_p010 {
+                    "format=p010,hwupload"
+                } else {
+                    "format=nv12,hwupload"
+                };
                 cmd.args([
                     "-vf",
-                    "format=nv12,hwupload",
+                    vf,
                     "-c:v",
                     "av1_vaapi",
                     "-rc_mode",
@@ -765,6 +823,18 @@ impl FfmpegProc {
                     "0",
                     "-g",
                     &fps.to_string(),
+                ]);
+                if cfg.hdr_p010 {
+                    cmd.args([
+                        "-color_primaries",
+                        "bt2020",
+                        "-color_trc",
+                        "smpte2084",
+                        "-colorspace",
+                        "bt2020nc",
+                    ]);
+                }
+                cmd.args([
                     "-b:v",
                     &format!("{kbps}k"),
                     "-maxrate",
@@ -1256,6 +1326,7 @@ mod tests {
             height: 240,
             fps: 60,
             bitrate_bps: 4_000_000,
+            hdr_p010: false,
         })
         .expect("SwOpenH264LinuxEncoder::new");
 

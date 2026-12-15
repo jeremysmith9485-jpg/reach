@@ -89,8 +89,13 @@ object AndroidDiagnostics {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val bounds = wm.currentWindowMetrics.bounds
             val dpi = context.resources.displayMetrics.densityDpi
-            val hz = context.display?.mode?.refreshRate ?: 60f
-            "${bounds.width()}x${bounds.height()} @ %.1f Hz (${dpi} dpi)".format(hz)
+            val disp = context.display
+            val hz = disp?.mode?.refreshRate ?: 60f
+            @Suppress("DEPRECATION")
+            val hasHdr10 = disp?.hdrCapabilities?.supportedHdrTypes?.contains(
+                android.view.Display.HdrCapabilities.HDR_TYPE_HDR10,
+            ) == true
+            "${bounds.width()}x${bounds.height()} @ %.1f Hz (${dpi} dpi, hdr10=$hasHdr10)".format(hz)
         } else {
             val dm = DisplayMetrics()
             wm.defaultDisplay?.getRealMetrics(dm)
@@ -125,6 +130,17 @@ object AndroidDiagnostics {
                 }
                 val vc = caps.videoCapabilities
                 if (vc != null) {
+                    val hasMain10 = when {
+                        mime.equals("video/hevc", ignoreCase = true) -> caps.profileLevels?.any {
+                            it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 ||
+                                it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10
+                        } == true
+                        mime.equals("video/av01", ignoreCase = true) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> caps.profileLevels?.any {
+                            it.profile == MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10 ||
+                                it.profile == MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10HDR10
+                        } == true
+                        else -> false
+                    }
                     val maxW = vc.supportedWidths.upper
                     val maxH = vc.supportedHeights.upper
                     val px = maxW * maxH
@@ -136,7 +152,7 @@ object AndroidDiagnostics {
                                 minOf(1080, maxH),
                             ).upper.toInt()
                         }.getOrDefault(60)
-                        bestDesc = "max ${maxW}x${maxH} (1080p@${maxFps}fps)"
+                        bestDesc = "max ${maxW}x${maxH} (1080p@${maxFps}fps, 10b=$hasMain10)"
                     }
                 }
             }

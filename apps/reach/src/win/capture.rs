@@ -30,6 +30,8 @@ pub struct CapturedFrame {
     pub texture: ID3D11Texture2D,
     pub width: u32,
     pub height: u32,
+    pub dxgi_format: DXGI_FORMAT,
+    pub is_hdr_surface: bool,
     pub pointer_visible: Option<bool>,
 }
 
@@ -73,13 +75,13 @@ pub fn create_primary_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContex
     }
 }
 
-fn create_pool_texture(device: &ID3D11Device, w: u32, h: u32) -> Result<ID3D11Texture2D> {
+fn create_pool_texture(device: &ID3D11Device, w: u32, h: u32, format: DXGI_FORMAT) -> Result<ID3D11Texture2D> {
     let desc = D3D11_TEXTURE2D_DESC {
         Width: w,
         Height: h,
         MipLevels: 1,
         ArraySize: 1,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        Format: format,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Usage: D3D11_USAGE_DEFAULT,
         BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
@@ -89,6 +91,10 @@ fn create_pool_texture(device: &ID3D11Device, w: u32, h: u32) -> Result<ID3D11Te
     let mut tex = None;
     unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex))? };
     Ok(tex.unwrap())
+}
+
+fn is_hdr_dxgi_format(fmt: DXGI_FORMAT) -> bool {
+    fmt == DXGI_FORMAT_R16G16B16A16_FLOAT || fmt == DXGI_FORMAT_R10G10B10A2_UNORM
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -104,11 +110,17 @@ pub struct WgcCapturer {
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     size: SizeInt32,
+    pixel_fmt: DirectXPixelFormat,
+    dxgi_fmt: DXGI_FORMAT,
     staging: ID3D11Texture2D,
 }
 
 impl WgcCapturer {
     pub fn new(target_device_name: &str, capture_cursor: bool) -> Result<Self> {
+        Self::new_with_hdr(target_device_name, capture_cursor, false)
+    }
+
+    pub fn new_with_hdr(target_device_name: &str, capture_cursor: bool, prefer_hdr: bool) -> Result<Self> {
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             // Ignore RPC_E_CHANGED_MODE if eframe already initialized COM as STA on this thread.
@@ -134,21 +146,51 @@ impl WgcCapturer {
         let size = item.Size()?;
         anyhow::ensure!(size.Width > 0 && size.Height > 0, "WGC item has zero size");
 
-        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-            &winrt_device,
-            DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            2,
-            size,
-        )
-        .context("Direct3D11CaptureFramePool::CreateFreeThreaded")?;
+        let (pixel_fmt, dxgi_fmt, pool) = if prefer_hdr {
+            match Direct3D11CaptureFramePool::CreateFreeThreaded(
+                &winrt_device,
+                DirectXPixelFormat::R16G16B16A16Float,
+                2,
+                size,
+            ) {
+                Ok(p) => (
+                    DirectXPixelFormat::R16G16B16A16Float,
+                    DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    p,
+                ),
+                Err(_) => (
+                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    Direct3D11CaptureFramePool::CreateFreeThreaded(
+                        &winrt_device,
+                        DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                        2,
+                        size,
+                    )
+                    .context("Direct3D11CaptureFramePool::CreateFreeThreaded")?,
+                ),
+            }
+        } else {
+            (
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                Direct3D11CaptureFramePool::CreateFreeThreaded(
+                    &winrt_device,
+                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                    2,
+                    size,
+                )
+                .context("Direct3D11CaptureFramePool::CreateFreeThreaded")?,
+            )
+        };
         let session = pool.CreateCaptureSession(&item).context("CreateCaptureSession")?;
         let _ = session.SetIsCursorCaptureEnabled(capture_cursor);
         let _ = session.SetIsBorderRequired(false);
         session.StartCapture().context("StartCapture")?;
 
-        let staging = create_pool_texture(&device, size.Width as u32, size.Height as u32)?;
+        let staging = create_pool_texture(&device, size.Width as u32, size.Height as u32, dxgi_fmt)?;
         tracing::info!(
-            "WGC started on {} ({}x{}) via {adapter_name}",
+            "WGC started on {} ({}x{}, fmt={dxgi_fmt:?}) via {adapter_name}",
             mon.entry.device_name,
             size.Width,
             size.Height
@@ -163,6 +205,8 @@ impl WgcCapturer {
             pool,
             session,
             size,
+            pixel_fmt,
+            dxgi_fmt,
             staging,
         })
     }
@@ -184,18 +228,23 @@ impl WgcCapturer {
                         self.size = content_size;
                         self.pool.Recreate(
                             &self.winrt_device,
-                            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                            self.pixel_fmt,
                             2,
                             self.size,
                         )?;
                         self.staging =
-                            create_pool_texture(&self.device, self.size.Width as u32, self.size.Height as u32)?;
+                            create_pool_texture(&self.device, self.size.Width as u32, self.size.Height as u32, self.dxgi_fmt)?;
                     }
                     let surface = frame.Surface()?;
                     let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
                     let src_tex: ID3D11Texture2D = unsafe { access.GetInterface()? };
                     let mut src_desc = D3D11_TEXTURE2D_DESC::default();
                     unsafe { src_tex.GetDesc(&mut src_desc) };
+                    if src_desc.Format != self.dxgi_fmt && src_desc.Width > 0 && src_desc.Height > 0 {
+                        self.dxgi_fmt = src_desc.Format;
+                        self.staging =
+                            create_pool_texture(&self.device, self.size.Width as u32, self.size.Height as u32, self.dxgi_fmt)?;
+                    }
                     // Copy only if sizes match our staging texture (might differ for 1 frame right at resize).
                     if src_desc.Width == self.size.Width as u32
                         && src_desc.Height == self.size.Height as u32
@@ -208,6 +257,8 @@ impl WgcCapturer {
                             texture: self.staging.clone(),
                             width: src_desc.Width,
                             height: src_desc.Height,
+                            dxgi_format: src_desc.Format,
+                            is_hdr_surface: is_hdr_dxgi_format(src_desc.Format),
                             pointer_visible: None,
                         }));
                     }
@@ -244,6 +295,8 @@ pub struct DdaCapturer {
     dup: IDXGIOutputDuplication,
     pub width: u32,
     pub height: u32,
+    prefer_hdr: bool,
+    pool_fmt: DXGI_FORMAT,
     pool: Vec<ID3D11Texture2D>,
     next_slot: usize,
     holding: bool,
@@ -252,6 +305,10 @@ pub struct DdaCapturer {
 
 impl DdaCapturer {
     pub fn new(target_device_name: &str) -> Result<Self> {
+        Self::new_with_hdr(target_device_name, false)
+    }
+
+    pub fn new_with_hdr(target_device_name: &str, prefer_hdr: bool) -> Result<Self> {
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let factory: IDXGIFactory1 = CreateDXGIFactory1().context("CreateDXGIFactory1")?;
@@ -303,12 +360,17 @@ impl DdaCapturer {
                 let _ = mt.SetMultithreadProtected(true);
             }
 
-            let dup = open_dup(&device, &output)?;
+            let dup = open_dup(&device, &output, prefer_hdr)?;
             let desc = dup.GetDesc();
             let (w, h) = (desc.ModeDesc.Width, desc.ModeDesc.Height);
+            let pool_fmt = if prefer_hdr {
+                DXGI_FORMAT_R16G16B16A16_FLOAT
+            } else {
+                DXGI_FORMAT_B8G8R8A8_UNORM
+            };
             let mut pool = Vec::with_capacity(4);
             for _ in 0..4 {
-                pool.push(create_pool_texture(&device, w, h)?);
+                pool.push(create_pool_texture(&device, w, h, pool_fmt)?);
             }
             tracing::info!("DDA started on {target_device_name} ({w}x{h}) via {adapter_name}");
 
@@ -320,6 +382,8 @@ impl DdaCapturer {
                 dup,
                 width: w,
                 height: h,
+                prefer_hdr,
+                pool_fmt,
                 pool,
                 next_slot: 0,
                 holding: false,
@@ -332,7 +396,7 @@ impl DdaCapturer {
         self.holding = false;
         let mut last_err = None;
         for _ in 0..40 {
-            match open_dup(&self.device, &self.output) {
+            match open_dup(&self.device, &self.output, self.prefer_hdr) {
                 Ok(d) => {
                     let desc = unsafe { d.GetDesc() };
                     let (w, h) = (desc.ModeDesc.Width, desc.ModeDesc.Height);
@@ -340,7 +404,7 @@ impl DdaCapturer {
                         self.width = w;
                         self.height = h;
                         for t in &mut self.pool {
-                            *t = create_pool_texture(&self.device, w, h)?;
+                            *t = create_pool_texture(&self.device, w, h, self.pool_fmt)?;
                         }
                     }
                     self.dup = d;
@@ -383,6 +447,14 @@ impl DdaCapturer {
                 return Ok(None);
             }
             let tex: ID3D11Texture2D = resource.context("missing resource")?.cast()?;
+            let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+            tex.GetDesc(&mut src_desc);
+            if src_desc.Format != self.pool_fmt && src_desc.Width > 0 && src_desc.Height > 0 {
+                self.pool_fmt = src_desc.Format;
+                for t in &mut self.pool {
+                    *t = create_pool_texture(&self.device, self.width, self.height, self.pool_fmt)?;
+                }
+            }
             let slot = self.next_slot;
             self.next_slot = (self.next_slot + 1) % self.pool.len();
             self.context.CopyResource(&self.pool[slot], &tex);
@@ -392,16 +464,27 @@ impl DdaCapturer {
                 texture: self.pool[slot].clone(),
                 width: self.width,
                 height: self.height,
+                dxgi_format: src_desc.Format,
+                is_hdr_surface: is_hdr_dxgi_format(src_desc.Format),
                 pointer_visible: Some(self.pointer_visible),
             }))
         }
     }
 }
 
-fn open_dup(device: &ID3D11Device, output: &IDXGIOutput) -> Result<IDXGIOutputDuplication> {
+fn open_dup(device: &ID3D11Device, output: &IDXGIOutput, prefer_hdr: bool) -> Result<IDXGIOutputDuplication> {
     unsafe {
         if let Ok(o5) = output.cast::<IDXGIOutput5>() {
-            if let Ok(d) = o5.DuplicateOutput1(device, 0, &[DXGI_FORMAT_B8G8R8A8_UNORM]) {
+            let formats: &[DXGI_FORMAT] = if prefer_hdr {
+                &[
+                    DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    DXGI_FORMAT_R10G10B10A2_UNORM,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                ]
+            } else {
+                &[DXGI_FORMAT_B8G8R8A8_UNORM]
+            };
+            if let Ok(d) = o5.DuplicateOutput1(device, 0, formats) {
                 return Ok(d);
             }
         }
@@ -422,11 +505,32 @@ impl Capturer {
         target_device_name: &str,
         capture_cursor: bool,
     ) -> Result<Self> {
+        Self::open_with_hdr(backend, target_device_name, capture_cursor, false)
+    }
+
+    pub fn open_with_hdr(
+        backend: CaptureBackend,
+        target_device_name: &str,
+        capture_cursor: bool,
+        prefer_hdr: bool,
+    ) -> Result<Self> {
         match backend {
-            CaptureBackend::Wgc => {
-                Ok(Self::Wgc(WgcCapturer::new(target_device_name, capture_cursor)?))
-            }
-            CaptureBackend::Dda => Ok(Self::Dda(DdaCapturer::new(target_device_name)?)),
+            CaptureBackend::Wgc => Ok(Self::Wgc(WgcCapturer::new_with_hdr(
+                target_device_name,
+                capture_cursor,
+                prefer_hdr,
+            )?)),
+            CaptureBackend::Dda => Ok(Self::Dda(DdaCapturer::new_with_hdr(
+                target_device_name,
+                prefer_hdr,
+            )?)),
+        }
+    }
+
+    pub fn dxgi_format(&self) -> DXGI_FORMAT {
+        match self {
+            Self::Wgc(w) => w.dxgi_fmt,
+            Self::Dda(d) => d.pool_fmt,
         }
     }
 

@@ -43,6 +43,7 @@ pub fn run_self_check(shared: &SharedHandle) {
                             height: 1080,
                             fps: 60,
                             bitrate: 20_000_000,
+                            hdr_p010: false,
                         },
                         true,
                     )
@@ -52,6 +53,8 @@ pub fn run_self_check(shared: &SharedHandle) {
                         if ok { "OK" } else { "unavailable" }
                     ));
                 }
+                let (hevc_10, av1_10) = amf::probe_10bit_p010(&rt, &dev);
+                caps.push(format!("AMF P010 10-bit: HEVC={hevc_10} AV1={av1_10}"));
                 reach_log::set_section("Windows AMF Encoder Probe", caps.join("\n"));
             }
         }

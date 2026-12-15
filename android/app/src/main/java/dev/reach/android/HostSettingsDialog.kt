@@ -21,6 +21,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -36,15 +37,25 @@ import kotlin.math.roundToInt
 @Composable
 fun HostSettingsDialog(
     host: SavedHostInfo,
-    onSave: (codec: String, bitrateMbps: Int, presentationMode: String, audio: Boolean, liveResize: Boolean) -> Unit,
+    onSave: (
+        codec: String,
+        bitrateMbps: Int,
+        presentationMode: String,
+        audio: Boolean,
+        liveResize: Boolean,
+        targetFps: Int,
+        hdrEnabled: Boolean,
+    ) -> Unit,
     onForget: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     var codec by remember(host) { mutableStateOf(host.codecPref) }
-    var bitrate by remember(host) { mutableFloatStateOf(host.maxBitrateMbps.toFloat().coerceIn(5f, 100f)) }
+    var bitrate by remember(host) { mutableFloatStateOf(host.maxBitrateMbps.toFloat().coerceIn(5f, 120f)) }
     var presentation by remember(host) { mutableStateOf(host.presentationMode) }
     var audio by remember(host) { mutableStateOf(host.audioEnabled) }
     var liveResize by remember(host) { mutableStateOf(host.liveResize) }
+    var targetFps by remember(host) { mutableIntStateOf(host.targetFps.toInt()) }
+    var hdrEnabled by remember(host) { mutableStateOf(host.hdrEnabled) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -80,8 +91,24 @@ fun HostSettingsDialog(
                 Slider(
                     value = bitrate,
                     onValueChange = { bitrate = it },
-                    valueRange = 5f..100f,
+                    valueRange = 5f..120f,
                 )
+
+                Text("Target Refresh Rate", style = MaterialTheme.typography.labelLarge)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(
+                        0 to "Auto",
+                        60 to "60 Hz",
+                        120 to "120 Hz",
+                        144 to "144 Hz",
+                    ).forEach { (hz, label) ->
+                        FilterChip(
+                            selected = targetFps == hz,
+                            onClick = { targetFps = hz },
+                            label = { Text(label) },
+                        )
+                    }
+                }
 
                 Text("Presentation Mode", style = MaterialTheme.typography.labelLarge)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -115,6 +142,15 @@ fun HostSettingsDialog(
                     Switch(checked = liveResize, onCheckedChange = { liveResize = it })
                 }
 
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("HDR 10-bit (PQ)")
+                    Switch(checked = hdrEnabled, onCheckedChange = { hdrEnabled = it })
+                }
+
                 Spacer(Modifier.height(4.dp))
                 OutlinedButton(
                     onClick = onForget,
@@ -128,7 +164,7 @@ fun HostSettingsDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    onSave(codec, bitrate.roundToInt(), presentation, audio, liveResize)
+                    onSave(codec, bitrate.roundToInt(), presentation, audio, liveResize, targetFps, hdrEnabled)
                 },
             ) {
                 Text("Save")

@@ -150,12 +150,17 @@ impl VideoFlags {
     pub const KEYFRAME: u8 = 1 << 0;
     /// Frame completes an intra-refresh cycle (decoder fully recovered after this frame).
     pub const RECOVERY_POINT: u8 = 1 << 1;
+    /// Encoded payload is a 10-bit P010 HDR10 (Main10 / AV1 10-bit BT.2020 PQ) frame.
+    pub const HDR_10BIT: u8 = 1 << 2;
 
     pub fn keyframe(self) -> bool {
         self.0 & Self::KEYFRAME != 0
     }
     pub fn recovery_point(self) -> bool {
         self.0 & Self::RECOVERY_POINT != 0
+    }
+    pub fn hdr_10bit(self) -> bool {
+        self.0 & Self::HDR_10BIT != 0
     }
 }
 
@@ -416,7 +421,7 @@ mod tests {
             frame_id: 42,
             capture_ts_us: 123_456_789,
             stream_gen: 3,
-            flags: VideoFlags(VideoFlags::KEYFRAME),
+            flags: VideoFlags(VideoFlags::KEYFRAME | VideoFlags::HDR_10BIT),
             shard_index: 5,
             data_shards: 10,
             parity_shards: 2,
@@ -431,6 +436,7 @@ mod tests {
         assert_eq!(h, h2);
         assert_eq!(p, &[9u8; 8]);
         assert!(h2.flags.keyframe());
+        assert!(h2.flags.hdr_10bit());
     }
 
     #[test]

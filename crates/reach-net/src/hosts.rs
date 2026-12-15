@@ -96,6 +96,12 @@ pub struct PerHostSettings {
     pub allow_files: bool,
     #[serde(default = "default_true")]
     pub allow_clipboard: bool,
+    /// Target refresh rate in Hz (`0` = match client display up to 144Hz, or `60`/`120`/`144`).
+    #[serde(default)]
+    pub target_fps: u32,
+    /// Enable 10-bit P010 HDR10 (BT.2020 ST.2084 PQ) streaming when supported.
+    #[serde(default)]
+    pub hdr_enabled: bool,
 }
 
 impl Default for PerHostSettings {
@@ -108,6 +114,8 @@ impl Default for PerHostSettings {
             live_resize: true,
             allow_files: true,
             allow_clipboard: true,
+            target_fps: 0,
+            hdr_enabled: false,
         }
     }
 }
@@ -315,12 +323,14 @@ mod tests {
 
         let custom = PerHostSettings {
             codec: CodecPref::Hevc,
-            max_bitrate_mbps: 50,
+            max_bitrate_mbps: 80,
             presentation: PresentationMode::Smooth,
             audio_enabled: false,
             live_resize: false,
             allow_files: false,
             allow_clipboard: false,
+            target_fps: 144,
+            hdr_enabled: true,
         };
         assert!(store.update_settings("host_1", custom.clone()).unwrap());
 

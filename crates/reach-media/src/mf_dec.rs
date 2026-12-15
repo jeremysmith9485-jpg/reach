@@ -27,6 +27,7 @@ pub struct D3D11VaProbe {
     pub profile_count: u32,
     pub h264: bool,
     pub hevc: bool,
+    pub hevc_10bit: bool,
     pub av1: bool,
 }
 
@@ -41,8 +42,8 @@ impl D3D11VaProbe {
 
     pub fn summary(&self) -> String {
         format!(
-            "D3D11VA profiles={}: H264={} HEVC={} AV1={}",
-            self.profile_count, self.h264, self.hevc, self.av1
+            "D3D11VA profiles={}: H264={} HEVC={} (Main10={}) AV1={}",
+            self.profile_count, self.h264, self.hevc, self.hevc_10bit, self.av1
         )
     }
 }
@@ -75,6 +76,9 @@ pub fn probe_d3d11va(device: &ID3D11Device) -> D3D11VaProbe {
                 || prof == D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10
             {
                 out.hevc = true;
+                if prof == D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10 {
+                    out.hevc_10bit = true;
+                }
             } else if prof == D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0
                 || prof == D3D11_DECODER_PROFILE_AV1_VLD_PROFILE1
                 || prof == D3D11_DECODER_PROFILE_AV1_VLD_PROFILE2

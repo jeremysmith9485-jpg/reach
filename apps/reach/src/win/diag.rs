@@ -74,7 +74,13 @@ pub fn refresh_system_sections(shared: &SharedHandle) {
         format!("Active Monitors ({}):", monitors.len()),
     ];
     for m in &monitors {
-        lines.push(format!("  - {}", m.entry.display_label()));
+        let (is_hdr, max_nits) = vdd::query_monitor_hdr_info(&m.entry.device_name);
+        let hdr_tag = if is_hdr {
+            format!(" [HDR10 {max_nits:.0} nits]")
+        } else {
+            String::new()
+        };
+        lines.push(format!("  - {}{hdr_tag}", m.entry.display_label()));
     }
     let report = lines.join("\n");
     reach_log::set_section("Windows Display & VDD", &report);
@@ -843,6 +849,7 @@ fn run_bench_phase(
             height: cur_h & !1,
             fps: 60,
             bitrate: 30_000_000,
+            hdr_p010: false,
         },
         true,
     )?;
@@ -863,7 +870,7 @@ fn run_bench_phase(
             enc = AmfEncoder::new(
                 &rt,
                 cap.device(),
-                &EncoderConfig { codec, width: cur_w, height: cur_h, fps: 60, bitrate: 30_000_000 },
+                &EncoderConfig { codec, width: cur_w, height: cur_h, fps: 60, bitrate: 30_000_000, hdr_p010: false },
                 true,
             )?;
         }
@@ -2349,6 +2356,7 @@ pub(crate) fn run_d3d11_presenter_diag() -> Result<String> {
                         height: h,
                         fps: 60,
                         bitrate: 15_000_000,
+                        hdr_p010: false,
                     },
                     true,
                 ) {

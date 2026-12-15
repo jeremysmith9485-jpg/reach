@@ -696,7 +696,8 @@ fun SessionScreen(
                                     appendLine("Virtual Display Target: ${it.width}x${it.height} @ ${it.scalePermille / 10u}%")
                                 }
                                 if (snap != null) {
-                                    appendLine("Stream: ${snap.streamCodec} ${snap.streamWidth}x${snap.streamHeight} @ ${snap.streamRefreshHz} Hz")
+                                    val hdrTag = if (snap.streamHdr) " HDR10" else if (snap.streamBitDepth >= 10u) " 10-bit" else ""
+                                    appendLine("Stream: ${snap.streamCodec} ${snap.streamWidth}x${snap.streamHeight} @ ${snap.streamRefreshHz} Hz$hdrTag")
                                     appendLine("Path: ${snap.pathBadge} — ${snap.pathLabel}")
                                     appendLine("Audio: ${snap.audioMode}")
                                 }
@@ -741,7 +742,8 @@ fun SessionScreen(
                         val capLabel = if (pointerCaptured) "captured" else "free"
                         Text(
                             text = buildString {
-                                appendLine("${snap.pathBadge} %.1f ms | ${snap.streamCodec} ${snap.streamWidth}x${snap.streamHeight}@${snap.streamRefreshHz}Hz".format(snap.rttMs))
+                                val hdrBadge = if (snap.streamHdr) " HDR10" else if (snap.streamBitDepth >= 10u) " 10b" else ""
+                                appendLine("${snap.pathBadge} %.1f ms | ${snap.streamCodec} ${snap.streamWidth}x${snap.streamHeight}@${snap.streamRefreshHz}Hz$hdrBadge".format(snap.rttMs))
                                 appendLine("Dec: ${snap.decodeFps} fps (rx ${snap.rxFps}) | p50 %.2fms p99 %.2fms".format(snap.decodeP50Ms, snap.decodeP99Ms))
                                 appendLine("HW: $decShort")
                                 appendLine("Audio: ${snap.audioMode}$muteTag | buf %.1fms xrun=${snap.audioUnderruns}".format(snap.audioBufferMs))
