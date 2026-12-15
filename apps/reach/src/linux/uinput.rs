@@ -718,11 +718,11 @@ impl VirtualGamepadBackend for UinputGamepadBackend {
     }
 }
 
-pub fn create_linux_gamepad_backend() -> Box<dyn VirtualGamepadBackend> {
+pub fn create_linux_gamepad_backend() -> std::sync::Arc<dyn VirtualGamepadBackend> {
     if can_open_uinput_rw() {
-        Box::new(UinputGamepadBackend::default())
+        std::sync::Arc::new(UinputGamepadBackend::default())
     } else {
-        Box::new(reach_input::gamepad::UnavailableGamepadBackend::new(
+        std::sync::Arc::new(reach_input::gamepad::UnavailableGamepadBackend::new(
             "/dev/uinput unavailable (add user to 'input' group + udev rule)",
         ))
     }

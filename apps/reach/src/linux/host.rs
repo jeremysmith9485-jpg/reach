@@ -1570,7 +1570,7 @@ mod tests {
                 }
 
                 let router = GamepadSessionRouter::new(
-                    Box::new(MockGamepadBackendWrapper(Arc::clone(&mock_gp_host))),
+                    Arc::clone(&mock_gp_host) as Arc<dyn reach_input::gamepad::VirtualGamepadBackend>,
                     Arc::new({
                         let tx_r = tx.clone();
                         move |fb| {
@@ -1760,37 +1760,5 @@ mod tests {
             assert_eq!(reports[0].right_trigger, 255);
             let _ = host_task.await;
         });
-    }
-
-    struct MockGamepadBackendWrapper(Arc<reach_input::gamepad::MockGamepadBackend>);
-
-    impl reach_input::gamepad::VirtualGamepadBackend for MockGamepadBackendWrapper {
-        fn backend_name(&self) -> &str {
-            self.0.backend_name()
-        }
-        fn is_available(&self) -> bool {
-            self.0.is_available()
-        }
-        fn connect_pad(
-            &self,
-            pad_id: u8,
-            name: &str,
-            on_rumble: reach_input::gamepad::RumbleCallback,
-        ) -> Result<(), String> {
-            self.0.connect_pad(pad_id, name, on_rumble)
-        }
-        fn disconnect_pad(&self, pad_id: u8) {
-            self.0.disconnect_pad(pad_id);
-        }
-        fn submit_report(
-            &self,
-            pad_id: u8,
-            report: reach_input::gamepad::GamepadReport,
-        ) -> Result<(), String> {
-            self.0.submit_report(pad_id, report)
-        }
-        fn disconnect_all(&self) {
-            self.0.disconnect_all();
-        }
     }
 }
