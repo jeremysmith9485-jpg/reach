@@ -10,8 +10,7 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use eframe::egui;
 use hdrhistogram::Histogram;
-use iroh::endpoint::{Connection, RecvStream, SendStream};
-use iroh::QuicTransportConfig;
+use iroh::endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream};
 use reach_net::abr::{AbrConfig, AbrController, NetImpairment};
 use reach_net::discovery::LanBroadcaster;
 use reach_net::fec::{FrameMeta, Packetizer, PacketizerConfig};
@@ -464,7 +463,7 @@ async fn handle_incoming_conn(
 
     let ClientMsg::Hello {
         caps,
-        initial_display,
+        display: initial_display,
         ..
     } = first
     else {
@@ -472,7 +471,7 @@ async fn handle_incoming_conn(
     };
 
     if let Ok(mut a) = auth.lock() {
-        let _ = a.store.touch_seen(&peer_id);
+        let _ = a.store.touch_last_seen(&peer_id);
     }
 
     let mut slot = session_slot.lock().await;
@@ -1257,7 +1256,6 @@ mod tests {
             encode_frame(
                 &ClientMsg::Hello {
                     version: reach_proto::PROTOCOL_VERSION,
-                    client_name: "linux-test-client".into(),
                     caps: ClientCaps {
                         codecs: vec![Codec::H264],
                         max_width: 1920,
@@ -1265,7 +1263,7 @@ mod tests {
                         cursor_forwarding: true,
                         relative_mouse: true,
                     },
-                    initial_display: DisplayRequest {
+                    display: DisplayRequest {
                         width: 320,
                         height: 240,
                         scale_permille: 1000,

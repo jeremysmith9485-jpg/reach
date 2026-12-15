@@ -11,8 +11,8 @@ use crate::net_cfg::PathKind;
 use crate::state::HostOnlineState;
 
 #[cfg(windows)]
-use crate::state::{CaptureBackend, CodecChoice, NetSimPreset};
-use crate::state::SharedHandle;
+use crate::state::{CaptureBackend, NetSimPreset};
+use crate::state::{CodecChoice, SharedHandle};
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -456,13 +456,13 @@ impl ReachApp {
                         ui.label("Connection Ticket:");
                         if ui.button("Copy Ticket").clicked() {
                             ctx.copy_text(ticket.clone());
-                            self.clipboard_note = "Copied Linux host ticket!".into();
+                            self.clipboard_note = Some("Copied Linux host ticket!".into());
                         }
                         if self.linux_host_ctrl.is_some() && snap.active_pairing.is_none() {
                             if ui.button("Pair New Device (6-digit PIN + QR)").clicked() {
                                 if let Some(ctrl) = &self.linux_host_ctrl {
                                     if let Err(e) = ctrl.start_pairing(&self.shared) {
-                                        self.clipboard_note = format!("Pair failed: {e:#}");
+                                        self.clipboard_note = Some(format!("Pair failed: {e:#}"));
                                     }
                                 }
                             }
@@ -481,7 +481,7 @@ impl ReachApp {
                             ui.weak(format!("Expires in {}s", rem));
                             if ui.button("Copy Pairing Code").clicked() {
                                 ctx.copy_text(pair.pairing_code.clone());
-                                self.clipboard_note = "Copied pairing code!".into();
+                                self.clipboard_note = Some("Copied pairing code!".into());
                             }
                             if ui.button("Cancel Pairing").clicked() {
                                 if let Some(ctrl) = &self.linux_host_ctrl {

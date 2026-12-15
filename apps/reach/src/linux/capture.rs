@@ -12,7 +12,7 @@ use std::ptr;
 
 use anyhow::{bail, Context, Result};
 use libloading::Library;
-use wayland_client::globals::registry_queue_init;
+use wayland_client::globals::{registry_queue_init, GlobalList, GlobalListContents};
 use wayland_client::protocol::{wl_buffer, wl_output, wl_registry, wl_shm, wl_shm_pool};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
@@ -268,38 +268,43 @@ impl CaptureWlState {
     }
 }
 
-impl Dispatch<wl_registry::WlRegistry, ()> for CaptureWlState {
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for CaptureWlState {
     fn event(
-        state: &mut Self,
-        reg: &wl_registry::WlRegistry,
-        event: wl_registry::Event,
-        _: &(),
+        _state: &mut Self,
+        _reg: &wl_registry::WlRegistry,
+        _event: wl_registry::Event,
+        _: &GlobalListContents,
         _: &Connection,
-        qh: &QueueHandle<Self>,
+        _qh: &QueueHandle<Self>,
     ) {
-        if let wl_registry::Event::Global {
-            name,
-            interface,
-            version,
-        } = event
-        {
-            if interface == wl_shm::WlShm::interface().name {
-                state.shm = Some(reg.bind(name, version.min(1), qh, ()));
-            } else if interface == zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1::interface().name {
-                state.screencopy = Some(reg.bind(name, version.min(3), qh, ()));
-            } else if interface == zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1::interface().name {
-                state.dmabuf = Some(reg.bind(name, version.min(4), qh, ()));
-            } else if interface == wl_output::WlOutput::interface().name {
-                let idx = state.outputs.len();
-                let wl = reg.bind(name, version.min(4), qh, idx);
-                state.outputs.push(DiscoveredOutput {
-                    wl,
-                    name: format!("WL-OUTPUT-{idx}"),
-                    width: 0,
-                    height: 0,
-                    refresh_mhz: 60_000,
-                });
-            }
+    }
+}
+
+fn bind_globals_into_state(
+    globals: &GlobalList,
+    qh: &QueueHandle<CaptureWlState>,
+    state: &mut CaptureWlState,
+) {
+    state.shm = globals.bind::<wl_shm::WlShm, _, _>(qh, 1..=1, ()).ok();
+    state.screencopy = globals
+        .bind::<zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1, _, _>(qh, 1..=3, ())
+        .ok();
+    state.dmabuf = globals
+        .bind::<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, _, _>(qh, 1..=4, ())
+        .ok();
+
+    let reg = globals.registry();
+    for g in globals.contents().clone_list() {
+        if g.interface == wl_output::WlOutput::interface().name {
+            let idx = state.outputs.len();
+            let wl = reg.bind(g.name, g.version.min(4), qh, idx);
+            state.outputs.push(DiscoveredOutput {
+                wl,
+                name: format!("WL-OUTPUT-{idx}"),
+                width: 0,
+                height: 0,
+                refresh_mhz: 60_000,
+            });
         }
     }
 }
@@ -473,9 +478,7 @@ impl WaylandCapturer {
             registry_queue_init::<CaptureWlState>(&conn).context("init Wayland registry")?;
         let qh = eq.handle();
         let mut state = CaptureWlState::default();
-        let _ = globals.registry();
-        // Second roundtrip populates globals + wl_output names/modes.
-        eq.roundtrip(&mut state).context("Wayland registry roundtrip")?;
+        bind_globals_into_state(&globals, &qh, &mut state);
         eq.roundtrip(&mut state).context("Wayland output info roundtrip")?;
 
         if state.screencopy.is_none() {
@@ -557,6 +560,7 @@ impl WaylandCapturer {
     fn begin_screencopy_frame(
         &mut self,
     ) -> Result<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1> {
+        self.state.reset_frame();
         let mgr = self
             .state
             .screencopy
@@ -569,7 +573,6 @@ impl WaylandCapturer {
             .context("selected wl_output missing")?
             .wl;
 
-        self.state.reset_frame();
         let frame = mgr.capture_output(
             if self.overlay_cursor { 1 } else { 0 },
             out,
@@ -833,7 +836,7 @@ pub fn probe_wayland_capture() -> WaylandCaptureProbe {
         };
     };
 
-    let Ok((_globals, mut eq)) = registry_queue_init::<CaptureWlState>(&conn) else {
+    let Ok((globals, mut eq)) = registry_queue_init::<CaptureWlState>(&conn) else {
         return WaylandCaptureProbe {
             wayland_ok: false,
             screencopy_ok: false,
@@ -844,8 +847,9 @@ pub fn probe_wayland_capture() -> WaylandCaptureProbe {
         };
     };
 
+    let qh = eq.handle();
     let mut state = CaptureWlState::default();
-    let _ = eq.roundtrip(&mut state);
+    bind_globals_into_state(&globals, &qh, &mut state);
     let _ = eq.roundtrip(&mut state);
 
     let outputs: Vec<String> = state

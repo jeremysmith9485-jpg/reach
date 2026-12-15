@@ -503,6 +503,13 @@ enum HwKind {
     Vaapi,
 }
 
+struct FfmpegProc {
+    child: Child,
+    stdin: BufWriter<ChildStdin>,
+    rx: Receiver<Vec<u8>>,
+    reader_thread: Option<JoinHandle<()>>,
+}
+
 pub struct FfmpegHwEncoder {
     kind: HwKind,
     codec: Codec,
@@ -511,15 +518,59 @@ pub struct FfmpegHwEncoder {
     fps: u32,
     bitrate_bps: u64,
     render_node: Option<String>,
-    child: Child,
-    stdin: BufWriter<ChildStdin>,
-    rx: Receiver<Vec<u8>>,
-    reader_thread: Option<JoinHandle<()>>,
+    proc: Option<FfmpegProc>,
     scratch_row_buf: Vec<u8>,
 }
 
 impl FfmpegHwEncoder {
     fn spawn(kind: HwKind, cfg: LinuxEncoderConfig, render_node: Option<String>) -> Result<Self> {
+        let w = (cfg.width & !1).max(64);
+        let h = (cfg.height & !1).max(64);
+        let fps = cfg.fps.clamp(15, 120);
+        let proc = FfmpegProc::spawn(kind, cfg, render_node.as_deref())?;
+        Ok(Self {
+            kind,
+            codec: cfg.codec,
+            width: w,
+            height: h,
+            fps,
+            bitrate_bps: cfg.bitrate_bps,
+            render_node,
+            proc: Some(proc),
+            scratch_row_buf: Vec::with_capacity((w as usize) * (h as usize) * 4),
+        })
+    }
+
+    fn restart(&mut self) -> Result<()> {
+        self.shutdown_child();
+        let proc = FfmpegProc::spawn(
+            self.kind,
+            LinuxEncoderConfig {
+                codec: self.codec,
+                width: self.width,
+                height: self.height,
+                fps: self.fps,
+                bitrate_bps: self.bitrate_bps,
+            },
+            self.render_node.as_deref(),
+        )?;
+        self.proc = Some(proc);
+        Ok(())
+    }
+
+    fn shutdown_child(&mut self) {
+        if let Some(mut p) = self.proc.take() {
+            let _ = p.child.kill();
+            let _ = p.child.wait();
+            if let Some(t) = p.reader_thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+}
+
+impl FfmpegProc {
+    fn spawn(kind: HwKind, cfg: LinuxEncoderConfig, render_node: Option<&str>) -> Result<Self> {
         let w = (cfg.width & !1).max(64);
         let h = (cfg.height & !1).max(64);
         let fps = cfg.fps.clamp(15, 120);
@@ -538,7 +589,7 @@ impl FfmpegHwEncoder {
         ]);
 
         if kind == HwKind::Vaapi {
-            let node = render_node.as_deref().unwrap_or("/dev/dri/renderD128");
+            let node = render_node.unwrap_or("/dev/dri/renderD128");
             cmd.args(["-vaapi_device", node]);
         }
 
@@ -748,47 +799,11 @@ impl FfmpegHwEncoder {
             .context("spawn ffmpeg stdout reader")?;
 
         Ok(Self {
-            kind,
-            codec,
-            width: w,
-            height: h,
-            fps,
-            bitrate_bps: cfg.bitrate_bps,
-            render_node,
             child,
             stdin,
             rx,
             reader_thread: Some(reader_thread),
-            scratch_row_buf: Vec::with_capacity((w as usize) * (h as usize) * 4),
         })
-    }
-
-    fn restart(&mut self) -> Result<()> {
-        self.shutdown_child();
-        let fresh = Self::spawn(
-            self.kind,
-            LinuxEncoderConfig {
-                codec: self.codec,
-                width: self.width,
-                height: self.height,
-                fps: self.fps,
-                bitrate_bps: self.bitrate_bps,
-            },
-            self.render_node.clone(),
-        )?;
-        self.child = fresh.child;
-        self.stdin = fresh.stdin;
-        self.rx = fresh.rx;
-        self.reader_thread = fresh.reader_thread;
-        Ok(())
-    }
-
-    fn shutdown_child(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(t) = self.reader_thread.take() {
-            let _ = t.join();
-        }
     }
 }
 
@@ -844,7 +859,8 @@ impl LinuxEncoder for FfmpegHwEncoder {
             && !frame.y_inverted
             && frame.bgra.len() >= row_bytes * fh as usize
         {
-            self.stdin
+            let proc = self.proc.as_mut().context("ffmpeg encoder process closed")?;
+            proc.stdin
                 .write_all(&frame.bgra[..row_bytes * fh as usize])
                 .context("write frame to ffmpeg stdin")?;
         } else {
@@ -870,13 +886,15 @@ impl LinuxEncoder for FfmpegHwEncoder {
                     );
                 }
             }
-            self.stdin
+            let proc = self.proc.as_mut().context("ffmpeg encoder process closed")?;
+            proc.stdin
                 .write_all(&self.scratch_row_buf)
                 .context("write tightly packed frame to ffmpeg stdin")?;
         }
-        self.stdin.flush().context("flush ffmpeg stdin")?;
+        let proc = self.proc.as_mut().context("ffmpeg encoder process closed")?;
+        proc.stdin.flush().context("flush ffmpeg stdin")?;
 
-        let packet = self
+        let packet = proc
             .rx
             .recv_timeout(Duration::from_millis(250))
             .context("timed out waiting for encoded frame from ffmpeg hardware encoder")?;
