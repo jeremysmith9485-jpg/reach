@@ -512,7 +512,7 @@ impl ReachApp {
                                     String::new(),
                                     "Auto (Hyprland Virtual Display)",
                                 );
-                                for m in &g.monitors {
+                                for m in &snap.monitors {
                                     ui.selectable_value(
                                         &mut s.target_device,
                                         m.device_name.clone(),
