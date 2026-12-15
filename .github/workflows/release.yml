@@ -59,7 +59,7 @@ jobs:
 
           cp packaging/linux/reach.desktop AppDir/reach.desktop
           cp packaging/linux/reach.desktop AppDir/usr/share/applications/reach.desktop
-          cp packaging/linux/reach.appdata.xml AppDir/usr/share/metainfo/reach.appdata.xml
+          cp packaging/linux/dev.reach.client.metainfo.xml AppDir/usr/share/metainfo/dev.reach.client.metainfo.xml
 
           python3 - <<'PY'
           import struct, zlib
@@ -89,7 +89,7 @@ jobs:
           mkdir -p dist-linux
           cp target/release/reach dist-linux/reach
           cp packaging/linux/reach.desktop dist-linux/reach.desktop
-          cp packaging/linux/reach.appdata.xml dist-linux/reach.appdata.xml
+          cp packaging/linux/dev.reach.client.metainfo.xml dist-linux/dev.reach.client.metainfo.xml
           cp AppDir/reach.png dist-linux/reach.png
           cp README.md dist-linux/README.md
           tar -C dist-linux -czf Reach-Linux-x86_64.tar.gz .

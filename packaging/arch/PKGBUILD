@@ -24,7 +24,7 @@ sha256sums=('SKIP')
 package() {
   install -Dm755 "${srcdir}/reach" "${pkgdir}/usr/bin/reach"
   install -Dm644 "${srcdir}/reach.desktop" "${pkgdir}/usr/share/applications/reach.desktop"
-  install -Dm644 "${srcdir}/reach.appdata.xml" "${pkgdir}/usr/share/metainfo/reach.appdata.xml"
+  install -Dm644 "${srcdir}/dev.reach.client.metainfo.xml" "${pkgdir}/usr/share/metainfo/dev.reach.client.metainfo.xml"
   install -Dm644 "${srcdir}/reach.png" "${pkgdir}/usr/share/pixmaps/reach.png"
   install -Dm644 "${srcdir}/README.md" "${pkgdir}/usr/share/doc/${pkgname}/README.md"
 }
