@@ -835,11 +835,6 @@ async fn handle_session(
         tokio::spawn(async move {
             let mut buf = [0u8; 8192];
             while !sess_stop.load(Ordering::Relaxed) && !master_stop.load(Ordering::Relaxed) {
-                let n = match recv_stream.read(&mut buf).await {
-                    Ok(Some(n)) => n,
-                    _ => break,
-                };
-                decoder.push(&buf[..n]);
                 while let Ok(Some(msg)) = decoder.next::<ClientMsg>() {
                     match msg {
                         ClientMsg::SetStreamPrefs {
@@ -941,6 +936,14 @@ async fn handle_session(
                         _ => {}
                     }
                 }
+                if sess_stop.load(Ordering::Relaxed) || master_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let n = match recv_stream.read(&mut buf).await {
+                    Ok(Some(n)) => n,
+                    _ => break,
+                };
+                decoder.push(&buf[..n]);
             }
             sess_stop.store(true, Ordering::Relaxed);
         })
@@ -1616,10 +1619,28 @@ mod tests {
                 let deadline = Instant::now() + Duration::from_secs(4);
                 let mut ctrl_buf = [0u8; 2048];
                 while Instant::now() < deadline && (!saw_key || !saw_gp_connect || !saw_gp_report) {
+                    while let Ok(Some(cm)) = dec.next::<ClientMsg>() {
+                        match cm {
+                            ClientMsg::Key { .. } => saw_key = true,
+                            ClientMsg::GamepadConnect { pad_id, name } => {
+                                let ok = router.connect(pad_id, &name).is_ok();
+                                let _ = tx.send(HostMsg::GamepadStatus {
+                                    pad_id,
+                                    connected: ok,
+                                    backend: "MockGamepad".into(),
+                                });
+                                saw_gp_connect = true;
+                            }
+                            _ => {}
+                        }
+                    }
                     while let Ok(hm) = rx.try_recv() {
                         let mut w = Vec::new();
                         encode_frame(&hm, &mut w).unwrap();
                         let _ = send.write_all(&w).await;
+                    }
+                    if saw_key && saw_gp_connect && saw_gp_report {
+                        break;
                     }
                     tokio::select! {
                         Ok(d) = conn.read_datagram() => {
@@ -1641,21 +1662,6 @@ mod tests {
                         }
                         Ok(Some(n)) = recv.read(&mut ctrl_buf) => {
                             dec.push(&ctrl_buf[..n]);
-                            while let Ok(Some(cm)) = dec.next::<ClientMsg>() {
-                                match cm {
-                                    ClientMsg::Key { .. } => saw_key = true,
-                                    ClientMsg::GamepadConnect { pad_id, name } => {
-                                        let ok = router.connect(pad_id, &name).is_ok();
-                                        let _ = tx.send(HostMsg::GamepadStatus {
-                                            pad_id,
-                                            connected: ok,
-                                            backend: "MockGamepad".into(),
-                                        });
-                                        saw_gp_connect = true;
-                                    }
-                                    _ => {}
-                                }
-                            }
                         }
                         _ = tokio::time::sleep(Duration::from_millis(20)) => {}
                     }
