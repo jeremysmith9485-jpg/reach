@@ -35,6 +35,9 @@ struct Cli {
     /// Run D3D11 Flip-Model Presenter & hardware decode diagnostic, print result, and exit.
     #[arg(long, hide = true)]
     diag_d3d11: bool,
+    /// Run Windows native client input & OLE DnD diagnostic, print result, and exit.
+    #[arg(long, hide = true)]
+    diag_win_input: bool,
 }
 
 fn app_icon() -> egui::IconData {
@@ -93,6 +96,16 @@ fn main() -> anyhow::Result<()> {
                 );
             }
             let report = win::diag::run_d3d11_presenter_diag()?;
+            println!("{report}");
+            return Ok(());
+        }
+        if cli.diag_win_input {
+            unsafe {
+                let _ = windows::Win32::System::Console::AttachConsole(
+                    windows::Win32::System::Console::ATTACH_PARENT_PROCESS,
+                );
+            }
+            let report = win::diag::run_win_client_input_dnd_diag()?;
             println!("{report}");
             return Ok(());
         }

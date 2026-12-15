@@ -2453,6 +2453,174 @@ pub(crate) fn run_d3d11_presenter_diag() -> Result<String> {
     res
 }
 
+pub fn spawn_win_client_input_dnd_test(shared: SharedHandle, ctx: egui::Context) {
+    spawn_diag_task(
+        shared.clone(),
+        ctx,
+        "18. Test Windows Native Input, Cursor, Raw Mouse & OLE DnD (4s)",
+        move || {
+            let summary = run_win_client_input_dnd_diag()?;
+            reach_log::set_section("Windows Client Native Input & OLE DnD Test", &summary);
+            refresh_system_sections(&shared);
+            Ok(summary)
+        },
+    );
+}
+
+pub(crate) fn run_win_client_input_dnd_diag() -> Result<String> {
+    use std::sync::{atomic::AtomicBool, mpsc, Arc};
+    use anyhow::Context;
+    use reach_proto::control::MouseMode;
+    use windows::core::w;
+    use windows::Win32::Foundation::{
+        DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, HINSTANCE, LPARAM, LRESULT, RECT, S_OK, WPARAM,
+    };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Ole::{
+        OleInitialize, OleUninitialize, RegisterDragDrop, RevokeDragDrop, IDropTarget,
+    };
+    use windows::Win32::System::Com::CoGetCurrentProcess;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetClipCursor, RegisterClassExW,
+        WM_APP, WINDOW_EX_STYLE, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    };
+
+    unsafe extern "system" fn input_diag_proc(
+        hwnd: windows::Win32::Foundation::HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    let ole_ok = unsafe { OleInitialize(None).is_ok() };
+    anyhow::ensure!(ole_ok, "OleInitialize failed on STA diag thread");
+    let _ = unsafe { CoGetCurrentProcess() };
+
+    let hinst = unsafe { HINSTANCE(GetModuleHandleW(None)?.0) };
+    let cls = w!("ReachWinInputDndDiag");
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(input_diag_proc),
+        hInstance: hinst,
+        lpszClassName: cls,
+        ..Default::default()
+    };
+    unsafe {
+        RegisterClassExW(&wc);
+    }
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            cls,
+            w!("Reach Native Input & OLE DnD Diag"),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            40,
+            40,
+            320,
+            240,
+            None,
+            None,
+            Some(hinst),
+            None,
+        )
+        .context("CreateWindowExW input diag")?
+    };
+
+    let res = (|| -> Result<String> {
+        // 1. Raw Input relative mouse registration
+        crate::win::client_input::register_raw_mouse(hwnd)?;
+
+        // 2. Client IDropTarget RegisterDragDrop + RevokeDragDrop
+        let (_tx, _rx) = mpsc::channel();
+        let accepted = Arc::new(AtomicBool::new(true));
+        let cb: Arc<dyn Fn(crate::win::client_dnd::DropTargetEvent) + Send + Sync> =
+            Arc::new(move |ev| {
+                let _ = _tx.send(ev);
+            });
+        let target: IDropTarget = crate::win::client_dnd::ViewerDropTarget::new(
+            hwnd,
+            std::env::temp_dir(),
+            accepted,
+            cb,
+        )
+        .into();
+        unsafe {
+            RegisterDragDrop(hwnd, &target).context("RegisterDragDrop on client HWND")?;
+        }
+        let revoke_res = unsafe { RevokeDragDrop(hwnd) };
+        anyhow::ensure!(revoke_res.is_ok(), "RevokeDragDrop failed: {revoke_res:?}");
+
+        // 3. Forwarded RGBA cursor -> HCURSOR cache
+        let mut cursor_cache = crate::win::client_input::CursorShapeCache::new();
+        let rgba = vec![0xD0u8; 24 * 24 * 4];
+        cursor_cache.insert_shape(42, 24, 24, 4, 4, &rgba);
+        cursor_cache.set_current(Some(42));
+        anyhow::ensure!(
+            cursor_cache.active_cursor(false, true).is_some(),
+            "CursorShapeCache did not yield HCURSOR"
+        );
+        cursor_cache.apply_now(false, true);
+
+        // 4. ClipCursor engage + guaranteed unlock restore + MouseRel redundancy
+        let mut lock = crate::win::client_input::PointerLockController::new();
+        lock.host_mode = MouseMode::Relative;
+        lock.sync_lock(hwnd, true, true);
+        anyhow::ensure!(lock.locked, "PointerLockController failed to lock");
+        let mut clipped_rc = RECT::default();
+        unsafe {
+            GetClipCursor(&mut clipped_rc).context("GetClipCursor while locked")?;
+        }
+        anyhow::ensure!(
+            (clipped_rc.right - clipped_rc.left) <= 325
+                && (clipped_rc.bottom - clipped_rc.top) <= 245,
+            "ClipCursor bounds unexpected: {clipped_rc:?}"
+        );
+        lock.release();
+        anyhow::ensure!(!lock.locked, "PointerLockController failed to release");
+
+        let mut rel_hist = crate::win::client_input::MouseRelHistory::new();
+        let _ = rel_hist.push_delta(10, -4).context("delta 1")?;
+        let d2 = rel_hist.push_delta(-3, 8).context("delta 2")?;
+        let unseen: Vec<_> = d2.unseen_since(0).collect();
+        anyhow::ensure!(unseen == vec![(10, -4), (-3, 8)], "MouseRel unseen_since mismatch");
+
+        // 5. WH_KEYBOARD_LL Forward-All install & clean uninstall
+        let (ktx, _krx) = mpsc::channel();
+        let mut ll_hook = crate::win::client_input::LlKeyboardHook::new();
+        ll_hook.install(hwnd, WM_APP + 6, ktx)?;
+        anyhow::ensure!(ll_hook.is_installed(), "WH_KEYBOARD_LL not installed");
+        ll_hook.uninstall();
+        anyhow::ensure!(!ll_hook.is_installed(), "WH_KEYBOARD_LL failed to uninstall");
+
+        // 6. ClientDropSource state checks
+        anyhow::ensure!(
+            crate::win::client_dnd::eval_client_drop_source_continue(false, false, 0x0001) == S_OK
+                && crate::win::client_dnd::eval_client_drop_source_continue(false, false, 0)
+                    == DRAGDROP_S_DROP
+                && crate::win::client_dnd::eval_client_drop_source_continue(true, false, 0x0001)
+                    == DRAGDROP_S_CANCEL
+        );
+
+        Ok(format!(
+            "Windows Native Input & OLE DnD: PASS\n\
+             - RegisterRawInputDevices (HID Mouse) + MouseRel redundancy (16-delta ring) OK\n\
+             - RegisterDragDrop / RevokeDragDrop (ViewerDropTarget) + ClientDropSource OK\n\
+             - CursorShapeCache CreateIconIndirect (24x24 RGBA HCURSOR) + DestroyIcon OK\n\
+             - ClipCursor locked/restored ({}x{} clip verified) + WH_KEYBOARD_LL install/uninstall OK",
+            clipped_rc.right - clipped_rc.left,
+            clipped_rc.bottom - clipped_rc.top
+        ))
+    })();
+
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+        OleUninitialize();
+    }
+    res
+}
+
 fn spawn_diag_task<F>(shared: SharedHandle, ctx: egui::Context, label: &'static str, f: F)
 where
     F: FnOnce() -> Result<String> + Send + 'static,

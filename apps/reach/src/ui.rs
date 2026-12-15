@@ -1247,7 +1247,7 @@ impl ReachApp {
         #[cfg(any(target_os = "linux", windows))]
         {
             ui.add_space(6.0);
-            ui.weak("In-stream shortcuts: Ctrl+Alt+S = stats overlay | Ctrl+Alt+P = Low-Lat/Smooth | Ctrl+Alt+Z = pause input | Ctrl+Alt+I = toggle input | Ctrl+Alt+A = mute | Ctrl+Alt+R = resize | Ctrl+Alt+V = mic (Linux)");
+            ui.weak("In-stream shortcuts: Ctrl+Alt+S = stats overlay | Ctrl+Alt+P = Low-Lat/Smooth | Ctrl+Alt+M = mouse mode | Ctrl+Alt+K = Win/Forward-All | Ctrl+Alt+Z = unlock mouse | Ctrl+Alt+I = toggle input | Ctrl+Alt+A = mute | Ctrl+Alt+R = resize | Ctrl+Alt+V = mic (Linux)");
         }
     }
 
@@ -1372,6 +1372,10 @@ impl ReachApp {
 
                     if ui.add_enabled(!busy, egui::Button::new("17. Test D3D11 Flip-Model Presenter & Hardware Decode (4s)")).clicked() {
                         crate::win::diag::spawn_d3d11_presenter_test(self.shared.clone(), ctx.clone());
+                    }
+
+                    if ui.add_enabled(!busy, egui::Button::new("18. Test Windows Native Input, Cursor, Raw Mouse & OLE DnD (4s)")).clicked() {
+                        crate::win::diag::spawn_win_client_input_dnd_test(self.shared.clone(), ctx.clone());
                     }
                 });
             });

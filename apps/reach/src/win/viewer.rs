@@ -2,7 +2,6 @@
 
 use std::collections::HashSet;
 use std::ffi::c_void;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -21,34 +20,68 @@ use reach_net::hosts::{PerHostSettings, PresentationMode};
 use reach_net::ticket::ConnectionTicket;
 use reach_proto::control::{
     encode_frame, ClientCaps, ClientMsg, Codec, DisplayRequest, DragFileMeta, FrameDecoder,
-    HostMsg, MouseButton,
+    HostMsg, MouseButton, MouseMode,
 };
-use reach_proto::datagram::{self, AudioHeader, DatagramKind, MouseAbs};
+use reach_proto::datagram::{self, AudioHeader, DatagramKind, MouseAbs, MouseRel};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize, RegisterDragDrop, RevokeDragDrop, IDropTarget};
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU};
-use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, HDROP};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_MENU,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 use crate::state::SharedHandle;
 use crate::win::audio::WasapiPlayer;
+use crate::win::client_dnd::{run_client_drag_out, DropTargetEvent, ViewerDropTarget};
+use crate::win::client_input::{
+    parse_raw_mouse_delta, register_raw_mouse, CursorShapeCache, LlKeyboardHook, MouseRelHistory,
+    PointerLockController,
+};
 use crate::win::d3d11_presenter::D3D11Presenter;
 use crate::win::test_card::TestCardController;
 
 const WM_APP_FRAME: u32 = WM_APP + 1;
 const WM_APP_STATS: u32 = WM_APP + 2;
 const WM_APP_CLOSE: u32 = WM_APP + 3;
+const WM_APP_HOST_EVENT: u32 = WM_APP + 4;
+const WM_APP_DROP_EVENT: u32 = WM_APP + 5;
+const WM_APP_LL_KEY: u32 = WM_APP + 6;
 const TIMER_TICK_ID: usize = 1;
 
 enum ToNet {
     Ctrl(ClientMsg),
     MouseAbs(MouseAbs),
+    MouseRel(MouseRel),
     MuteSpeakers(bool),
 }
+
+enum HostEvent {
+    CursorShape {
+        id: u64,
+        width: u16,
+        height: u16,
+        hotspot_x: u16,
+        hotspot_y: u16,
+        rgba: Vec<u8>,
+    },
+    CursorSet {
+        id: Option<u64>,
+    },
+    MouseMode(MouseMode),
+    DragOutOffer {
+        offer_id: u64,
+        files: Vec<DragFileMeta>,
+    },
+}
+
+type SessionConnSlot = Arc<Mutex<Option<(iroh::endpoint::Connection, tokio::runtime::Handle)>>>;
 
 #[derive(Clone)]
 struct ViewerShared {
@@ -121,7 +154,10 @@ impl WinViewerController {
         let closed = Arc::new(AtomicBool::new(false));
         let hwnd_raw = Arc::new(AtomicUsize::new(0));
         let (tx, rx) = mpsc::channel::<ToNet>();
+        let (host_ev_tx, host_ev_rx) = mpsc::channel::<HostEvent>();
         let latest_frame: Arc<Mutex<Option<DecodedFrame>>> = Arc::new(Mutex::new(None));
+        let drag_in_accepted = Arc::new(AtomicBool::new(true));
+        let session_conn: SessionConnSlot = Arc::new(Mutex::new(None));
         let (dev_tx, dev_rx) = mpsc::sync_channel::<Option<ID3D11Device>>(1);
 
         let base_title = if is_local_loopback {
@@ -158,6 +194,8 @@ impl WinViewerController {
         let hwnd_win = hwnd_raw.clone();
         let ctx_win = ctx.clone();
         let prefs_win = prefs.clone();
+        let drag_acc_win = drag_in_accepted.clone();
+        let sess_win = session_conn.clone();
 
         let win_thread = std::thread::Builder::new()
             .name("reach-win-d3d11-window".into())
@@ -173,6 +211,9 @@ impl WinViewerController {
                     vs_win.clone(),
                     shared_win.clone(),
                     to_net_win,
+                    host_ev_rx,
+                    drag_acc_win,
+                    sess_win,
                     latest_win,
                     hwnd_win,
                     dev_tx,
@@ -200,6 +241,8 @@ impl WinViewerController {
         let hwnd_net = hwnd_raw.clone();
         let latest_net = latest_frame.clone();
         let ctx_net = ctx.clone();
+        let drag_acc_net = drag_in_accepted;
+        let sess_net = session_conn;
 
         let net_thread = std::thread::Builder::new()
             .name("reach-win-viewer".into())
@@ -220,6 +263,9 @@ impl WinViewerController {
                     prefs,
                     mute_initial,
                     rx,
+                    host_ev_tx,
+                    drag_acc_net,
+                    sess_net,
                     dev_rx,
                     latest_net,
                     hwnd_net.clone(),
@@ -314,10 +360,18 @@ struct WindowState {
     vs: Arc<Mutex<ViewerShared>>,
     shared: SharedHandle,
     to_net: mpsc::Sender<ToNet>,
+    host_ev_rx: mpsc::Receiver<HostEvent>,
+    drop_ev_rx: mpsc::Receiver<DropTargetEvent>,
+    ll_key_tx: mpsc::Sender<(u16, bool)>,
+    ll_key_rx: mpsc::Receiver<(u16, bool)>,
+    drag_in_accepted: Arc<AtomicBool>,
+    session_conn: SessionConnSlot,
     latest_frame: Arc<Mutex<Option<DecodedFrame>>>,
     is_local_loopback: bool,
     live_resize: bool,
     forward_input: bool,
+    forward_all_kb: bool,
+    focused: bool,
     mute_speakers: bool,
     show_overlay: bool,
     simulate_fullscreen: bool,
@@ -326,7 +380,15 @@ struct WindowState {
     last_sent_req: Option<DisplayRequest>,
     last_resize_at: Option<Instant>,
     abs_seq: u32,
+    rel_history: MouseRelHistory,
+    pointer_lock: PointerLockController,
+    cursor_cache: CursorShapeCache,
+    ll_hook: LlKeyboardHook,
     held_keys: HashSet<u16>,
+    left_btn_down: bool,
+    tracking_leave: bool,
+    last_mouse_px: (i32, i32),
+    drag_out_probe_last: Instant,
     last_title: String,
     egui_ctx: egui::Context,
 }
@@ -343,13 +405,17 @@ impl WindowState {
 
         let mode_lbl = self.presenter.present_mode_label();
         let color_lbl = self.presenter.color_path_label();
+        let lock_tag = if self.pointer_lock.locked { " [LOCKED]" } else { "" };
+        let fw_tag = if self.forward_all_kb { " [FW-ALL]" } else { "" };
         let new_title = format!(
-            "{} | {} | {} | {} fps | {}{}  (Ctrl+Alt: S=stats P=tearing I/Z=input A=mute R=resize)",
+            "{} | {} | {} | {} fps | {}{}{}{}  (Ctrl+Alt: S=stats P=tearing M=mouse K=win-keys Z=unlock A=mute R=resize)",
             snap.base_title,
             mode_lbl,
             color_lbl,
             snap.fps,
             if self.forward_input { "Input:ON" } else { "Input:OFF" },
+            lock_tag,
+            fw_tag,
             if self.mute_speakers { " [Muted]" } else { "" },
         );
         if new_title != self.last_title {
@@ -375,6 +441,16 @@ impl WindowState {
             } else {
                 format!("{} pkt/s ({:.1} dBFS)", snap.audio_pkts_s, snap.audio_peak_dbfs)
             };
+            let mouse_mode_label = if !self.forward_input {
+                "Paused (Ctrl+Alt+I)".into()
+            } else {
+                format!(
+                    "{}{}{}",
+                    self.pointer_lock.policy_short_label(),
+                    if self.pointer_lock.locked { " [LOCKED]" } else { "" },
+                    if self.forward_all_kb { " [FW-ALL]" } else { "" }
+                )
+            };
             let ov_data = StatsOverlayData {
                 path_label,
                 is_direct: matches!(snap.path.kind, crate::net_cfg::PathKind::Direct),
@@ -396,11 +472,7 @@ impl WindowState {
                 fec_recovered: snap.fec_recovered,
                 fec_lost: snap.frames_lost,
                 audio_label,
-                mouse_mode_label: if self.forward_input {
-                    "Abs (Input ON)".into()
-                } else {
-                    "Paused (Ctrl+Alt+I)".into()
-                },
+                mouse_mode_label,
                 resize_frozen: snap.resize_frozen,
             };
             let surf = render_stats_overlay(&ov_data);
@@ -445,6 +517,7 @@ impl WindowState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_d3d11_window(
     base_title: String,
     is_local_loopback: bool,
@@ -456,11 +529,15 @@ fn run_d3d11_window(
     vs: Arc<Mutex<ViewerShared>>,
     shared: SharedHandle,
     to_net: mpsc::Sender<ToNet>,
+    host_ev_rx: mpsc::Receiver<HostEvent>,
+    drag_in_accepted: Arc<AtomicBool>,
+    session_conn: SessionConnSlot,
     latest_frame: Arc<Mutex<Option<DecodedFrame>>>,
     hwnd_raw: Arc<AtomicUsize>,
     dev_tx: mpsc::SyncSender<Option<ID3D11Device>>,
     egui_ctx: egui::Context,
 ) -> Result<()> {
+    let ole_ok = unsafe { OleInitialize(None).is_ok() };
     let class_name = w!("ReachD3D11ViewerWindow");
     let hinstance = unsafe { HINSTANCE(GetModuleHandleW(None)?.0) };
     let cursor = unsafe { LoadCursorW(None, IDC_ARROW)? };
@@ -514,7 +591,39 @@ fn run_d3d11_window(
                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
-        DragAcceptFiles(hwnd, true);
+    }
+
+    if let Err(e) = register_raw_mouse(hwnd) {
+        tracing::warn!("RegisterRawInputDevices(mouse) failed: {e:#}");
+    }
+
+    let (drop_ev_tx, drop_ev_rx) = mpsc::channel::<DropTargetEvent>();
+    let mut registered_drop = false;
+    if ole_ok {
+        let cache_dir = shared
+            .lock()
+            .ok()
+            .and_then(|sg| sg.file_mgr.as_ref().map(|m| m.clip_cache_dir().join("drop_in")))
+            .unwrap_or_else(std::env::temp_dir);
+        let hwnd_copy_raw = hwnd.0 as usize;
+        let cb: Arc<dyn Fn(DropTargetEvent) + Send + Sync> = Arc::new(move |ev| {
+            let _ = drop_ev_tx.send(ev);
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_copy_raw as *mut c_void)),
+                    WM_APP_DROP_EVENT,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+        let target: IDropTarget =
+            ViewerDropTarget::new(hwnd, cache_dir, Arc::clone(&drag_in_accepted), cb).into();
+        if let Err(e) = unsafe { RegisterDragDrop(hwnd, &target) } {
+            tracing::warn!("RegisterDragDrop on viewer failed: {e:?}");
+        } else {
+            registered_drop = true;
+        }
     }
 
     let mut cr = RECT::default();
@@ -529,13 +638,20 @@ fn run_d3d11_window(
         Err(e) => {
             let _ = dev_tx.try_send(None);
             unsafe {
+                if registered_drop {
+                    let _ = RevokeDragDrop(hwnd);
+                }
                 let _ = DestroyWindow(hwnd);
+                if ole_ok {
+                    OleUninitialize();
+                }
             }
             return Err(e);
         }
     };
     let _ = dev_tx.try_send(Some(presenter.device()));
 
+    let (ll_key_tx, ll_key_rx) = mpsc::channel::<(u16, bool)>();
     let mut state = Box::new(WindowState {
         hwnd,
         presenter,
@@ -544,10 +660,18 @@ fn run_d3d11_window(
         vs,
         shared,
         to_net,
+        host_ev_rx,
+        drop_ev_rx,
+        ll_key_tx,
+        ll_key_rx,
+        drag_in_accepted,
+        session_conn,
         latest_frame,
         is_local_loopback,
         live_resize: prefs.live_resize,
         forward_input: !is_local_loopback,
+        forward_all_kb: false,
+        focused: true,
         mute_speakers: mute_initial,
         show_overlay: true,
         simulate_fullscreen: false,
@@ -556,7 +680,15 @@ fn run_d3d11_window(
         last_sent_req: None,
         last_resize_at: None,
         abs_seq: 0,
+        rel_history: MouseRelHistory::new(),
+        pointer_lock: PointerLockController::new(),
+        cursor_cache: CursorShapeCache::new(),
+        ll_hook: LlKeyboardHook::new(),
         held_keys: HashSet::new(),
+        left_btn_down: false,
+        tracking_leave: false,
+        last_mouse_px: (cw as i32 / 2, ch as i32 / 2),
+        drag_out_probe_last: Instant::now() - Duration::from_secs(1),
         last_title: String::new(),
         egui_ctx,
     });
@@ -577,12 +709,20 @@ fn run_d3d11_window(
 
         let _ = KillTimer(Some(hwnd), TIMER_TICK_ID);
         hwnd_raw.store(0, Ordering::Relaxed);
+        if registered_drop {
+            let _ = RevokeDragDrop(hwnd);
+        }
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let mut boxed = Box::from_raw(state_ptr);
+        boxed.ll_hook.uninstall();
+        boxed.pointer_lock.release();
         if let Some(mut tc) = boxed.test_card.take() {
             tc.stop();
         }
         drop(boxed);
+        if ole_ok {
+            OleUninitialize();
+        }
     }
     Ok(())
 }
@@ -616,7 +756,147 @@ extern "system" fn viewer_wnd_proc(
                 st.present_now();
                 LRESULT(0)
             }
+            WM_APP_HOST_EVENT => {
+                while let Ok(ev) = st.host_ev_rx.try_recv() {
+                    match ev {
+                        HostEvent::CursorShape {
+                            id,
+                            width,
+                            height,
+                            hotspot_x,
+                            hotspot_y,
+                            rgba,
+                        } => {
+                            st.cursor_cache
+                                .insert_shape(id, width, height, hotspot_x, hotspot_y, &rgba);
+                        }
+                        HostEvent::CursorSet { id } => {
+                            st.cursor_cache.set_current(id);
+                            st.cursor_cache
+                                .apply_now(st.pointer_lock.locked, !st.is_local_loopback);
+                        }
+                        HostEvent::MouseMode(mode) => {
+                            st.pointer_lock.host_mode = mode;
+                            if !st.is_local_loopback {
+                                st.pointer_lock.sync_lock(hwnd, st.forward_input, st.focused);
+                            }
+                            if !st.pointer_lock.locked {
+                                st.rel_history.clear();
+                                st.cursor_cache
+                                    .apply_now(false, !st.is_local_loopback);
+                            }
+                            st.sync_overlay_and_title(true);
+                            st.present_now();
+                        }
+                        HostEvent::DragOutOffer { offer_id, files } => {
+                            if !st.is_local_loopback {
+                                st.pointer_lock.release();
+                                st.left_btn_down = false;
+                                let conn_rt = st.session_conn.lock().ok().and_then(|g| g.clone());
+                                let mgr = st.shared.lock().ok().and_then(|sg| sg.file_mgr.clone());
+                                if let (Some((conn, rt)), Some(mgr)) = (conn_rt, mgr) {
+                                    let to_net = st.to_net.clone();
+                                    run_client_drag_out(
+                                        offer_id,
+                                        files,
+                                        mgr,
+                                        conn,
+                                        st.stop.clone(),
+                                        rt,
+                                        &|m| {
+                                            let _ = to_net.send(ToNet::Ctrl(m));
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_APP_DROP_EVENT => {
+                while let Ok(ev) = st.drop_ev_rx.try_recv() {
+                    match ev {
+                        DropTargetEvent::Enter { files, x_px, y_px } => {
+                            if !st.is_local_loopback && !files.is_empty() {
+                                if let Some(mgr) =
+                                    st.shared.lock().ok().and_then(|sg| sg.file_mgr.clone())
+                                {
+                                    if let Some((offer_id, entries)) =
+                                        mgr.clipboard().register_local_file_offer(&files)
+                                    {
+                                        let (x_norm, y_norm) = st.map_point_norm(x_px, y_px);
+                                        let drag_files = entries
+                                            .into_iter()
+                                            .map(|e| DragFileMeta {
+                                                id: e.id,
+                                                name: e.name,
+                                                size: e.size,
+                                                modified_unix: e.modified_unix,
+                                            })
+                                            .collect();
+                                        let _ = st.to_net.send(ToNet::Ctrl(ClientMsg::DragInEnter {
+                                            offer_id,
+                                            files: drag_files,
+                                            x_norm,
+                                            y_norm,
+                                        }));
+                                    }
+                                }
+                            }
+                        }
+                        DropTargetEvent::Move { x_px, y_px } => {
+                            if !st.is_local_loopback {
+                                let (x_norm, y_norm) = st.map_point_norm(x_px, y_px);
+                                let _ = st.to_net.send(ToNet::Ctrl(ClientMsg::DragInMove {
+                                    x_norm,
+                                    y_norm,
+                                }));
+                            }
+                        }
+                        DropTargetEvent::Leave => {
+                            if !st.is_local_loopback {
+                                let _ = st.to_net.send(ToNet::Ctrl(ClientMsg::DragInLeave));
+                            }
+                        }
+                        DropTargetEvent::Drop { files, x_px, y_px } => {
+                            if !st.is_local_loopback {
+                                let (x_norm, y_norm) = st.map_point_norm(x_px, y_px);
+                                let _ = st.to_net.send(ToNet::Ctrl(ClientMsg::DragInDrop {
+                                    x_norm,
+                                    y_norm,
+                                }));
+                            } else if let Some(ftx) =
+                                st.shared.lock().ok().and_then(|sg| sg.client_file_tx.clone())
+                            {
+                                for path in files {
+                                    let _ = ftx.send(crate::net_cfg::OutboundFileRequest {
+                                        path,
+                                        purpose: reach_files::FileTransferPurpose::WindowDrop,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_APP_LL_KEY => {
+                while let Ok((hid, down)) = st.ll_key_rx.try_recv() {
+                    if st.forward_input && st.focused {
+                        if down {
+                            st.held_keys.insert(hid);
+                        } else {
+                            st.held_keys.remove(&hid);
+                        }
+                        let _ = st.to_net.send(ToNet::Ctrl(ClientMsg::Key { usage: hid, down }));
+                    }
+                }
+                LRESULT(0)
+            }
             WM_APP_CLOSE => {
+                st.ll_hook.uninstall();
+                st.pointer_lock.release();
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
             }
@@ -625,6 +905,14 @@ extern "system" fn viewer_wnd_proc(
                 let _ = ValidateRect(Some(hwnd), None);
                 st.present_now();
                 LRESULT(0)
+            }
+            WM_SETCURSOR => {
+                if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
+                    st.cursor_cache
+                        .apply_now(st.pointer_lock.locked, !st.is_local_loopback);
+                    return LRESULT(1);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_SIZE => {
                 // SIZE_MINIMIZED == 1
@@ -637,6 +925,9 @@ extern "system" fn viewer_wnd_proc(
                         if st.live_resize && (cw, ch) != st.last_phys {
                             st.last_phys = (cw, ch);
                             st.last_resize_at = Some(Instant::now());
+                        }
+                        if st.pointer_lock.locked && !st.is_local_loopback {
+                            st.pointer_lock.sync_lock(hwnd, st.forward_input, st.focused);
                         }
                         st.present_now();
                     }
@@ -680,14 +971,50 @@ extern "system" fn viewer_wnd_proc(
                 }
                 LRESULT(0)
             }
-            WM_KILLFOCUS => {
-                st.release_held();
+            WM_SETFOCUS => {
+                st.focused = true;
+                if !st.is_local_loopback {
+                    st.pointer_lock.sync_lock(hwnd, st.forward_input, true);
+                }
                 LRESULT(0)
             }
+            WM_KILLFOCUS => {
+                st.focused = false;
+                st.left_btn_down = false;
+                st.forward_all_kb = false;
+                st.ll_hook.uninstall();
+                st.pointer_lock.release();
+                st.rel_history.clear();
+                st.release_held();
+                st.sync_overlay_and_title(true);
+                LRESULT(0)
+            }
+            WM_INPUT => {
+                if st.focused && st.forward_input && st.pointer_lock.locked && !st.is_local_loopback {
+                    if let Some((dx, dy)) = parse_raw_mouse_delta(lparam) {
+                        if let Some(rel) = st.rel_history.push_delta(dx, dy) {
+                            let _ = st.to_net.send(ToNet::MouseRel(rel));
+                        }
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             WM_MOUSEMOVE => {
-                if st.forward_input {
-                    let x = (lparam.0 & 0xFFFF) as i16 as i32;
-                    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                st.last_mouse_px = (x, y);
+                if !st.tracking_leave && !st.is_local_loopback {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    if TrackMouseEvent(&mut tme).is_ok() {
+                        st.tracking_leave = true;
+                    }
+                }
+                if st.forward_input && !st.pointer_lock.locked {
                     let (nx, ny) = st.map_point_norm(x, y);
                     st.abs_seq = st.abs_seq.wrapping_add(1);
                     let _ = st.to_net.send(ToNet::MouseAbs(MouseAbs {
@@ -698,8 +1025,29 @@ extern "system" fn viewer_wnd_proc(
                 }
                 LRESULT(0)
             }
+            WM_MOUSELEAVE => {
+                st.tracking_leave = false;
+                if !st.is_local_loopback
+                    && st.forward_input
+                    && !st.pointer_lock.locked
+                    && st.left_btn_down
+                    && st.drag_out_probe_last.elapsed() >= Duration::from_millis(250)
+                {
+                    st.drag_out_probe_last = Instant::now();
+                    let (x_norm, y_norm) = st.map_point_norm(st.last_mouse_px.0, st.last_mouse_px.1);
+                    let _ = st
+                        .to_net
+                        .send(ToNet::Ctrl(ClientMsg::DragOutProbe { x_norm, y_norm }));
+                }
+                LRESULT(0)
+            }
             WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
             | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP => {
+                if msg == WM_LBUTTONDOWN {
+                    st.left_btn_down = true;
+                } else if msg == WM_LBUTTONUP {
+                    st.left_btn_down = false;
+                }
                 if st.forward_input {
                     let (btn, down) = match msg {
                         WM_LBUTTONDOWN => (MouseButton::Left, true),
@@ -769,16 +1117,60 @@ extern "system" fn viewer_wnd_proc(
                             // Ctrl+Alt+I -> Toggle input forwarding
                             st.forward_input = !st.forward_input;
                             if !st.forward_input {
+                                st.forward_all_kb = false;
+                                st.ll_hook.uninstall();
+                                st.pointer_lock.release();
                                 st.release_held();
+                            } else if !st.is_local_loopback {
+                                st.pointer_lock.sync_lock(hwnd, true, st.focused);
+                            }
+                            st.cursor_cache
+                                .apply_now(st.pointer_lock.locked, !st.is_local_loopback);
+                            st.sync_overlay_and_title(true);
+                            st.present_now();
+                            true
+                        }
+                        0x4D if !st.is_local_loopback => {
+                            // Ctrl+Alt+M -> Cycle mouse mode (Auto / ForceRelative / ForceAbsolute)
+                            let next = st.pointer_lock.cycle_policy();
+                            let _ = st.to_net.send(ToNet::Ctrl(ClientMsg::SetMouseModePolicy(next)));
+                            st.pointer_lock.sync_lock(hwnd, st.forward_input, st.focused);
+                            if !st.pointer_lock.locked {
+                                st.rel_history.clear();
+                                st.cursor_cache
+                                    .apply_now(false, !st.is_local_loopback);
+                            }
+                            st.sync_overlay_and_title(true);
+                            st.present_now();
+                            true
+                        }
+                        0x4B if !st.is_local_loopback => {
+                            // Ctrl+Alt+K -> Toggle Forward-All keyboard hook (Win / Alt+Tab)
+                            if st.forward_all_kb {
+                                st.forward_all_kb = false;
+                                st.ll_hook.uninstall();
+                            } else if st
+                                .ll_hook
+                                .install(hwnd, WM_APP_LL_KEY, st.ll_key_tx.clone())
+                                .is_ok()
+                            {
+                                st.forward_all_kb = true;
+                                st.forward_input = true;
                             }
                             st.sync_overlay_and_title(true);
                             st.present_now();
                             true
                         }
                         0x5A => {
-                            // Ctrl+Alt+Z -> Pause input & release all keys
+                            // Ctrl+Alt+Z -> Unlock mouse, disable Forward-All, pause input, release keys
                             st.forward_input = false;
+                            st.forward_all_kb = false;
+                            st.ll_hook.uninstall();
+                            st.pointer_lock.release();
+                            st.rel_history.clear();
                             st.release_held();
+                            st.cursor_cache
+                                .apply_now(false, !st.is_local_loopback);
                             st.sync_overlay_and_title(true);
                             st.present_now();
                             true
@@ -825,69 +1217,9 @@ extern "system" fn viewer_wnd_proc(
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
-            WM_DROPFILES => {
-                let hdrop = HDROP(wparam.0 as *mut c_void);
-                let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
-                let mut pt = POINT::default();
-                let _ = DragQueryPoint(hdrop, &mut pt);
-                let mut files = Vec::new();
-                for i in 0..count {
-                    let len = DragQueryFileW(hdrop, i, None);
-                    if len > 0 {
-                        let mut buf = vec![0u16; (len as usize) + 1];
-                        let copied = DragQueryFileW(hdrop, i, Some(&mut buf));
-                        if copied > 0 {
-                            let p = PathBuf::from(String::from_utf16_lossy(&buf[..copied as usize]));
-                            if p.is_file() {
-                                files.push(p);
-                            }
-                        }
-                    }
-                }
-                DragFinish(hdrop);
-
-                if !files.is_empty() {
-                    if !st.is_local_loopback {
-                        if let Some(mgr) = st.shared.lock().ok().and_then(|sg| sg.file_mgr.clone()) {
-                            if let Some((offer_id, entries)) =
-                                mgr.clipboard().register_local_file_offer(&files)
-                            {
-                                let (x_norm, y_norm) = st.map_point_norm(pt.x, pt.y);
-                                let drag_files = entries
-                                    .into_iter()
-                                    .map(|e| DragFileMeta {
-                                        id: e.id,
-                                        name: e.name,
-                                        size: e.size,
-                                        modified_unix: e.modified_unix,
-                                    })
-                                    .collect();
-                                let _ = st.to_net.send(ToNet::Ctrl(ClientMsg::DragInEnter {
-                                    offer_id,
-                                    files: drag_files,
-                                    x_norm,
-                                    y_norm,
-                                }));
-                                let _ = st.to_net.send(ToNet::Ctrl(ClientMsg::DragInDrop {
-                                    x_norm,
-                                    y_norm,
-                                }));
-                            }
-                        }
-                    } else if let Some(ftx) =
-                        st.shared.lock().ok().and_then(|sg| sg.client_file_tx.clone())
-                    {
-                        for path in files {
-                            let _ = ftx.send(crate::net_cfg::OutboundFileRequest {
-                                path,
-                                purpose: reach_files::FileTransferPurpose::WindowDrop,
-                            });
-                        }
-                    }
-                }
-                LRESULT(0)
-            }
             WM_CLOSE => {
+                st.ll_hook.uninstall();
+                st.pointer_lock.release();
                 st.release_held();
                 st.stop.store(true, Ordering::Relaxed);
                 st.closed.store(true, Ordering::Relaxed);
@@ -895,6 +1227,8 @@ extern "system" fn viewer_wnd_proc(
                 LRESULT(0)
             }
             WM_DESTROY => {
+                st.ll_hook.uninstall();
+                st.pointer_lock.release();
                 st.stop.store(true, Ordering::Relaxed);
                 st.closed.store(true, Ordering::Relaxed);
                 PostQuitMessage(0);
@@ -905,12 +1239,16 @@ extern "system" fn viewer_wnd_proc(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_viewer_client(
     ticket: ConnectionTicket,
     is_local_loopback: bool,
     prefs: PerHostSettings,
     mute_initial: bool,
     from_ui: mpsc::Receiver<ToNet>,
+    host_ev_tx: mpsc::Sender<HostEvent>,
+    drag_in_accepted: Arc<AtomicBool>,
+    session_conn: SessionConnSlot,
     dev_rx: mpsc::Receiver<Option<ID3D11Device>>,
     latest_frame: Arc<Mutex<Option<DecodedFrame>>>,
     hwnd_raw: Arc<AtomicUsize>,
@@ -953,6 +1291,9 @@ async fn run_viewer_client(
     };
 
     let conn = ep.connect(target, reach_proto::ALPN).await.context("connect to host")?;
+    if let Ok(mut g) = session_conn.lock() {
+        *g = Some((conn.clone(), tokio::runtime::Handle::current()));
+    }
     let initial_path = crate::net_cfg::describe_connection_path(&conn);
     if let Ok(mut g) = vs.lock() {
         g.connected = true;
@@ -962,6 +1303,9 @@ async fn run_viewer_client(
             ticket.host_name, initial_path.label
         );
         g.overlay_dirty = true;
+    }
+    if let Ok(mut g) = session_conn.lock() {
+        *g = None;
     }
     if let Ok(mut sg) = shared.lock() {
         sg.client_path = initial_path;
@@ -975,8 +1319,8 @@ async fn run_viewer_client(
             codecs,
             max_width: 7680,
             max_height: 4320,
-            cursor_forwarding: false,
-            relative_mouse: false,
+            cursor_forwarding: !is_local_loopback,
+            relative_mouse: !is_local_loopback,
         },
         display: DisplayRequest {
             width: 1280,
@@ -1020,7 +1364,10 @@ async fn run_viewer_client(
                 Some(egui_ctx.clone()),
                 !is_local_loopback,
             );
-            if let Ok(mut sg) = shared.lock() {
+            if let Ok(mut g) = session_conn.lock() {
+        *g = None;
+    }
+    if let Ok(mut sg) = shared.lock() {
                 sg.client_file_tx = Some(tx);
             }
             bridge
@@ -1041,6 +1388,11 @@ async fn run_viewer_client(
                         let _ = ctrl_tx_c.send(m);
                     }
                     Ok(ToNet::MouseAbs(m)) => {
+                        dgram.clear();
+                        m.encode(&mut dgram);
+                        let _ = conn_tx.send_datagram(Bytes::copy_from_slice(&dgram));
+                    }
+                    Ok(ToNet::MouseRel(m)) => {
                         dgram.clear();
                         m.encode(&mut dgram);
                         let _ = conn_tx.send_datagram(Bytes::copy_from_slice(&dgram));
@@ -1290,6 +1642,72 @@ async fn run_viewer_client(
                                 HostMsg::StreamStart { codec, width, height, .. } => {
                                     let _ = vcodec_tx.send((codec, width, height));
                                 }
+                                HostMsg::CursorShape { id, width, height, hotspot_x, hotspot_y, rgba } => {
+                                    let _ = host_ev_tx.send(HostEvent::CursorShape {
+                                        id,
+                                        width,
+                                        height,
+                                        hotspot_x,
+                                        hotspot_y,
+                                        rgba,
+                                    });
+                                    let raw = hwnd_raw.load(Ordering::Relaxed);
+                                    if raw != 0 {
+                                        unsafe {
+                                            let _ = PostMessageW(
+                                                Some(HWND(raw as *mut c_void)),
+                                                WM_APP_HOST_EVENT,
+                                                WPARAM(0),
+                                                LPARAM(0),
+                                            );
+                                        }
+                                    }
+                                }
+                                HostMsg::CursorSet { id } => {
+                                    let _ = host_ev_tx.send(HostEvent::CursorSet { id });
+                                    let raw = hwnd_raw.load(Ordering::Relaxed);
+                                    if raw != 0 {
+                                        unsafe {
+                                            let _ = PostMessageW(
+                                                Some(HWND(raw as *mut c_void)),
+                                                WM_APP_HOST_EVENT,
+                                                WPARAM(0),
+                                                LPARAM(0),
+                                            );
+                                        }
+                                    }
+                                }
+                                HostMsg::MouseMode(mode) => {
+                                    let _ = host_ev_tx.send(HostEvent::MouseMode(mode));
+                                    let raw = hwnd_raw.load(Ordering::Relaxed);
+                                    if raw != 0 {
+                                        unsafe {
+                                            let _ = PostMessageW(
+                                                Some(HWND(raw as *mut c_void)),
+                                                WM_APP_HOST_EVENT,
+                                                WPARAM(0),
+                                                LPARAM(0),
+                                            );
+                                        }
+                                    }
+                                }
+                                HostMsg::DragInState { accepted } => {
+                                    drag_in_accepted.store(accepted, Ordering::Relaxed);
+                                }
+                                HostMsg::DragOutOffer { offer_id, files } => {
+                                    let _ = host_ev_tx.send(HostEvent::DragOutOffer { offer_id, files });
+                                    let raw = hwnd_raw.load(Ordering::Relaxed);
+                                    if raw != 0 {
+                                        unsafe {
+                                            let _ = PostMessageW(
+                                                Some(HWND(raw as *mut c_void)),
+                                                WM_APP_HOST_EVENT,
+                                                WPARAM(0),
+                                                LPARAM(0),
+                                            );
+                                        }
+                                    }
+                                }
                                 HostMsg::ResizeFrozen(frozen) => {
                                     if let Ok(mut g) = vs.lock() {
                                         g.resize_frozen = frozen;
@@ -1318,7 +1736,10 @@ async fn run_viewer_client(
                                         g.stats_line = "Taken over by another device".into();
                                         g.overlay_dirty = true;
                                     }
-                                    if let Ok(mut sg) = shared.lock() {
+                                    if let Ok(mut g) = session_conn.lock() {
+        *g = None;
+    }
+    if let Ok(mut sg) = shared.lock() {
                                         sg.client_status_line =
                                             "Session taken over by another device".into();
                                     }
@@ -1327,7 +1748,10 @@ async fn run_viewer_client(
                                 }
                                 HostMsg::AuthRequired { host_name, pairing_open, message } => {
                                     tracing::info!("host requires pairing: {message}");
-                                    if let Ok(mut sg) = shared.lock() {
+                                    if let Ok(mut g) = session_conn.lock() {
+        *g = None;
+    }
+    if let Ok(mut sg) = shared.lock() {
                                         sg.auth_prompt = Some(crate::state::AuthPromptState {
                                             ticket: ticket_for_auth.clone(),
                                             host_name,
@@ -1347,7 +1771,10 @@ async fn run_viewer_client(
                                         g.stats_line = format!("Host error: {message}");
                                         g.overlay_dirty = true;
                                     }
-                                    if let Ok(mut sg) = shared.lock() {
+                                    if let Ok(mut g) = session_conn.lock() {
+        *g = None;
+    }
+    if let Ok(mut sg) = shared.lock() {
                                         sg.client_status_line = format!("Host error: {message}");
                                     }
                                     stop.store(true, Ordering::Relaxed);
@@ -1398,6 +1825,9 @@ async fn run_viewer_client(
     .await;
     if let Some(fb) = file_bridge {
         fb.stop();
+    }
+    if let Ok(mut g) = session_conn.lock() {
+        *g = None;
     }
     if let Ok(mut sg) = shared.lock() {
         sg.client_file_tx = None;

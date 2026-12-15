@@ -1,6 +1,8 @@
 pub mod amf;
 pub mod audio;
 pub mod capture;
+pub mod client_dnd;
+pub mod client_input;
 pub mod clip_files;
 pub mod d3d11_presenter;
 pub mod diag;
