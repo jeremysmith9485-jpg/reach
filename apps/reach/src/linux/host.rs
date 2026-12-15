@@ -1633,7 +1633,7 @@ mod tests {
                                         thumb_ly: gs.thumb_ly,
                                         thumb_rx: gs.thumb_rx,
                                         thumb_ry: gs.thumb_ry,
-                                    }).is_ok() {
+                                    }) {
                                         saw_gp_report = true;
                                     }
                                 }
