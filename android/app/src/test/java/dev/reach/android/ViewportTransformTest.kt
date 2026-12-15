@@ -1,0 +1,167 @@
+package dev.reach.android
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ViewportTransformTest {
+    @Test
+    fun aspectFitAtOneX_letterboxAndPillarbox() {
+        // 16:9 stream in 4:3 view -> letterboxed vertically
+        val letterbox = ViewportGeometry.computeVideoRect(
+            viewW = 1200f,
+            viewH = 900f,
+            streamW = 1920,
+            streamH = 1080,
+            transform = ViewportTransform(),
+        )
+        assertEquals(1200f, letterbox.width, 0.01f)
+        assertEquals(675f, letterbox.height, 0.01f)
+        assertEquals(0f, letterbox.left, 0.01f)
+        assertEquals(112.5f, letterbox.top, 0.01f)
+        assertEquals(0f, letterbox.maxPanX, 0.01f)
+        assertEquals(0f, letterbox.maxPanY, 0.01f)
+
+        // 4:3 stream in 16:9 view -> pillarboxed horizontally
+        val pillarbox = ViewportGeometry.computeVideoRect(
+            viewW = 1920f,
+            viewH = 1080f,
+            streamW = 1200,
+            streamH = 900,
+            transform = ViewportTransform(),
+        )
+        assertEquals(1440f, pillarbox.width, 0.01f)
+        assertEquals(1080f, pillarbox.height, 0.01f)
+        assertEquals(240f, pillarbox.left, 0.01f)
+        assertEquals(0f, pillarbox.top, 0.01f)
+    }
+
+    @Test
+    fun pinchZoomAnchorsPointUnderFocalPoint() {
+        val viewW = 1920f
+        val viewH = 1080f
+        val streamW = 1920
+        val streamH = 1080
+        val focalX = 1400f
+        val focalY = 300f
+
+        val before = ViewportTransform()
+        val (nxBefore, nyBefore) = ViewportGeometry.viewCoordsToNormalized(
+            px = focalX,
+            py = focalY,
+            viewW = viewW,
+            viewH = viewH,
+            streamW = streamW,
+            streamH = streamH,
+            transform = before,
+        )
+
+        val after = ViewportGeometry.applyPinchAndPan(
+            current = before,
+            viewW = viewW,
+            viewH = viewH,
+            streamW = streamW,
+            streamH = streamH,
+            oldFocalX = focalX,
+            oldFocalY = focalY,
+            newFocalX = focalX,
+            newFocalY = focalY,
+            scaleFactor = 2.0f,
+        )
+
+        assertEquals(2.0f, after.zoom, 0.001f)
+        assertTrue(after.isZoomed)
+
+        val (nxAfter, nyAfter) = ViewportGeometry.viewCoordsToNormalized(
+            px = focalX,
+            py = focalY,
+            viewW = viewW,
+            viewH = viewH,
+            streamW = streamW,
+            streamH = streamH,
+            transform = after,
+        )
+        assertEquals(nxBefore, nxAfter, 0.01f)
+        assertEquals(nyBefore, nyAfter, 0.01f)
+    }
+
+    @Test
+    fun panClampsWithinBoundsAtOneXAndZoomed() {
+        val atOneX = ViewportGeometry.clamp(
+            current = ViewportTransform(zoom = 1f, panX = 350f, panY = -200f),
+            viewW = 1600f,
+            viewH = 900f,
+            streamW = 1920,
+            streamH = 1080,
+        )
+        assertEquals(0f, atOneX.panX, 0.001f)
+        assertEquals(0f, atOneX.panY, 0.001f)
+
+        // 2.5x zoom on 1600x900 gives scaled size 4000x2250 -> maxPan = (1200, 675)
+        val zoomed = ViewportGeometry.panBy(
+            current = ViewportTransform(zoom = 2.5f, panX = 0f, panY = 0f),
+            viewW = 1600f,
+            viewH = 900f,
+            streamW = 1600,
+            streamH = 900,
+            dx = 5000f,
+            dy = -5000f,
+        )
+        assertEquals(1200f, zoomed.panX, 0.01f)
+        assertEquals(-675f, zoomed.panY, 0.01f)
+    }
+
+    @Test
+    fun viewCoordsToNormalizedTracksZoomAndPan() {
+        // 2.0x zoom on 1000x500, panned left by +200px (showing more of the left half)
+        val tf = ViewportTransform(zoom = 2.0f, panX = 200f, panY = 0f)
+        // Video rect: width=2000, height=1000, centerX=500+200=700 -> left=-300, right=1700
+        // Screen pixel x=500 -> (500 - (-300)) / 2000 = 800 / 2000 = 0.4
+        val (nx, ny) = ViewportGeometry.viewCoordsToNormalized(
+            px = 500f,
+            py = 250f,
+            viewW = 1000f,
+            viewH = 500f,
+            streamW = 1000,
+            streamH = 500,
+            transform = tf,
+        )
+        assertEquals(0.4f, nx, 0.001f)
+        assertEquals(0.5f, ny, 0.001f)
+    }
+
+    @Test
+    fun ensureCursorVisibleAutoPansWhenApproachingEdge() {
+        val tf = ViewportTransform(zoom = 2.0f, panX = 0f, panY = 0f)
+        // 1000x500 view, 2x zoom -> video rect [-500..1500] x [-250..750]
+        // cursorX = 0.90 -> pixel x = -500 + 0.9 * 2000 = 1300 (off-screen right!)
+        val adjusted = ViewportGeometry.ensureCursorVisible(
+            current = tf,
+            viewW = 1000f,
+            viewH = 500f,
+            streamW = 1000,
+            streamH = 500,
+            cursorX = 0.90f,
+            cursorY = 0.50f,
+            marginPx = 50f,
+        )
+        assertTrue("Expected panX to shift negative to reveal right edge", adjusted.panX < -200f)
+        val rect = ViewportGeometry.computeVideoRect(1000f, 500f, 1000, 500, adjusted)
+        val cursorScreenX = rect.left + 0.90f * rect.width
+        assertTrue("Cursor should now lie inside viewport", cursorScreenX <= 1000f - 49f)
+    }
+
+    @Test
+    fun snapIfNearResetSnapsSmallZoomToOneX() {
+        val snapped = ViewportGeometry.snapIfNearReset(ViewportTransform(zoom = 1.03f, panX = 12f, panY = -8f))
+        assertEquals(1f, snapped.zoom, 0.001f)
+        assertEquals(0f, snapped.panX, 0.001f)
+        assertEquals(0f, snapped.panY, 0.001f)
+        assertFalse(snapped.isZoomed)
+
+        val kept = ViewportGeometry.snapIfNearReset(ViewportTransform(zoom = 1.25f, panX = 12f, panY = -8f))
+        assertEquals(1.25f, kept.zoom, 0.001f)
+        assertTrue(kept.isZoomed)
+    }
+}

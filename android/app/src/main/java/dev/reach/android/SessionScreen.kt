@@ -13,13 +13,19 @@ import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.core.content.ContextCompat
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -31,23 +37,55 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AspectRatio
+import androidx.compose.material.icons.rounded.CallEnd
+import androidx.compose.material.icons.rounded.Cast
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DesktopWindows
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.FitScreen
+import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Keyboard
+import androidx.compose.material.icons.rounded.KeyboardHide
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.MicOff
+import androidx.compose.material.icons.rounded.Mouse
+import androidx.compose.material.icons.rounded.SaveAlt
+import androidx.compose.material.icons.rounded.SpaceBar
+import androidx.compose.material.icons.rounded.TouchApp
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.VolumeOff
+import androidx.compose.material.icons.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.ZoomIn
+import androidx.compose.material.icons.rounded.ZoomOut
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -62,21 +100,25 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.reach_android.CaptureSourcesSnapshot
-import uniffi.reach_android.ClipboardStatusInfo
 import uniffi.reach_android.FileTransferInfo
 import uniffi.reach_android.SessionSnapshot
 import uniffi.reach_android.buildDiagnosticReport
@@ -98,9 +140,9 @@ import uniffi.reach_android.selectCaptureWindow
 import uniffi.reach_android.sendClipboardImagePng
 import uniffi.reach_android.sendClipboardText
 import uniffi.reach_android.sendFileFromPath
-import uniffi.reach_android.sendSharedFileFromPath
 import uniffi.reach_android.sendKeyHid
 import uniffi.reach_android.sendReleaseAll
+import uniffi.reach_android.sendSharedFileFromPath
 import uniffi.reach_android.setAllowClipboardSync
 import uniffi.reach_android.setAllowIncomingFiles
 import uniffi.reach_android.setAudioMuted
@@ -118,27 +160,31 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
     else -> null
 }
 
-private data class QuickKeySpec(val label: String, val hidUsage: UInt)
+private data class QuickKeySpec(
+    val label: String,
+    val hidUsage: UInt,
+    val accessibleName: String = label,
+)
 
 private val MODIFIER_KEYS = listOf(
-    QuickKeySpec("Ctrl", 0xE0u),
-    QuickKeySpec("Alt", 0xE2u),
-    QuickKeySpec("Shift", 0xE1u),
-    QuickKeySpec("Win", 0xE3u),
+    QuickKeySpec("Ctrl", 0xE0u, "Control modifier"),
+    QuickKeySpec("Alt", 0xE2u, "Alt modifier"),
+    QuickKeySpec("Shift", 0xE1u, "Shift modifier"),
+    QuickKeySpec("Win", 0xE3u, "Windows key modifier"),
 )
 
 private val QUICK_KEYS = listOf(
-    QuickKeySpec("Esc", 0x29u),
-    QuickKeySpec("Tab", 0x2Bu),
-    QuickKeySpec("Del", 0x4Cu),
-    QuickKeySpec("↑", 0x52u),
-    QuickKeySpec("↓", 0x51u),
-    QuickKeySpec("←", 0x50u),
-    QuickKeySpec("→", 0x4Fu),
-    QuickKeySpec("Home", 0x4Au),
-    QuickKeySpec("End", 0x4Du),
-    QuickKeySpec("PgUp", 0x4Bu),
-    QuickKeySpec("PgDn", 0x4Eu),
+    QuickKeySpec("Esc", 0x29u, "Escape"),
+    QuickKeySpec("Tab", 0x2Bu, "Tab"),
+    QuickKeySpec("Del", 0x4Cu, "Delete"),
+    QuickKeySpec("↑", 0x52u, "Up arrow"),
+    QuickKeySpec("↓", 0x51u, "Down arrow"),
+    QuickKeySpec("←", 0x50u, "Left arrow"),
+    QuickKeySpec("→", 0x4Fu, "Right arrow"),
+    QuickKeySpec("Home", 0x4Au, "Home"),
+    QuickKeySpec("End", 0x4Du, "End"),
+    QuickKeySpec("PgUp", 0x4Bu, "Page Up"),
+    QuickKeySpec("PgDn", 0x4Eu, "Page Down"),
     QuickKeySpec("F1", 0x3Au),
     QuickKeySpec("F2", 0x3Bu),
     QuickKeySpec("F3", 0x3Cu),
@@ -154,6 +200,7 @@ private val QUICK_KEYS = listOf(
 )
 
 @Suppress("DEPRECATION")
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SessionScreen(
     ticketCode: String,
@@ -169,6 +216,7 @@ fun SessionScreen(
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
     val scope = rememberCoroutineScope()
+    val ext = ReachColors
 
     val densityDpi = context.resources.displayMetrics.densityDpi
     val refreshHz = remember(context) {
@@ -185,7 +233,10 @@ fun SessionScreen(
     var started by remember { mutableStateOf(false) }
     var startError by remember { mutableStateOf<String?>(null) }
 
-    var showHud by remember { mutableStateOf(true) }
+    val transformController = remember(ticketCode) { ViewportTransformController() }
+    var toolbarExpanded by remember { mutableStateOf(true) }
+    var showControlsSheet by remember { mutableStateOf(false) }
+    var showHud by remember { mutableStateOf(false) }
     var audioMuted by remember { mutableStateOf(false) }
     var micEnabled by remember(ticketCode) { mutableStateOf(false) }
     var touchMode by remember { mutableStateOf(TouchInputMode.TRACKPAD) }
@@ -364,7 +415,6 @@ fun SessionScreen(
         }
     }
 
-    // Start session once the viewport is measured; suppress host display resize while soft IME is open.
     LaunchedEffect(ticketCode, viewportW, viewportH, imeOpen) {
         if (viewportW <= 0 || viewportH <= 0) return@LaunchedEffect
         if (!started) {
@@ -384,7 +434,6 @@ fun SessionScreen(
             res.onSuccess { snapshot = it }
                 .onFailure { startError = it.message ?: it.toString() }
         } else if (!imeOpen) {
-            // Debounce rotation / split-screen / freeform window resize (300 ms).
             delay(300)
             withContext(Dispatchers.IO) {
                 requestDisplayResize(
@@ -452,7 +501,7 @@ fun SessionScreen(
         val sources = captureSources
         AlertDialog(
             onDismissRequest = { showDisplayDialog = false },
-            title = { Text("Monitor & Seamless App Window", fontWeight = FontWeight.Bold) },
+            title = { Text("Monitor & App Windows", fontWeight = FontWeight.Bold) },
             text = {
                 Column(
                     modifier = Modifier
@@ -473,20 +522,22 @@ fun SessionScreen(
                                 if (isActive) {
                                     Button(
                                         onClick = {
+                                            transformController.reset()
                                             scope.launch(Dispatchers.IO) { selectCaptureMonitor(m.id) }
                                             showDisplayDialog = false
                                         },
-                                        modifier = Modifier.fillMaxWidth(),
+                                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                                     ) {
                                         Text(label, fontSize = 12.sp)
                                     }
                                 } else {
                                     OutlinedButton(
                                         onClick = {
+                                            transformController.reset()
                                             scope.launch(Dispatchers.IO) { selectCaptureMonitor(m.id) }
                                             showDisplayDialog = false
                                         },
-                                        modifier = Modifier.fillMaxWidth(),
+                                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                                     ) {
                                         Text(label, fontSize = 12.sp)
                                     }
@@ -508,20 +559,22 @@ fun SessionScreen(
                                 if (isActive) {
                                     Button(
                                         onClick = {
+                                            transformController.reset()
                                             scope.launch(Dispatchers.IO) { selectCaptureWindow(w.hwnd) }
                                             showDisplayDialog = false
                                         },
-                                        modifier = Modifier.fillMaxWidth(),
+                                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                                     ) {
                                         Text(label, fontSize = 12.sp)
                                     }
                                 } else {
                                     OutlinedButton(
                                         onClick = {
+                                            transformController.reset()
                                             scope.launch(Dispatchers.IO) { selectCaptureWindow(w.hwnd) }
                                             showDisplayDialog = false
                                         },
-                                        modifier = Modifier.fillMaxWidth(),
+                                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                                     ) {
                                         Text(label, fontSize = 12.sp)
                                     }
@@ -539,148 +592,169 @@ fun SessionScreen(
                             captureSources = getCaptureSources()
                         }
                     },
+                    modifier = Modifier.heightIn(min = 44.dp),
                 ) {
                     Text("Refresh")
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showDisplayDialog = false }) {
+                TextButton(
+                    onClick = { showDisplayDialog = false },
+                    modifier = Modifier.heightIn(min = 44.dp),
+                ) {
                     Text("Close")
                 }
             },
         )
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black)
-            .systemBarsPadding()
-            .imePadding(),
-    ) {
-        // Slim top bar with session & input controls
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(Color(0xFF141923))
-                .padding(horizontal = 10.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                Text(
-                    text = snapshot?.hostName?.takeIf { it.isNotEmpty() } ?: hostName,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 14.sp,
-                    color = Color.White,
-                    maxLines = 1,
-                )
-                val badge = snapshot?.pathBadge ?: "CONNECTING"
-                val rtt = snapshot?.rttMs ?: 0.0
-                val status = startError ?: snapshot?.statusMessage ?: "Negotiating..."
-                Text(
-                    text = "[$badge %.1f ms] $status".format(rtt),
-                    style = MaterialTheme.typography.bodySmall,
-                    fontSize = 11.sp,
-                    maxLines = 1,
-                    color = if (badge == "DIRECT") Color(0xFF4CD97B) else Color(0xFFF2B238),
-                )
-            }
+    val snap = snapshot
+    val activeTransferCount = fileTransfers.count {
+        it.status == "hashing" || it.status == "in_progress" || it.status == "verifying"
+    }
+    val curZoom = transformController.transform.zoom
 
-            val btnPad = PaddingValues(horizontal = 9.dp, vertical = 4.dp)
-            Row(
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                verticalAlignment = Alignment.CenterVertically,
+    if (showControlsSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showControlsSheet = false },
+            sheetState = sheetState,
+            containerColor = MaterialTheme.colorScheme.surface,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                OutlinedButton(
-                    contentPadding = btnPad,
-                    onClick = {
-                        touchMode = if (touchMode == TouchInputMode.TRACKPAD) {
-                            TouchInputMode.DIRECT
-                        } else {
-                            TouchInputMode.TRACKPAD
-                        }
-                    },
-                ) {
-                    Text(if (touchMode == TouchInputMode.TRACKPAD) "Trackpad" else "Touch", fontSize = 12.sp)
-                }
-                OutlinedButton(
-                    contentPadding = btnPad,
-                    onClick = {
-                        val next = when (mousePolicy) {
-                            "auto" -> "force_absolute"
-                            "force_absolute" -> "force_relative"
-                            else -> "auto"
-                        }
-                        mousePolicy = next
-                        scope.launch(Dispatchers.IO) { setMouseModePolicy(next) }
-                    },
-                ) {
-                    val polLabel = when (mousePolicy) {
-                        "force_absolute" -> "Mouse:Abs"
-                        "force_relative" -> "Mouse:Rel"
-                        else -> "Mouse:Auto"
+                Text(
+                    "Session Controls",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+
+                // Accessible Zoom Controls (+ / - / Reset 1x)
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Viewport Zoom", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "%.1f×".format(curZoom),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontFamily = FontFamily.Monospace,
+                        )
                     }
-                    Text(polLabel, fontSize = 12.sp)
-                }
-                OutlinedButton(
-                    contentPadding = btnPad,
-                    onClick = {
-                        if (imeOpen) {
-                            kbOpenedManually = false
-                            kbOpenedByAuto = false
-                            inputViewRef?.hideSoftKeyboard()
-                        } else {
-                            kbOpenedManually = true
-                            kbOpenedByAuto = false
-                            inputViewRef?.showSoftKeyboard()
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = { transformController.zoomBy(1f / 1.35f) },
+                            enabled = curZoom > 1.01f,
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                        ) {
+                            Icon(Icons.Rounded.ZoomOut, contentDescription = "Zoom out", modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Out")
                         }
-                    },
-                ) {
-                    Text(if (imeOpen) "Hide KB" else "KB", fontSize = 12.sp)
-                }
-                OutlinedButton(
-                    contentPadding = btnPad,
-                    onClick = { showKeysBar = !showKeysBar },
-                ) {
-                    Text(if (showKeysBar) "Hide Keys" else "Keys", fontSize = 12.sp)
-                }
-                OutlinedButton(
-                    contentPadding = btnPad,
-                    onClick = { showHud = !showHud },
-                ) {
+                        OutlinedButton(
+                            onClick = { transformController.reset() },
+                            enabled = curZoom > 1.01f,
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                        ) {
+                            Icon(Icons.Rounded.FitScreen, contentDescription = "Reset zoom to 1x", modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("1.0×")
+                        }
+                        Button(
+                            onClick = { transformController.zoomBy(1.35f) },
+                            enabled = curZoom < ViewportTransform.MAX_ZOOM - 0.05f,
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                        ) {
+                            Icon(Icons.Rounded.ZoomIn, contentDescription = "Zoom in", modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("In")
+                        }
+                    }
                     Text(
-                        if (gamepadCount > 0) "Pad×$gamepadCount" else if (showHud) "Hide HUD" else "HUD",
-                        fontSize = 12.sp,
+                        "Gestures: Pinch in/out to zoom • 2-finger drag scrolls (or pans in Touch mode) • 3-finger drag pans while zoomed in Trackpad.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                val activeTransferCount = fileTransfers.count {
-                    it.status == "hashing" || it.status == "in_progress" || it.status == "verifying"
-                }
-                OutlinedButton(
-                    contentPadding = btnPad,
-                    onClick = { showFilesPanel = !showFilesPanel },
+
+                HorizontalDivider(color = ext.cardBorder)
+
+                Text("Touch Input Mode", style = MaterialTheme.typography.titleSmall)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Text(
-                        if (activeTransferCount > 0) "Files ($activeTransferCount)" else "Files",
-                        fontSize = 12.sp,
+                    FilterChip(
+                        selected = touchMode == TouchInputMode.TRACKPAD,
+                        onClick = { touchMode = TouchInputMode.TRACKPAD },
+                        leadingIcon = { Icon(Icons.Rounded.Mouse, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                        label = { Text("Trackpad") },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    )
+                    FilterChip(
+                        selected = touchMode == TouchInputMode.DIRECT,
+                        onClick = { touchMode = TouchInputMode.DIRECT },
+                        leadingIcon = { Icon(Icons.Rounded.TouchApp, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                        label = { Text("Direct Touch") },
+                        modifier = Modifier.heightIn(min = 48.dp),
                     )
                 }
-                OutlinedButton(
-                    contentPadding = btnPad,
-                    onClick = {
-                        val next = !audioMuted
+
+                Text("Hardware Mouse Policy", style = MaterialTheme.typography.titleSmall)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf(
+                        "auto" to "Auto",
+                        "force_absolute" to "Absolute",
+                        "force_relative" to "Relative (Gaming)",
+                    ).forEach { (pol, label) ->
+                        FilterChip(
+                            selected = mousePolicy == pol,
+                            onClick = {
+                                mousePolicy = pol
+                                scope.launch(Dispatchers.IO) { setMouseModePolicy(pol) }
+                            },
+                            label = { Text(label) },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        )
+                    }
+                }
+
+                HorizontalDivider(color = ext.cardBorder)
+
+                ReachToggleRow(
+                    title = "Performance Overlay (HUD)",
+                    subtitle = "Show FPS, RTT, decoder latency & zoom level",
+                    checked = showHud,
+                    onCheckedChange = { showHud = it },
+                )
+                ReachToggleRow(
+                    title = "Mute Host Audio",
+                    checked = audioMuted,
+                    onCheckedChange = { next ->
                         audioMuted = next
                         scope.launch(Dispatchers.IO) { setAudioMuted(next) }
                     },
-                ) {
-                    Text(if (audioMuted) "Unmute" else "Mute", fontSize = 12.sp)
-                }
-                OutlinedButton(
-                    contentPadding = btnPad,
-                    onClick = {
-                        if (micEnabled) {
+                )
+                ReachToggleRow(
+                    title = "Microphone Forwarding",
+                    subtitle = if (gamepadCount > 0) "$gamepadCount gamepad(s) active" else null,
+                    checked = micEnabled,
+                    onCheckedChange = { next ->
+                        if (!next) {
                             micEnabled = false
                             scope.launch(Dispatchers.IO) { setMicEnabled(false) }
                         } else {
@@ -696,60 +770,85 @@ fun SessionScreen(
                             }
                         }
                     },
+                )
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(
-                        if (micEnabled) "Mic ON" else "Mic",
-                        fontSize = 12.sp,
-                        color = if (micEnabled) Color(0xFF4CD97B) else Color.Unspecified,
-                    )
-                }
-                OutlinedButton(
-                    contentPadding = btnPad,
-                    onClick = { scope.launch(Dispatchers.IO) { forceDisplayResize() } },
-                ) {
-                    Text(if (snapshot?.resizeFrozen == true) "Unfreeze" else "Resize", fontSize = 12.sp)
-                }
-                OutlinedButton(
-                    contentPadding = btnPad,
-                    onClick = {
-                        showDisplayDialog = true
-                        scope.launch(Dispatchers.IO) {
-                            refreshCaptureSources()
-                            captureSources = getCaptureSources()
-                        }
-                    },
-                ) {
-                    Text("Display", fontSize = 12.sp)
-                }
-                OutlinedButton(
-                    contentPadding = btnPad,
-                    onClick = {
-                        scope.launch {
-                            val res = withContext(Dispatchers.IO) {
-                                LogExporter.exportReport(context, buildDiagnosticReport())
+                    OutlinedButton(
+                        onClick = {
+                            showControlsSheet = false
+                            scope.launch(Dispatchers.IO) { forceDisplayResize() }
+                        },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Icon(Icons.Rounded.AspectRatio, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (snap?.resizeFrozen == true) "Unfreeze Resize" else "Force Resize")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            showControlsSheet = false
+                            showDisplayDialog = true
+                            scope.launch(Dispatchers.IO) {
+                                refreshCaptureSources()
+                                captureSources = getCaptureSources()
                             }
-                            res.onSuccess { onExportFeedback("Exported to ${it.displayPath}") }
-                                .onFailure { onExportFeedback("Export failed: ${it.message}") }
-                        }
-                    },
-                ) {
-                    Text("Logs", fontSize = 12.sp)
+                        },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Icon(Icons.Rounded.DesktopWindows, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Displays & Apps")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch {
+                                val res = withContext(Dispatchers.IO) {
+                                    LogExporter.exportReport(context, buildDiagnosticReport())
+                                }
+                                res.onSuccess { onExportFeedback("Exported to ${it.displayPath}") }
+                                    .onFailure { onExportFeedback("Export failed: ${it.message}") }
+                            }
+                        },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Icon(Icons.Rounded.SaveAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Export Logs")
+                    }
+                    Button(
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError,
+                        ),
+                        onClick = {
+                            showControlsSheet = false
+                            releaseLatchedModifiers()
+                            stopSession()
+                            onDisconnect()
+                        },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Icon(Icons.Rounded.CallEnd, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Disconnect")
+                    }
                 }
-                Button(
-                    contentPadding = btnPad,
-                    onClick = {
-                        releaseLatchedModifiers()
-                        stopSession()
-                        onDisconnect()
-                    },
-                ) {
-                    Text("Disconnect", fontSize = 12.sp)
-                }
+                Spacer(Modifier.height(16.dp))
             }
         }
+    }
 
-        // Full-bleed hardware SurfaceView viewport + transparent input overlay + HUD + connecting state card
-        val snap = snapshot
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .systemBarsPadding()
+            .imePadding(),
+    ) {
+        // Full-bleed viewport: floating overlays live inside this Box so collapsing the toolbar never resizes the host display.
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -764,6 +863,7 @@ fun SessionScreen(
                 streamWidth = snap?.streamWidth?.toInt() ?: 0,
                 streamHeight = snap?.streamHeight?.toInt() ?: 0,
                 resizeFrozen = snap?.resizeFrozen ?: false,
+                transformController = transformController,
             )
 
             AndroidView(
@@ -771,6 +871,7 @@ fun SessionScreen(
                 factory = { ctx ->
                     ReachInputOverlayView(ctx).also { v ->
                         inputViewRef = v
+                        v.transformController = transformController
                         v.gamepadManager = gamepadManager
                         v.onPointerCaptureChangedCallback = { cap -> pointerCaptured = cap }
                         v.hasLatchedModifiers = { latchedMods.values.any { it } }
@@ -779,6 +880,7 @@ fun SessionScreen(
                 },
                 update = { v ->
                     inputViewRef = v
+                    v.transformController = transformController
                     v.gamepadManager = gamepadManager
                     v.touchMode = touchMode
                     v.hostMouseMode = snap?.hostMouseMode ?: "absolute"
@@ -792,33 +894,297 @@ fun SessionScreen(
                 },
             )
 
+            // Sleek Floating Translucent Top Toolbar (collapsible without resizing video surface)
+            androidx.compose.animation.AnimatedVisibility(
+                visible = toolbarExpanded,
+                enter = fadeIn() + slideInVertically { -it / 2 },
+                exit = fadeOut() + slideOutVertically { -it / 2 },
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = ext.glassSurface,
+                    border = BorderStroke(1.dp, ext.glassBorder),
+                    shadowElevation = 6.dp,
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val badge = snap?.pathBadge ?: "WAIT"
+                        val rtt = snap?.rttMs ?: 0.0
+                        val dotColor = if (badge == "DIRECT") ext.online else ext.warning
+                        Row(
+                            modifier = Modifier.weight(1f).padding(end = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(9.dp)
+                                    .background(dotColor, CircleShape),
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = snap?.hostName?.takeIf { it.isNotEmpty() } ?: hostName,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 13.sp,
+                                    color = ext.onGlass,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = "$badge %.1f ms".format(rtt) + if (transformController.transform.isZoomed) " • %.1f×".format(curZoom) else "",
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = dotColor,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            SessionToolbarIcon(
+                                icon = if (touchMode == TouchInputMode.TRACKPAD) Icons.Rounded.Mouse else Icons.Rounded.TouchApp,
+                                contentDesc = if (touchMode == TouchInputMode.TRACKPAD) "Switch to Direct Touch mode" else "Switch to Trackpad mode",
+                                tint = ext.onGlass,
+                                active = touchMode == TouchInputMode.DIRECT,
+                                onClick = {
+                                    touchMode = if (touchMode == TouchInputMode.TRACKPAD) TouchInputMode.DIRECT else TouchInputMode.TRACKPAD
+                                },
+                            )
+                            SessionToolbarIcon(
+                                icon = if (imeOpen) Icons.Rounded.KeyboardHide else Icons.Rounded.Keyboard,
+                                contentDesc = if (imeOpen) "Hide soft keyboard" else "Show soft keyboard",
+                                tint = ext.onGlass,
+                                active = imeOpen,
+                                onClick = {
+                                    if (imeOpen) {
+                                        kbOpenedManually = false
+                                        kbOpenedByAuto = false
+                                        inputViewRef?.hideSoftKeyboard()
+                                    } else {
+                                        kbOpenedManually = true
+                                        kbOpenedByAuto = false
+                                        inputViewRef?.showSoftKeyboard()
+                                    }
+                                },
+                            )
+                            SessionToolbarIcon(
+                                icon = Icons.Rounded.SpaceBar,
+                                contentDesc = if (showKeysBar) "Hide modifier keys bar" else "Show modifier keys bar",
+                                tint = ext.onGlass,
+                                active = showKeysBar,
+                                onClick = { showKeysBar = !showKeysBar },
+                            )
+                            SessionToolbarIcon(
+                                icon = Icons.Rounded.FolderOpen,
+                                contentDesc = if (activeTransferCount > 0) "File transfers ($activeTransferCount active)" else "File transfers and clipboard",
+                                tint = if (activeTransferCount > 0) ext.online else ext.onGlass,
+                                active = showFilesPanel,
+                                onClick = { showFilesPanel = !showFilesPanel },
+                            )
+                            SessionToolbarIcon(
+                                icon = if (audioMuted) Icons.Rounded.VolumeOff else Icons.Rounded.VolumeUp,
+                                contentDesc = if (audioMuted) "Unmute audio" else "Mute audio",
+                                tint = if (audioMuted) ext.warning else ext.onGlass,
+                                active = audioMuted,
+                                onClick = {
+                                    val next = !audioMuted
+                                    audioMuted = next
+                                    scope.launch(Dispatchers.IO) { setAudioMuted(next) }
+                                },
+                            )
+                            SessionToolbarIcon(
+                                icon = Icons.Rounded.Cast,
+                                contentDesc = "Select monitor or app window",
+                                tint = ext.onGlass,
+                                onClick = {
+                                    showDisplayDialog = true
+                                    scope.launch(Dispatchers.IO) {
+                                        refreshCaptureSources()
+                                        captureSources = getCaptureSources()
+                                    }
+                                },
+                            )
+                            SessionToolbarIcon(
+                                icon = if (micEnabled) Icons.Rounded.Mic else Icons.Rounded.MicOff,
+                                contentDesc = if (micEnabled) "Turn microphone off" else "Turn microphone on",
+                                tint = if (micEnabled) ext.online else ext.onGlassMuted,
+                                active = micEnabled,
+                                onClick = {
+                                    if (micEnabled) {
+                                        micEnabled = false
+                                        scope.launch(Dispatchers.IO) { setMicEnabled(false) }
+                                    } else {
+                                        val hasPerm = ContextCompat.checkSelfPermission(
+                                            context,
+                                            Manifest.permission.RECORD_AUDIO,
+                                        ) == PackageManager.PERMISSION_GRANTED
+                                        if (hasPerm) {
+                                            micEnabled = true
+                                            scope.launch(Dispatchers.IO) { setMicEnabled(true) }
+                                        } else {
+                                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                        }
+                                    }
+                                },
+                            )
+                            SessionToolbarIcon(
+                                icon = Icons.Rounded.Tune,
+                                contentDesc = "Open session controls and zoom tools",
+                                tint = ext.onGlass,
+                                onClick = { showControlsSheet = true },
+                            )
+                            SessionToolbarIcon(
+                                icon = Icons.Rounded.CallEnd,
+                                contentDesc = "Disconnect session",
+                                tint = MaterialTheme.colorScheme.error,
+                                onClick = {
+                                    releaseLatchedModifiers()
+                                    stopSession()
+                                    onDisconnect()
+                                },
+                            )
+                            SessionToolbarIcon(
+                                icon = Icons.Rounded.ExpandLess,
+                                contentDesc = "Minimize toolbar",
+                                tint = ext.onGlassMuted,
+                                onClick = { toolbarExpanded = false },
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Collapsed corner pill to restore toolbar smoothly
+            androidx.compose.animation.AnimatedVisibility(
+                visible = !toolbarExpanded,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(10.dp),
+            ) {
+                Surface(
+                    onClick = { toolbarExpanded = true },
+                    shape = RoundedCornerShape(999.dp),
+                    color = ext.glassSurface,
+                    border = BorderStroke(1.dp, ext.glassBorder),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .semantics { contentDescription = "Show session toolbar" },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        val badge = snap?.pathBadge ?: "WAIT"
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .background(if (badge == "DIRECT") ext.online else ext.warning, CircleShape),
+                        )
+                        Icon(
+                            Icons.Rounded.Tune,
+                            contentDescription = null,
+                            tint = ext.onGlass,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+            }
+
+            // Floating Zoom Reset Pill when zoomed in > 1.0x
+            androidx.compose.animation.AnimatedVisibility(
+                visible = transformController.transform.isZoomed,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(12.dp),
+            ) {
+                Surface(
+                    onClick = { transformController.reset() },
+                    shape = RoundedCornerShape(999.dp),
+                    color = ext.glassSurface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .semantics {
+                            contentDescription = "Zoomed to %.1f times. Double tap to reset to 1x.".format(curZoom)
+                        },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(
+                            Icons.Rounded.FitScreen,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = "%.1f× Reset".format(curZoom),
+                            color = ext.onGlass,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
+                }
+            }
+
             val showConnectingCard = snap == null ||
                 snap.state != "streaming" ||
                 !hasRenderedVideo
 
             if (showConnectingCard) {
                 Card(
-                    colors = CardDefaults.cardColors(containerColor = Color(0xE6141A24)),
-                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = ext.glassSurface),
+                    border = BorderStroke(1.dp, ext.glassBorder),
+                    shape = MaterialTheme.shapes.large,
                     modifier = Modifier
                         .align(Alignment.Center)
-                        .padding(20.dp)
+                        .padding(24.dp)
+                        .widthIn(max = 480.dp)
                         .fillMaxWidth(),
                 ) {
                     Column(
-                        modifier = Modifier.padding(18.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(20.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Text(
-                            text = if (snap?.state == "streaming") {
-                                "Waiting for first decoded keyframe..."
-                            } else {
-                                startError ?: snap?.statusMessage ?: "Connecting..."
-                            },
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(22.dp),
+                                strokeWidth = 2.5.dp,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            Text(
+                                text = if (snap?.state == "streaming") {
+                                    "Waiting for first decoded keyframe..."
+                                } else {
+                                    startError ?: snap?.statusMessage ?: "Connecting to $hostName..."
+                                },
+                                style = MaterialTheme.typography.titleMedium,
+                                color = ext.onGlass,
+                            )
+                        }
                         Text(
                             text = buildString {
                                 appendLine("State: ${snap?.state ?: "initializing"}")
@@ -835,20 +1201,19 @@ fun SessionScreen(
                             },
                             fontFamily = FontFamily.Monospace,
                             fontSize = 12.sp,
-                            lineHeight = 17.sp,
-                            color = Color(0xFFDDE5F2),
+                            lineHeight = 18.sp,
+                            color = ext.onGlassMuted,
                         )
 
                         if (snap?.state == "auth_required") {
-                            Spacer(Modifier.height(4.dp))
                             Button(
                                 onClick = {
                                     stopSession()
                                     onPairRequested(ticketCode)
                                 },
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                             ) {
-                                Text("Host Requires Pairing — Pair This Tablet")
+                                Text("Host Requires Pairing — Pair This Device")
                             }
                         }
                     }
@@ -857,14 +1222,15 @@ fun SessionScreen(
 
             if (showHud && snap != null) {
                 Surface(
-                    color = Color(0xB8090C11),
-                    shape = RoundedCornerShape(10.dp),
+                    color = ext.glassSurface,
+                    border = BorderStroke(1.dp, ext.glassBorder),
+                    shape = MaterialTheme.shapes.medium,
                     modifier = Modifier
                         .align(Alignment.TopStart)
-                        .padding(10.dp),
+                        .padding(start = 10.dp, top = if (toolbarExpanded) 74.dp else 10.dp),
                 ) {
                     Column(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
                         val decShort = snap.decoderName.ifEmpty { "pending" }
@@ -874,7 +1240,8 @@ fun SessionScreen(
                         Text(
                             text = buildString {
                                 val hdrBadge = if (snap.streamHdr) " HDR10" else if (snap.streamBitDepth >= 10u) " 10b" else ""
-                                appendLine("${snap.pathBadge} %.1f ms | ${snap.streamCodec} ${snap.streamWidth}x${snap.streamHeight}@${snap.streamRefreshHz}Hz$hdrBadge".format(snap.rttMs))
+                                val zoomTag = if (transformController.transform.isZoomed) " | %.1f×".format(curZoom) else ""
+                                appendLine("${snap.pathBadge} %.1f ms | ${snap.streamCodec} ${snap.streamWidth}x${snap.streamHeight}@${snap.streamRefreshHz}Hz$hdrBadge$zoomTag".format(snap.rttMs))
                                 if (snap.activeTargetLabel.isNotEmpty()) {
                                     appendLine("Target: ${snap.activeTargetLabel}")
                                 }
@@ -895,7 +1262,7 @@ fun SessionScreen(
                             fontFamily = FontFamily.Monospace,
                             fontSize = 11.sp,
                             lineHeight = 15.sp,
-                            color = Color(0xFFE7EFFA),
+                            color = ext.onGlass,
                         )
                     }
                 }
@@ -903,17 +1270,18 @@ fun SessionScreen(
 
             if (showFilesPanel) {
                 Card(
-                    colors = CardDefaults.cardColors(containerColor = Color(0xEC141A24)),
-                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(ext.cardBorderWidth, ext.cardBorder),
+                    shape = MaterialTheme.shapes.large,
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(10.dp)
-                        .widthIn(max = 420.dp)
-                        .fillMaxWidth(0.88f),
+                        .padding(start = 10.dp, end = 10.dp, top = if (toolbarExpanded) 74.dp else 10.dp)
+                        .widthIn(max = 430.dp)
+                        .fillMaxWidth(0.92f),
                 ) {
                     Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -921,105 +1289,68 @@ fun SessionScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
-                                "File Transfers",
-                                fontWeight = FontWeight.Bold,
-                                color = Color.White,
-                                fontSize = 15.sp,
+                                "Files & Clipboard",
+                                style = MaterialTheme.typography.titleMedium,
                             )
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Button(
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                                     onClick = { pickFileLauncher.launch(arrayOf("*/*")) },
+                                    modifier = Modifier.heightIn(min = 44.dp),
                                 ) {
-                                    Text("Send Files", fontSize = 12.sp)
+                                    Text("Send", fontSize = 12.sp)
                                 }
                                 OutlinedButton(
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                                     onClick = { scope.launch(Dispatchers.IO) { clearFinishedFileTransfers() } },
+                                    modifier = Modifier.heightIn(min = 44.dp),
                                 ) {
                                     Text("Clear", fontSize = 12.sp)
                                 }
-                                OutlinedButton(
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                IconButton(
                                     onClick = { showFilesPanel = false },
+                                    modifier = Modifier.size(44.dp),
                                 ) {
-                                    Text("Close", fontSize = 12.sp)
+                                    Icon(Icons.Rounded.Close, contentDescription = "Close files panel")
                                 }
                             }
                         }
 
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text("Allow incoming files", color = Color(0xFFDDE5F2), fontSize = 12.sp)
-                            Switch(
-                                checked = allowIncomingFiles,
-                                onCheckedChange = { allow ->
-                                    allowIncomingFiles = allow
-                                    scope.launch(Dispatchers.IO) { setAllowIncomingFiles(allow) }
-                                },
-                            )
-                        }
+                        ReachToggleRow(
+                            title = "Allow incoming files",
+                            checked = allowIncomingFiles,
+                            onCheckedChange = { allow ->
+                                allowIncomingFiles = allow
+                                scope.launch(Dispatchers.IO) { setAllowIncomingFiles(allow) }
+                            },
+                        )
 
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(modifier = Modifier.weight(1f).padding(end = 6.dp)) {
-                                Text("Clipboard sync (Text & Image)", color = Color(0xFFDDE5F2), fontSize = 12.sp)
-                                val clipSummary = clipboardStatus.lastSummary.ifEmpty { "Ready" }
-                                val dirPrefix = when (clipboardStatus.lastDirection) {
-                                    "send" -> "↑ "
-                                    "receive" -> "↓ "
-                                    else -> ""
-                                }
-                                Text(
-                                    text = "$dirPrefix$clipSummary",
-                                    color = Color(0xFFA0AEC0),
-                                    fontSize = 10.sp,
-                                    maxLines = 1,
-                                )
-                            }
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
+                        val clipSummary = clipboardStatus.lastSummary.ifEmpty { "Ready" }
+                        val dirPrefix = when (clipboardStatus.lastDirection) {
+                            "send" -> "↑ "
+                            "receive" -> "↓ "
+                            else -> ""
+                        }
+                        ReachToggleRow(
+                            title = "Clipboard sync (Text & Image)",
+                            subtitle = "$dirPrefix$clipSummary",
+                            checked = allowClipboardSync,
+                            onCheckedChange = { allow ->
+                                allowClipboardSync = allow
+                                scope.launch(Dispatchers.IO) { setAllowClipboardSync(allow) }
+                            },
+                        )
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                enabled = allowClipboardSync,
+                                onClick = { pushLocalClipboard(true) },
+                                modifier = Modifier.heightIn(min = 44.dp),
                             ) {
-                                OutlinedButton(
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                    enabled = allowClipboardSync,
-                                    onClick = { pushLocalClipboard(true) },
-                                ) {
-                                    Text("Push Clip", fontSize = 11.sp)
-                                }
-                                Switch(
-                                    checked = allowClipboardSync,
-                                    onCheckedChange = { allow ->
-                                        allowClipboardSync = allow
-                                        scope.launch(Dispatchers.IO) { setAllowClipboardSync(allow) }
-                                    },
-                                )
+                                Text("Push Clipboard", fontSize = 12.sp)
                             }
-                        }
-
-                        if (clipboardStatus.remoteFileCount > 0u) {
-                            val filePreview = clipboardStatus.remoteFileNames.take(3).joinToString(", ")
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    text = "Remote clipboard: $filePreview",
-                                    color = Color(0xFF7CC8FF),
-                                    fontSize = 11.sp,
-                                    maxLines = 1,
-                                    modifier = Modifier.weight(1f).padding(end = 6.dp),
-                                )
+                            if (clipboardStatus.remoteFileCount > 0u) {
                                 Button(
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                                     onClick = {
                                         scope.launch {
                                             val res = withContext(Dispatchers.IO) {
@@ -1034,8 +1365,9 @@ fun SessionScreen(
                                             }
                                         }
                                     },
+                                    modifier = Modifier.heightIn(min = 44.dp),
                                 ) {
-                                    Text("Pull Files (${clipboardStatus.remoteFileCount})", fontSize = 11.sp)
+                                    Text("Pull Files (${clipboardStatus.remoteFileCount})", fontSize = 12.sp)
                                 }
                             }
                         }
@@ -1043,21 +1375,22 @@ fun SessionScreen(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(max = 260.dp)
+                                .heightIn(max = 240.dp)
                                 .verticalScroll(rememberScrollState()),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             if (fileTransfers.isEmpty()) {
                                 Text(
-                                    "No transfers yet. Tap 'Send File' or send from the host.",
-                                    color = Color(0xFFA0AEC0),
-                                    fontSize = 12.sp,
+                                    "No transfers yet. Tap 'Send' or push files from the host.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             } else {
                                 for (t in fileTransfers) {
                                     Surface(
-                                        color = Color(0xFF1E2634),
-                                        shape = RoundedCornerShape(8.dp),
+                                        color = ext.subtleSurface,
+                                        border = BorderStroke(1.dp, ext.cardBorder),
+                                        shape = MaterialTheme.shapes.small,
                                         modifier = Modifier.fillMaxWidth(),
                                     ) {
                                         Column(
@@ -1072,19 +1405,20 @@ fun SessionScreen(
                                             ) {
                                                 Text(
                                                     text = "$dirTag ${t.fileName}",
-                                                    color = Color.White,
                                                     fontWeight = FontWeight.SemiBold,
                                                     fontSize = 12.sp,
                                                     maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
                                                     modifier = Modifier.weight(1f),
                                                 )
                                                 Text(
                                                     text = t.status.uppercase(),
                                                     fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Bold,
                                                     color = when (t.status) {
-                                                        "completed" -> Color(0xFF4CD97B)
-                                                        "failed", "cancelled" -> Color(0xFFFF7A7A)
-                                                        else -> Color(0xFF7CC8FF)
+                                                        "completed" -> ext.online
+                                                        "failed", "cancelled" -> MaterialTheme.colorScheme.error
+                                                        else -> MaterialTheme.colorScheme.primary
                                                     },
                                                 )
                                             }
@@ -1106,22 +1440,21 @@ fun SessionScreen(
                                                 text = "${formatByteCount(t.transferredBytes)} / ${formatByteCount(t.totalBytes)} · ${formatSpeedCount(t.speedBps)}$resumeTag",
                                                 fontFamily = FontFamily.Monospace,
                                                 fontSize = 10.sp,
-                                                color = Color(0xFFC8D4E6),
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             )
                                             if (t.error.isNotEmpty()) {
-                                                Text(t.error, color = Color(0xFFFF7A7A), fontSize = 11.sp)
+                                                Text(t.error, color = MaterialTheme.colorScheme.error, fontSize = 11.sp)
                                             }
                                             val active = t.status == "hashing" || t.status == "in_progress" || t.status == "verifying"
                                             if (active) {
                                                 OutlinedButton(
-                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                                                     onClick = { scope.launch(Dispatchers.IO) { cancelFileTransfer(t.transferId) } },
+                                                    modifier = Modifier.heightIn(min = 40.dp),
                                                 ) {
                                                     Text("Cancel", fontSize = 11.sp)
                                                 }
                                             } else if (t.status == "completed" && t.savedPath.isNotEmpty()) {
                                                 OutlinedButton(
-                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                                                     onClick = {
                                                         scope.launch {
                                                             val res = withContext(Dispatchers.IO) {
@@ -1135,6 +1468,7 @@ fun SessionScreen(
                                                                 .onFailure { onExportFeedback("Save failed: ${it.message}") }
                                                         }
                                                     },
+                                                    modifier = Modifier.heightIn(min = 40.dp),
                                                 ) {
                                                     Text("Save to Downloads", fontSize = 11.sp)
                                                 }
@@ -1149,80 +1483,89 @@ fun SessionScreen(
             }
         }
 
-        // Docked Modifier & Quick-Keys Bar (shown automatically with soft keyboard or toggled by "Keys")
+        // Docked Modifier & Quick-Keys Bar (shown automatically with soft keyboard or toggled via Controls)
         if (showKeysBar || imeOpen) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(Color(0xFF141923))
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, ext.cardBorder),
             ) {
-                KeyChip(
-                    label = if (imeOpen) "Hide KB" else "Soft KB",
-                    active = imeOpen,
-                    onClick = {
-                        if (imeOpen) {
-                            kbOpenedManually = false
-                            kbOpenedByAuto = false
-                            inputViewRef?.hideSoftKeyboard()
-                        } else {
-                            kbOpenedManually = true
-                            kbOpenedByAuto = false
-                            inputViewRef?.showSoftKeyboard()
-                        }
-                    },
-                )
-
-                for (modKey in MODIFIER_KEYS) {
-                    val active = latchedMods[modKey.hidUsage] == true
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     KeyChip(
-                        label = modKey.label,
-                        active = active,
+                        label = if (imeOpen) "Hide KB" else "Soft KB",
+                        accessibleName = if (imeOpen) "Hide soft keyboard" else "Show soft keyboard",
+                        active = imeOpen,
                         onClick = {
-                            val next = !active
-                            latchedMods[modKey.hidUsage] = next
-                            sendKeyHid(modKey.hidUsage, next)
+                            if (imeOpen) {
+                                kbOpenedManually = false
+                                kbOpenedByAuto = false
+                                inputViewRef?.hideSoftKeyboard()
+                            } else {
+                                kbOpenedManually = true
+                                kbOpenedByAuto = false
+                                inputViewRef?.showSoftKeyboard()
+                            }
                         },
                     )
-                }
 
-                KeyChip(
-                    label = "Alt+Tab",
-                    active = false,
-                    onClick = {
-                        sendKeyHid(0xE2u, true)
-                        sendKeyHid(0x2Bu, true)
-                        sendKeyHid(0x2Bu, false)
-                        sendKeyHid(0xE2u, false)
-                        releaseLatchedModifiers()
-                    },
-                )
+                    for (modKey in MODIFIER_KEYS) {
+                        val active = latchedMods[modKey.hidUsage] == true
+                        KeyChip(
+                            label = modKey.label,
+                            accessibleName = modKey.accessibleName,
+                            active = active,
+                            onClick = {
+                                val next = !active
+                                latchedMods[modKey.hidUsage] = next
+                                sendKeyHid(modKey.hidUsage, next)
+                            },
+                        )
+                    }
 
-                KeyChip(
-                    label = "Win+D",
-                    active = false,
-                    onClick = {
-                        sendKeyHid(0xE3u, true)
-                        sendKeyHid(0x07u, true)
-                        sendKeyHid(0x07u, false)
-                        sendKeyHid(0xE3u, false)
-                        releaseLatchedModifiers()
-                    },
-                )
-
-                for (qk in QUICK_KEYS) {
                     KeyChip(
-                        label = qk.label,
+                        label = "Alt+Tab",
+                        accessibleName = "Switch window Alt Tab",
                         active = false,
                         onClick = {
-                            sendKeyHid(qk.hidUsage, true)
-                            sendKeyHid(qk.hidUsage, false)
+                            sendKeyHid(0xE2u, true)
+                            sendKeyHid(0x2Bu, true)
+                            sendKeyHid(0x2Bu, false)
+                            sendKeyHid(0xE2u, false)
                             releaseLatchedModifiers()
                         },
                     )
+
+                    KeyChip(
+                        label = "Win+D",
+                        accessibleName = "Show desktop Windows D",
+                        active = false,
+                        onClick = {
+                            sendKeyHid(0xE3u, true)
+                            sendKeyHid(0x07u, true)
+                            sendKeyHid(0x07u, false)
+                            sendKeyHid(0xE3u, false)
+                            releaseLatchedModifiers()
+                        },
+                    )
+
+                    for (qk in QUICK_KEYS) {
+                        KeyChip(
+                            label = qk.label,
+                            accessibleName = qk.accessibleName,
+                            active = false,
+                            onClick = {
+                                sendKeyHid(qk.hidUsage, true)
+                                sendKeyHid(qk.hidUsage, false)
+                                releaseLatchedModifiers()
+                            },
+                        )
+                    }
                 }
             }
         }
@@ -1230,27 +1573,61 @@ fun SessionScreen(
 }
 
 @Composable
-private fun KeyChip(
-    label: String,
-    active: Boolean,
+private fun SessionToolbarIcon(
+    icon: ImageVector,
+    contentDesc: String,
+    tint: Color,
+    active: Boolean = false,
     onClick: () -> Unit,
 ) {
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(6.dp),
-        color = if (active) MaterialTheme.colorScheme.primary else Color(0xFF212A39),
+        shape = RoundedCornerShape(10.dp),
+        color = if (active) MaterialTheme.colorScheme.primary.copy(alpha = 0.24f) else Color.Transparent,
+        modifier = Modifier
+            .size(44.dp)
+            .semantics { contentDescription = contentDesc },
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = if (active) MaterialTheme.colorScheme.primary else tint,
+                modifier = Modifier.size(20.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun KeyChip(
+    label: String,
+    accessibleName: String,
+    active: Boolean,
+    onClick: () -> Unit,
+) {
+    val ext = ReachColors
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(10.dp),
+        color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
         border = BorderStroke(
             width = 1.dp,
-            color = if (active) MaterialTheme.colorScheme.primary else Color(0xFF39465D),
+            color = if (active) MaterialTheme.colorScheme.primary else ext.cardBorder,
         ),
+        modifier = Modifier
+            .heightIn(min = 44.dp)
+            .semantics { contentDescription = accessibleName },
     ) {
-        Text(
-            text = label,
-            color = Color.White,
-            fontSize = 12.sp,
-            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-        )
+        Box(contentAlignment = Alignment.Center) {
+            Text(
+                text = label,
+                color = if (active) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                fontSize = 12.sp,
+                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            )
+        }
     }
 }
 

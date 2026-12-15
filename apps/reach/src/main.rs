@@ -8,6 +8,7 @@ mod linux;
 mod net_cfg;
 mod pairing;
 mod state;
+mod theme;
 mod ui;
 mod update;
 #[cfg(windows)]
@@ -136,8 +137,8 @@ fn main() -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(title.clone())
-            .with_inner_size([860.0, 640.0])
-            .with_min_inner_size([620.0, 460.0])
+            .with_inner_size([960.0, 700.0])
+            .with_min_inner_size([680.0, 500.0])
             .with_icon(app_icon()),
         ..Default::default()
     };
@@ -145,7 +146,10 @@ fn main() -> anyhow::Result<()> {
     eframe::run_native(
         &title,
         options,
-        Box::new(move |_cc| Ok(Box::new(ui::ReachApp::new(shared)))),
+        Box::new(move |cc| {
+            theme::apply_theme(&cc.egui_ctx, theme::ThemeMode::Dark, 1.0);
+            Ok(Box::new(ui::ReachApp::new(shared)))
+        }),
     )
     .map_err(|e| anyhow::anyhow!("eframe failed: {e}"))
 }

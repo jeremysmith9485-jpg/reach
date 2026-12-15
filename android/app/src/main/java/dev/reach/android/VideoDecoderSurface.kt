@@ -1,5 +1,6 @@
 package dev.reach.android
 
+import android.graphics.SurfaceTexture
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
@@ -7,19 +8,14 @@ import android.media.MediaFormat
 import android.os.Build
 import android.os.Process
 import android.view.Surface
-import android.view.SurfaceHolder
-import android.view.SurfaceView
+import android.view.TextureView
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.viewinterop.AndroidView
@@ -36,83 +32,84 @@ fun VideoDecoderSurface(
     streamWidth: Int,
     streamHeight: Int,
     resizeFrozen: Boolean,
+    transformController: ViewportTransformController,
 ) {
     val curW by rememberUpdatedState(streamWidth)
     val curH by rememberUpdatedState(streamHeight)
+    val _resizeFrozen = resizeFrozen
 
-    BoxWithConstraints(
-        modifier = modifier.background(Color.Black),
-        contentAlignment = Alignment.Center,
-    ) {
-        val childModifier = if (
-            curW > 0 &&
-            curH > 0 &&
-            maxWidth.value > 0f &&
-            maxHeight.value > 0f
-        ) {
-            val containerRatio = maxWidth.value / maxHeight.value
-            val videoRatio = curW.toFloat() / curH.toFloat()
-            if (videoRatio > containerRatio) {
-                Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(videoRatio)
-            } else {
-                Modifier
-                    .fillMaxHeight()
-                    .aspectRatio(videoRatio)
-            }
-        } else {
-            Modifier.fillMaxSize()
-        }
-
+    Box(modifier = modifier.background(Color.Black)) {
         AndroidView(
-            modifier = childModifier,
+            modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
-                SurfaceView(ctx).apply {
-                    val controller = SurfaceDecoderController()
+                TextureView(ctx).apply {
+                    isOpaque = false
+                    val controller = TextureDecoderController(transformController)
                     tag = controller
-                    holder.addCallback(controller)
+                    surfaceTextureListener = controller
+                    transformController.attachTextureView(this)
                 }
             },
+            update = { view ->
+                transformController.attachTextureView(view)
+                transformController.updateStreamSize(curW, curH)
+            },
             onRelease = { view ->
-                (view.tag as? SurfaceDecoderController)?.stopAndRelease()
+                transformController.attachTextureView(null)
+                (view.tag as? TextureDecoderController)?.stopAndRelease()
             },
         )
     }
 
     DisposableEffect(Unit) {
         onDispose {
+            transformController.attachTextureView(null)
             reportDecodeStats(0u, 0.0, 0.0, "")
         }
     }
 }
 
-private class SurfaceDecoderController : SurfaceHolder.Callback {
+private class TextureDecoderController(
+    private val transformController: ViewportTransformController,
+) : TextureView.SurfaceTextureListener {
     private val lock = Any()
     private var decoder: LowLatencyVideoDecoder? = null
+    private var outputSurface: Surface? = null
 
-    override fun surfaceCreated(holder: SurfaceHolder) {
+    override fun onSurfaceTextureAvailable(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
+        transformController.updateViewSize(width, height)
         synchronized(lock) {
             decoder?.stop()
-            decoder = LowLatencyVideoDecoder(holder.surface).also { it.start() }
+            outputSurface?.release()
+            val surface = Surface(surfaceTexture)
+            outputSurface = surface
+            decoder = LowLatencyVideoDecoder(surface).also { it.start() }
         }
     }
 
-    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        // MediaCodec auto-scales onto the SurfaceView native window geometry.
+    override fun onSurfaceTextureSizeChanged(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
+        transformController.updateViewSize(width, height)
     }
 
-    override fun surfaceDestroyed(holder: SurfaceHolder) {
+    override fun onSurfaceTextureDestroyed(surfaceTexture: SurfaceTexture): Boolean {
         stopAndRelease()
+        return true
     }
+
+    override fun onSurfaceTextureUpdated(surfaceTexture: SurfaceTexture) = Unit
 
     fun stopAndRelease() {
-        val d = synchronized(lock) {
-            val existing = decoder
+        val d: LowLatencyVideoDecoder?
+        val s: Surface?
+        synchronized(lock) {
+            d = decoder
             decoder = null
-            existing
+            s = outputSurface
+            outputSurface = null
         }
+        // Always stop the MediaCodec worker thread before releasing the backing Surface.
         d?.stop()
+        s?.release()
     }
 }
 

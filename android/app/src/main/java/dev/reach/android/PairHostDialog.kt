@@ -2,10 +2,20 @@ package dev.reach.android
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -19,7 +29,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
@@ -30,6 +39,7 @@ import uniffi.reach_android.pairWithHost
 import uniffi.reach_android.parseTicketCode
 import uniffi.reach_android.saveHostFromTicket
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PairHostDialog(
     initialCode: String,
@@ -39,6 +49,7 @@ fun PairHostDialog(
     onDismiss: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val ext = ReachColors
     var code by remember(initialCode) { mutableStateOf(initialCode) }
     var pin by remember(initialCode) { mutableStateOf("") }
     var hostSummary by remember { mutableStateOf<String?>(null) }
@@ -67,14 +78,24 @@ fun PairHostDialog(
         onDismissRequest = { if (!busy) onDismiss() },
         title = { Text("Pair or Add Host", fontWeight = FontWeight.Bold) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     OutlinedButton(
                         enabled = !busy,
                         onClick = onOpenQr,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.heightIn(min = 48.dp),
                     ) {
-                        Text("Scan QR Code")
+                        Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Scan QR")
                     }
                     OutlinedButton(
                         enabled = !busy && code.isNotBlank(),
@@ -91,6 +112,7 @@ fun PairHostDialog(
                                 }
                             }
                         },
+                        modifier = Modifier.heightIn(min = 48.dp),
                     ) {
                         Text("Save Only")
                     }
@@ -108,7 +130,7 @@ fun PairHostDialog(
                     Text(
                         "Host: $it",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.secondary,
+                        color = ext.online,
                     )
                 }
 
@@ -123,7 +145,7 @@ fun PairHostDialog(
                 feedback?.let { (ok, msg) ->
                     Text(
                         msg,
-                        color = if (ok) Color(0xFF4CD97B) else Color(0xFFFF7A7A),
+                        color = if (ok) ext.online else MaterialTheme.colorScheme.error,
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
@@ -151,12 +173,17 @@ fun PairHostDialog(
                         }
                     }
                 },
+                modifier = Modifier.heightIn(min = 44.dp),
             ) {
                 Text(if (busy) "Pairing..." else "Pair Now")
             }
         },
         dismissButton = {
-            TextButton(enabled = !busy, onClick = onDismiss) {
+            TextButton(
+                enabled = !busy,
+                onClick = onDismiss,
+                modifier = Modifier.heightIn(min = 44.dp),
+            ) {
                 Text("Close")
             }
         },

@@ -4348,7 +4348,7 @@ checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 
 [[package]]
 name = "reach"
-version = "0.10.3"
+version = "0.10.4"
 dependencies = [
  "anyhow",
  "arboard",
@@ -4387,11 +4387,11 @@ dependencies = [
 
 [[package]]
 name = "reach-amf-sys"
-version = "0.10.3"
+version = "0.10.4"
 
 [[package]]
 name = "reach-android"
-version = "0.10.3"
+version = "0.10.4"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4409,7 +4409,7 @@ dependencies = [
 
 [[package]]
 name = "reach-files"
-version = "0.10.3"
+version = "0.10.4"
 dependencies = [
  "anyhow",
  "blake3",
@@ -4425,11 +4425,11 @@ dependencies = [
 
 [[package]]
 name = "reach-input"
-version = "0.10.3"
+version = "0.10.4"
 
 [[package]]
 name = "reach-log"
-version = "0.10.3"
+version = "0.10.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4439,7 +4439,7 @@ dependencies = [
 
 [[package]]
 name = "reach-media"
-version = "0.10.3"
+version = "0.10.4"
 dependencies = [
  "anyhow",
  "libloading 0.9.1",
@@ -4456,7 +4456,7 @@ dependencies = [
 
 [[package]]
 name = "reach-net"
-version = "0.10.3"
+version = "0.10.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4473,11 +4473,11 @@ dependencies = [
 
 [[package]]
 name = "reach-nvdec-sys"
-version = "0.10.3"
+version = "0.10.4"
 
 [[package]]
 name = "reach-proto"
-version = "0.10.3"
+version = "0.10.4"
 dependencies = [
  "postcard",
  "serde",
@@ -5197,7 +5197,7 @@ dependencies = [
 
 [[package]]
 name = "spike-capture-encode"
-version = "0.10.3"
+version = "0.10.4"
 dependencies = [
  "anyhow",
  "clap",
@@ -5208,7 +5208,7 @@ dependencies = [
 
 [[package]]
 name = "spike-iroh"
-version = "0.10.3"
+version = "0.10.4"
 dependencies = [
  "anyhow",
  "bytes",
@@ -5223,7 +5223,7 @@ dependencies = [
 
 [[package]]
 name = "spike-vdd"
-version = "0.10.3"
+version = "0.10.4"
 dependencies = [
  "anyhow",
  "clap",
@@ -5232,7 +5232,7 @@ dependencies = [
 
 [[package]]
 name = "spike-wayland-input"
-version = "0.10.3"
+version = "0.10.4"
 dependencies = [
  "anyhow",
  "smithay-client-toolkit 0.21.1",

@@ -10,16 +10,18 @@ import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -106,7 +108,10 @@ fun QrScannerDialog(
                             color = Color(0xFFA9B4C7),
                         )
                     }
-                    OutlinedButton(onClick = onDismiss) {
+                    OutlinedButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
                         Text("Cancel")
                     }
                 }
@@ -122,6 +127,13 @@ fun QrScannerDialog(
                             onCode = onScanned,
                             onError = { cameraError = it },
                         )
+                        // Sleek aiming reticle overlay
+                        Surface(
+                            modifier = Modifier.size(240.dp),
+                            shape = RoundedCornerShape(24.dp),
+                            color = Color.Transparent,
+                            border = BorderStroke(3.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.85f)),
+                        ) {}
                     } else {
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,

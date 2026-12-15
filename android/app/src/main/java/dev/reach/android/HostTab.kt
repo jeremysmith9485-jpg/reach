@@ -11,28 +11,42 @@ import android.media.projection.MediaProjectionManager
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AccessibilityNew
+import androidx.compose.material.icons.rounded.CastConnected
+import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
-import androidx.compose.material3.Switch
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -48,6 +62,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -83,12 +99,14 @@ import uniffi.reach_android.setDiagnosticSection
 import uniffi.reach_android.startAndroidHostPairing
 import java.io.File
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun HostTab(
     onStatusMessage: (String) -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val ext = ReachColors
 
     var preferredCodec by remember { mutableStateOf("auto") }
     var bitrateMbps by remember { mutableIntStateOf(20) }
@@ -197,24 +215,42 @@ fun HostTab(
         }
     }
 
+    val hostingNow = snapshot.hosting || AndroidHostService.isRunning
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        HostCard("Share This Android Screen (MediaProjection + Hardware MediaCodec)") {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
+        ReachSectionCard(
+            title = "Share This Screen",
+            subtitle = "MediaProjection + hardware MediaCodec stream",
+            icon = Icons.Rounded.CastConnected,
+            badge = {
+                ReachStatusPill(
+                    label = if (hostingNow) "Live" else "Idle",
+                    color = if (hostingNow) ext.online else MaterialTheme.colorScheme.onSurfaceVariant,
+                    containerColor = if (hostingNow) ext.onlineContainer else MaterialTheme.colorScheme.surfaceVariant,
+                )
+            },
+        ) {
+            FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                if (!snapshot.hosting && !AndroidHostService.isRunning) {
+                if (!hostingNow) {
                     Button(
                         onClick = { startHostingClicked() },
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E9150)),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ext.online,
+                            contentColor = Color.Black,
+                        ),
+                        modifier = Modifier.heightIn(min = 48.dp),
                     ) {
+                        Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
                         Text("Start Android Host")
                     }
                 } else {
@@ -223,22 +259,29 @@ fun HostTab(
                             AndroidHostService.stop(context)
                             onStatusMessage("Stopped Android host")
                         },
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFB33838)),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError,
+                        ),
+                        modifier = Modifier.heightIn(min = 48.dp),
                     ) {
+                        Icon(Icons.Rounded.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
                         Text("Stop Host")
                     }
                 }
-                Text(
-                    text = snapshot.statusMessage,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.secondary,
-                )
             }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = snapshot.statusMessage,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
 
             if (snapshot.lastError.isNotEmpty() || AndroidHostService.lastServiceError.isNotEmpty()) {
                 val err = AndroidHostService.lastServiceError.ifEmpty { snapshot.lastError }
                 Spacer(Modifier.height(6.dp))
-                Text(err, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+                Text(err, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
             }
 
             if (snapshot.statsLine.isNotEmpty()) {
@@ -253,22 +296,34 @@ fun HostTab(
 
             if (snapshot.ticketCode.isNotEmpty()) {
                 Spacer(Modifier.height(10.dp))
-                Text("Connection Ticket", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                Text("Connection Ticket", style = MaterialTheme.typography.labelLarge)
+                Spacer(Modifier.height(4.dp))
                 SelectionContainer {
-                    Text(
-                        snapshot.ticketCode,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp,
-                        modifier = Modifier.padding(vertical = 4.dp),
-                    )
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            snapshot.ticketCode,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            modifier = Modifier.padding(10.dp),
+                        )
+                    }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Spacer(Modifier.height(8.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
                     OutlinedButton(
                         onClick = {
                             val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                             cb.setPrimaryClip(ClipData.newPlainText("Reach Ticket", snapshot.ticketCode))
                             onStatusMessage("Copied Android host ticket")
                         },
+                        modifier = Modifier.heightIn(min = 48.dp),
                     ) {
                         Text("Copy Ticket")
                     }
@@ -281,6 +336,7 @@ fun HostTab(
                                         .onFailure { onStatusMessage("Pair error: ${it.message}") }
                                 }
                             },
+                            modifier = Modifier.heightIn(min = 48.dp),
                         ) {
                             Text("Pair New Device (PIN + QR)")
                         }
@@ -289,104 +345,127 @@ fun HostTab(
             }
 
             if (snapshot.pairingOpen) {
-                Spacer(Modifier.height(10.dp))
-                Row(
+                Spacer(Modifier.height(12.dp))
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = ext.subtleSurface,
+                    border = BorderStroke(1.dp, ext.cardBorder),
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            "PIN: ${snapshot.pairingPin}",
-                            style = MaterialTheme.typography.headlineSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.secondary,
-                        )
-                        Text("Scan QR or enter PIN on the client", fontSize = 12.sp)
-                        Spacer(Modifier.height(6.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(
-                                onClick = {
-                                    val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    cb.setPrimaryClip(ClipData.newPlainText("Reach Pairing", snapshot.pairingCode))
-                                    onStatusMessage("Copied pairing code")
-                                },
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "PIN: ${snapshot.pairingPin}",
+                                style = MaterialTheme.typography.headlineSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = ext.online,
+                            )
+                            Text("Scan QR or enter PIN on client", style = MaterialTheme.typography.bodySmall)
+                            Spacer(Modifier.height(8.dp))
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                Text("Copy Code")
-                            }
-                            OutlinedButton(onClick = {
-                                cancelAndroidHostPairing()
-                                snapshot = getAndroidHostSnapshot()
-                            }) {
-                                Text("Cancel")
+                                OutlinedButton(
+                                    onClick = {
+                                        val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        cb.setPrimaryClip(ClipData.newPlainText("Reach Pairing", snapshot.pairingCode))
+                                        onStatusMessage("Copied pairing code")
+                                    },
+                                    modifier = Modifier.heightIn(min = 44.dp),
+                                ) {
+                                    Text("Copy Code")
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        cancelAndroidHostPairing()
+                                        snapshot = getAndroidHostSnapshot()
+                                    },
+                                    modifier = Modifier.heightIn(min = 44.dp),
+                                ) {
+                                    Text("Cancel")
+                                }
                             }
                         }
-                    }
-                    if (snapshot.qrSize > 0u && snapshot.qrModules.isNotEmpty()) {
-                        QrMatrixCanvas(snapshot.qrSize.toInt(), snapshot.qrModules, Modifier.size(136.dp))
+                        if (snapshot.qrSize > 0u && snapshot.qrModules.isNotEmpty()) {
+                            QrMatrixCanvas(
+                                size = snapshot.qrSize.toInt(),
+                                modules = snapshot.qrModules,
+                                contentDescriptionText = "Pairing QR code with PIN ${snapshot.pairingPin}",
+                                modifier = Modifier.size(136.dp),
+                            )
+                        }
                     }
                 }
             }
         }
 
-        HostCard("Encoder Settings (next Start)") {
-            Text("Hardware Encoders Detected: ${hwCodecs.joinToString(", ")}", fontSize = 12.sp)
-            Spacer(Modifier.height(6.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        ReachSectionCard(
+            title = "Encoder Settings",
+            subtitle = "Hardware encoders: ${hwCodecs.joinToString(", ").ifEmpty { "none" }}",
+            icon = Icons.Rounded.Tune,
+        ) {
+            Text("Preferred Codec", style = MaterialTheme.typography.labelLarge)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 listOf("auto", "av1", "hevc", "h264").forEach { c ->
                     val enabled = c == "auto" || hwCodecs.contains(c)
-                    OutlinedButton(
+                    FilterChip(
+                        selected = preferredCodec == c,
                         enabled = enabled && !snapshot.hosting,
                         onClick = { preferredCodec = c },
-                        colors = if (preferredCodec == c) {
-                            ButtonDefaults.outlinedButtonColors(containerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.2f))
-                        } else {
-                            ButtonDefaults.outlinedButtonColors()
-                        },
-                    ) {
-                        Text(c.uppercase(), fontSize = 11.sp)
-                    }
+                        label = { Text(c.uppercase()) },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    )
                 }
             }
-            Spacer(Modifier.height(8.dp))
-            Text("Max Bitrate: $bitrateMbps Mbps")
+            Spacer(Modifier.height(10.dp))
+            Text("Max Bitrate: $bitrateMbps Mbps", style = MaterialTheme.typography.labelLarge)
             Slider(
                 value = bitrateMbps.toFloat(),
                 onValueChange = { bitrateMbps = it.toInt() },
                 valueRange = 5f..60f,
                 enabled = !snapshot.hosting,
             )
-            Text("Max Long Edge Resolution: ${maxLongEdge}px (aspect ratio locked)")
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("Max Long Edge: ${maxLongEdge}px", style = MaterialTheme.typography.labelLarge)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 listOf(1280, 1920, 2560).forEach { edge ->
-                    OutlinedButton(
+                    FilterChip(
+                        selected = maxLongEdge == edge,
                         enabled = !snapshot.hosting,
                         onClick = { maxLongEdge = edge },
-                        colors = if (maxLongEdge == edge) {
-                            ButtonDefaults.outlinedButtonColors(containerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.2f))
-                        } else {
-                            ButtonDefaults.outlinedButtonColors()
-                        },
-                    ) {
-                        Text("${edge}p", fontSize = 12.sp)
-                    }
+                        label = { Text("${edge}p") },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    )
                 }
             }
         }
 
-        HostCard("Input Control Backend") {
+        ReachSectionCard(
+            title = "Remote Input Control",
+            icon = Icons.Rounded.AccessibilityNew,
+        ) {
             val activeInput = if (snapshot.hosting) {
                 snapshot.inputBackend
             } else {
                 AndroidHostInputRouter.currentBackendLabel(context)
             }
-            Text("Active Backend: $activeInput", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+            Text("Active Backend: $activeInput", style = MaterialTheme.typography.titleSmall)
             if (snapshot.activePeerId.isNotEmpty()) {
                 Text(
                     "Injected Events: ${snapshot.inputEventsInjected}",
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.secondary,
+                    color = ext.online,
                 )
             }
             val accState = when {
@@ -394,89 +473,82 @@ fun HostTab(
                 accEnabled -> "Enabled (waiting for bind)"
                 else -> "Disabled"
             }
-            Text("AccessibilityService: $accState (tap, drag, scroll, basic keys)", fontSize = 12.sp)
-            Text("Shizuku: $shizukuLabel", fontSize = 12.sp)
+            Spacer(Modifier.height(4.dp))
+            Text("AccessibilityService: $accState", style = MaterialTheme.typography.bodySmall)
+            Text("Shizuku: $shizukuLabel", style = MaterialTheme.typography.bodySmall)
+            Spacer(Modifier.height(4.dp))
+            ReachToggleRow(
+                title = "Prefer Shizuku (ADB Mouse & Keyboard)",
+                checked = preferShizuku,
+                onCheckedChange = { v ->
+                    preferShizuku = v
+                    AndroidHostInputRouter.setPreferShizuku(context, v)
+                },
+            )
             Spacer(Modifier.height(6.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Text("Prefer Shizuku (ADB Mouse/Keyboard)", fontSize = 13.sp)
-                Switch(
-                    checked = preferShizuku,
-                    onCheckedChange = { v ->
-                        preferShizuku = v
-                        AndroidHostInputRouter.setPreferShizuku(context, v)
+                OutlinedButton(
+                    onClick = {
+                        ReachAccessibilityService.openAccessibilitySettings(context)
+                        onStatusMessage("Enable 'Reach Remote Input' in Accessibility settings")
                     },
-                )
-            }
-            Spacer(Modifier.height(6.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = {
-                    ReachAccessibilityService.openAccessibilitySettings(context)
-                    onStatusMessage("Enable 'Reach Remote Input' in Accessibility settings")
-                }) {
-                    Text(if (accConnected) "Accessibility Settings" else "Enable Accessibility", fontSize = 12.sp)
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(if (accConnected) "Accessibility Settings" else "Enable Accessibility")
                 }
-                OutlinedButton(onClick = {
-                    if (ShizukuInputBackend.requestPermission()) {
-                        shizukuLabel = ShizukuInputBackend.statusLabel(context)
-                        onStatusMessage("Requested Shizuku input permission")
-                    } else {
-                        shizukuLabel = ShizukuInputBackend.statusLabel(context)
-                        onStatusMessage("Shizuku status: $shizukuLabel")
-                    }
-                }) {
-                    Text("Request Shizuku", fontSize = 12.sp)
+                OutlinedButton(
+                    onClick = {
+                        if (ShizukuInputBackend.requestPermission()) {
+                            shizukuLabel = ShizukuInputBackend.statusLabel(context)
+                            onStatusMessage("Requested Shizuku input permission")
+                        } else {
+                            shizukuLabel = ShizukuInputBackend.statusLabel(context)
+                            onStatusMessage("Shizuku status: $shizukuLabel")
+                        }
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Request Shizuku")
                 }
             }
         }
 
-        HostCard("File & Clipboard Sharing") {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("Allow Incoming Files -> Inbox", fontSize = 13.sp)
-                Switch(
-                    checked = allowIncomingFiles,
-                    onCheckedChange = { v ->
-                        allowIncomingFiles = v
-                        setAllowIncomingFiles(v)
-                    },
-                )
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("Sync Clipboard (Text & Images)", fontSize = 13.sp)
-                Switch(
-                    checked = allowClipboardSync,
-                    onCheckedChange = { v ->
-                        allowClipboardSync = v
-                        setAllowClipboardSync(v)
-                    },
-                )
-            }
-            if (clipStatus.lastSummary.isNotEmpty()) {
-                Text(
-                    "Clipboard: ${clipStatus.lastSummary} (synced=${clipStatus.syncedCount})",
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.secondary,
-                )
-            }
+        ReachSectionCard(
+            title = "Files & Clipboard Sharing",
+            icon = Icons.Rounded.FolderOpen,
+        ) {
+            ReachToggleRow(
+                title = "Allow Incoming Files to Inbox",
+                checked = allowIncomingFiles,
+                onCheckedChange = { v ->
+                    allowIncomingFiles = v
+                    setAllowIncomingFiles(v)
+                },
+            )
+            ReachToggleRow(
+                title = "Sync Clipboard (Text & Images)",
+                subtitle = if (clipStatus.lastSummary.isNotEmpty()) "${clipStatus.lastSummary} (${clipStatus.syncedCount} synced)" else null,
+                checked = allowClipboardSync,
+                onCheckedChange = { v ->
+                    allowClipboardSync = v
+                    setAllowClipboardSync(v)
+                },
+            )
             Spacer(Modifier.height(8.dp))
             val clientConnected = snapshot.activePeerId.isNotEmpty()
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 Button(
                     enabled = clientConnected,
                     onClick = { pickHostFilesLauncher.launch(arrayOf("*/*")) },
+                    modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Send File(s)", fontSize = 12.sp)
+                    Text("Send File(s)")
                 }
                 OutlinedButton(
                     enabled = clientConnected,
@@ -503,39 +575,43 @@ fun HostTab(
                             withContext(Dispatchers.Main) { onStatusMessage(msg) }
                         }
                     },
+                    modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Push Clipboard", fontSize = 12.sp)
+                    Text("Push Clipboard")
                 }
-            }
-            if (clipStatus.remoteFileCount > 0u) {
-                Spacer(Modifier.height(6.dp))
-                OutlinedButton(
-                    enabled = clientConnected,
-                    onClick = {
-                        scope.launch {
-                            val res = withContext(Dispatchers.IO) { runCatching { pullRemoteClipboardFiles() } }
-                            res.onSuccess { pulled ->
-                                onStatusMessage("Pulled ${pulled.size} clipboard file(s) to Inbox")
-                            }.onFailure { err ->
-                                onStatusMessage("Pull failed: ${err.message}")
+                if (clipStatus.remoteFileCount > 0u) {
+                    OutlinedButton(
+                        enabled = clientConnected,
+                        onClick = {
+                            scope.launch {
+                                val res = withContext(Dispatchers.IO) { runCatching { pullRemoteClipboardFiles() } }
+                                res.onSuccess { pulled ->
+                                    onStatusMessage("Pulled ${pulled.size} clipboard file(s) to Inbox")
+                                }.onFailure { err ->
+                                    onStatusMessage("Pull failed: ${err.message}")
+                                }
                             }
-                        }
-                    },
-                ) {
-                    Text("Pull Remote Clipboard Files (${clipStatus.remoteFileCount})", fontSize = 12.sp)
+                        },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Text("Pull Files (${clipStatus.remoteFileCount})")
+                    }
                 }
             }
 
             if (transfers.isNotEmpty()) {
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(10.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("Transfers (${transfers.size})", fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
-                    OutlinedButton(onClick = { clearFinishedFileTransfers() }) {
-                        Text("Clear Done", fontSize = 11.sp)
+                    Text("Transfers (${transfers.size})", style = MaterialTheme.typography.labelLarge)
+                    OutlinedButton(
+                        onClick = { clearFinishedFileTransfers() },
+                        modifier = Modifier.heightIn(min = 44.dp),
+                    ) {
+                        Text("Clear Done", fontSize = 12.sp)
                     }
                 }
                 transfers.forEach { tr ->
@@ -547,20 +623,23 @@ fun HostTab(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 3.dp),
+                            .padding(vertical = 4.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("${tr.direction}: ${tr.fileName} (${tr.status})", fontSize = 11.sp)
+                            Text("${tr.direction}: ${tr.fileName} (${tr.status})", fontSize = 12.sp)
                             LinearProgressIndicator(progress = { frac }, modifier = Modifier.fillMaxWidth())
                             if (tr.error.isNotEmpty()) {
-                                Text(tr.error, color = MaterialTheme.colorScheme.error, fontSize = 10.sp)
+                                Text(tr.error, color = MaterialTheme.colorScheme.error, fontSize = 11.sp)
                             }
                         }
                         if (tr.status == "in_progress" || tr.status == "hashing") {
-                            OutlinedButton(onClick = { cancelFileTransfer(tr.transferId) }) {
-                                Text("Cancel", fontSize = 10.sp)
+                            OutlinedButton(
+                                onClick = { cancelFileTransfer(tr.transferId) },
+                                modifier = Modifier.padding(start = 8.dp).heightIn(min = 44.dp),
+                            ) {
+                                Text("Cancel", fontSize = 11.sp)
                             }
                         }
                     }
@@ -568,48 +647,54 @@ fun HostTab(
             }
 
             if (inboxFiles.isNotEmpty()) {
-                Spacer(Modifier.height(8.dp))
-                Text("Reach Inbox (${inboxFiles.size} files)", fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                Spacer(Modifier.height(10.dp))
+                Text("Reach Inbox (${inboxFiles.size} files)", style = MaterialTheme.typography.labelLarge)
                 inboxFiles.take(8).forEach { path ->
                     val f = File(path)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 2.dp),
+                            .padding(vertical = 3.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
                             "${f.name} (${f.length()} B)",
-                            fontSize = 11.sp,
+                            fontSize = 12.sp,
                             fontFamily = FontFamily.Monospace,
                             modifier = Modifier.weight(1f),
                         )
-                        OutlinedButton(onClick = {
-                            runCatching {
-                                val uri = FileProvider.getUriForFile(
-                                    context,
-                                    "${context.packageName}.fileprovider",
-                                    f,
-                                )
-                                val mime = context.contentResolver.getType(uri) ?: "*/*"
-                                val intent = Intent(Intent.ACTION_VIEW).apply {
-                                    setDataAndType(uri, mime)
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        OutlinedButton(
+                            onClick = {
+                                runCatching {
+                                    val uri = FileProvider.getUriForFile(
+                                        context,
+                                        "${context.packageName}.fileprovider",
+                                        f,
+                                    )
+                                    val mime = context.contentResolver.getType(uri) ?: "*/*"
+                                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                                        setDataAndType(uri, mime)
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    context.startActivity(Intent.createChooser(intent, "Open ${f.name}"))
+                                }.onFailure { err ->
+                                    onStatusMessage("Open failed: ${err.message}")
                                 }
-                                context.startActivity(Intent.createChooser(intent, "Open ${f.name}"))
-                            }.onFailure { err ->
-                                onStatusMessage("Open failed: ${err.message}")
-                            }
-                        }) {
-                            Text("Open", fontSize = 11.sp)
+                            },
+                            modifier = Modifier.heightIn(min = 44.dp),
+                        ) {
+                            Text("Open", fontSize = 12.sp)
                         }
                     }
                 }
             }
         }
 
-        HostCard("Hardware Encoder Self-Test") {
+        ReachSectionCard(
+            title = "Encoder Self-Test",
+            icon = Icons.Rounded.Speed,
+        ) {
             Button(
                 enabled = !benchRunning && !snapshot.hosting,
                 onClick = {
@@ -627,17 +712,21 @@ fun HostTab(
                         onStatusMessage("Completed MediaCodec encoder benchmark")
                     }
                 },
+                modifier = Modifier.heightIn(min = 48.dp),
             ) {
                 Text(if (benchRunning) "Encoding 30 frames..." else "Test Hardware MediaCodec Encode (30 frames)")
             }
             hwEncBenchOutput?.let { out ->
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(8.dp))
                 Text(out, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
             }
         }
 
         if (trustedPeers.isNotEmpty()) {
-            HostCard("Trusted Clients (${trustedPeers.size})") {
+            ReachSectionCard(
+                title = "Trusted Clients (${trustedPeers.size})",
+                icon = Icons.Rounded.Security,
+            ) {
                 trustedPeers.forEach { peer ->
                     Row(
                         modifier = Modifier
@@ -647,15 +736,18 @@ fun HostTab(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(peer.name, fontWeight = FontWeight.SemiBold)
+                            Text(peer.name, style = MaterialTheme.typography.titleSmall)
                             Text(peer.shortId, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
                         }
-                        OutlinedButton(onClick = {
-                            scope.launch {
-                                trustedPeers = withContext(Dispatchers.IO) { revokeAndroidTrustedPeer(peer.endpointId) }
-                                onStatusMessage("Revoked ${peer.name}")
-                            }
-                        }) {
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    trustedPeers = withContext(Dispatchers.IO) { revokeAndroidTrustedPeer(peer.endpointId) }
+                                    onStatusMessage("Revoked ${peer.name}")
+                                }
+                            },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) {
                             Text("Revoke")
                         }
                     }
@@ -669,9 +761,14 @@ fun HostTab(
 private fun QrMatrixCanvas(
     size: Int,
     modules: List<Boolean>,
+    contentDescriptionText: String,
     modifier: Modifier = Modifier,
 ) {
-    Canvas(modifier = modifier) {
+    Canvas(
+        modifier = modifier.semantics {
+            contentDescription = contentDescriptionText
+        },
+    ) {
         drawRect(color = Color.White, size = this.size)
         val quiet = 2f
         val total = size + quiet * 2f
@@ -686,28 +783,6 @@ private fun QrMatrixCanvas(
                     )
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun HostCard(
-    title: String,
-    content: @Composable () -> Unit,
-) {
-    Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.primary,
-            )
-            Spacer(Modifier.height(8.dp))
-            content()
         }
     }
 }

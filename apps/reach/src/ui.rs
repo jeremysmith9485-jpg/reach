@@ -9,10 +9,10 @@ use reach_net::trust::{short_id, PairingTicket, TrustedPeerStore};
 
 use crate::net_cfg::PathKind;
 use crate::state::HostOnlineState;
-
 #[cfg(windows)]
 use crate::state::{CaptureBackend, NetSimPreset};
 use crate::state::{CodecChoice, SharedHandle};
+use crate::theme::{self, Palette, ThemeMode};
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +35,9 @@ pub struct ReachApp {
     expanded_host_settings: Option<String>,
     update_checked_on_start: bool,
     update_banner_dismissed: bool,
+    theme_mode: ThemeMode,
+    ui_scale: f32,
+    theme_dirty: bool,
     #[cfg(windows)]
     host_ctrl: Option<crate::win::host::HostController>,
     #[cfg(windows)]
@@ -69,10 +72,13 @@ impl ReachApp {
             relay_url_input: initial_relay,
             clipboard_note: None,
             exported_path: None,
-            show_logs: true,
+            show_logs: false,
             expanded_host_settings: None,
             update_checked_on_start: false,
             update_banner_dismissed: false,
+            theme_mode: ThemeMode::Dark,
+            ui_scale: 1.0,
+            theme_dirty: true,
             #[cfg(windows)]
             host_ctrl: None,
             #[cfg(windows)]
@@ -238,17 +244,80 @@ impl ReachApp {
             Err(e) => self.clipboard_note = Some(format!("Clipboard copy failed: {e}")),
         }
     }
+
+    fn handle_accessibility_shortcuts(&mut self, ctx: &egui::Context) {
+        let (tab_num, zoom_delta, zoom_reset) = ctx.input(|i| {
+            let mut t = None;
+            if i.modifiers.alt {
+                if i.key_pressed(egui::Key::Num1) {
+                    t = Some(0);
+                } else if i.key_pressed(egui::Key::Num2) {
+                    t = Some(1);
+                } else if i.key_pressed(egui::Key::Num3) {
+                    t = Some(2);
+                } else if i.key_pressed(egui::Key::Num4) {
+                    t = Some(3);
+                }
+            }
+            let mut zd = 0.0_f32;
+            let mut zr = false;
+            if i.modifiers.command || i.modifiers.ctrl {
+                if i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals) {
+                    zd = 0.15;
+                } else if i.key_pressed(egui::Key::Minus) {
+                    zd = -0.15;
+                } else if i.key_pressed(egui::Key::Num0) {
+                    zr = true;
+                }
+            }
+            (t, zd, zr)
+        });
+
+        if let Some(idx) = tab_num {
+            #[cfg(windows)]
+            {
+                self.active_tab = match idx {
+                    0 => Tab::Host,
+                    1 => Tab::Connect,
+                    2 => Tab::Files,
+                    _ => Tab::Diagnostics,
+                };
+            }
+            #[cfg(not(windows))]
+            {
+                self.active_tab = match idx {
+                    0 => Tab::Connect,
+                    1 => Tab::Host,
+                    2 => Tab::Files,
+                    _ => Tab::Diagnostics,
+                };
+            }
+        }
+        if zoom_reset {
+            self.ui_scale = 1.0;
+            self.theme_dirty = true;
+        } else if zoom_delta != 0.0 {
+            self.ui_scale = (self.ui_scale + zoom_delta).clamp(0.85, 1.50);
+            self.theme_dirty = true;
+        }
+    }
 }
 
 impl eframe::App for ReachApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        // Keep stats/logs fresh while hosting, streaming, or scanning LAN.
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
         if !self.update_checked_on_start {
             self.update_checked_on_start = true;
             crate::update::spawn_update_check(self.shared.clone(), ctx.clone());
         }
+
+        self.handle_accessibility_shortcuts(&ctx);
+        if self.theme_dirty {
+            theme::apply_theme(&ctx, self.theme_mode, self.ui_scale);
+            self.theme_dirty = false;
+        }
+        let p = theme::palette(self.theme_mode);
 
         #[cfg(windows)]
         {
@@ -277,7 +346,7 @@ impl eframe::App for ReachApp {
                 .dropped_files
                 .iter()
                 .map(|df| df.path().to_path_buf())
-                .filter(|p| p.is_file())
+                .filter(|path| path.is_file())
                 .collect()
         });
         if !dropped.is_empty() {
@@ -311,129 +380,319 @@ impl eframe::App for ReachApp {
             "Files".to_string()
         };
 
-        // Top bar: Status + Log Export Actions
-        egui::Panel::top("reach_top_bar").show(ui, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.heading("Reach");
-                ui.weak(format!("v{}", env!("CARGO_PKG_VERSION")));
-                ui.separator();
-                let badge_color = if snap.hosting || snap.streaming_client {
-                    egui::Color32::from_rgb(70, 200, 110)
-                } else if snap.busy_task.is_some() {
-                    egui::Color32::from_rgb(235, 180, 60)
-                } else {
-                    egui::Color32::LIGHT_GRAY
-                };
-                ui.colored_label(badge_color, format!("● {}", snap.status_badge));
-                if let Some(task) = &snap.busy_task {
-                    ui.spinner();
-                    ui.label(format!("Running: {task}"));
-                }
+        // Top sleek brand, status, accessibility & navigation bar
+        let top_frame = egui::Frame::new()
+            .fill(p.bg_topbar)
+            .stroke(egui::Stroke::new(1.0, p.border_subtle))
+            .inner_margin(egui::Margin::symmetric(14, 10));
+        egui::Panel::top("reach_top_bar")
+            .frame(top_frame)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new("Reach")
+                            .size(20.0)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    theme::status_pill(
+                        ui,
+                        p.pill_bg,
+                        p.text_secondary,
+                        p.border_subtle,
+                        &format!("v{}", env!("CARGO_PKG_VERSION")),
+                    );
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if let Some(p) = self.exported_path.clone() {
-                        if ui.button("Open Downloads Folder").clicked() {
-                            reach_log::reveal_file(&p);
+                    let (badge_bg, badge_fg, badge_stroke) = if snap.hosting || snap.streaming_client {
+                        (p.bg_elevated, p.success_fg, p.success_fg)
+                    } else if snap.busy_task.is_some() {
+                        (p.warning_bg, p.warning_fg, p.warning_fg)
+                    } else {
+                        (p.pill_bg, p.text_secondary, p.border_subtle)
+                    };
+                    theme::status_pill(
+                        ui,
+                        badge_bg,
+                        badge_fg,
+                        badge_stroke,
+                        &format!("● {}", snap.status_badge),
+                    );
+
+                    if let Some(task) = &snap.busy_task {
+                        ui.spinner();
+                        ui.label(
+                            egui::RichText::new(format!("Running: {task}"))
+                                .size(12.5)
+                                .color(p.warning_fg),
+                        );
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let export_btn =
+                            theme::filled_button("Export Logs", p.accent_fill, p.accent_on_fill);
+                        if ui
+                            .add(export_btn)
+                            .on_hover_text("Save full diagnostic report to your Downloads folder")
+                            .clicked()
+                        {
+                            self.export_logs();
+                        }
+                        if ui
+                            .button("Copy Logs")
+                            .on_hover_text("Copy diagnostic report to clipboard")
+                            .clicked()
+                        {
+                            self.copy_logs();
+                        }
+                        if let Some(path) = self.exported_path.clone() {
+                            if ui.button("Open Downloads").clicked() {
+                                reach_log::reveal_file(&path);
+                            }
+                        }
+                        if ui
+                            .add_enabled(!snap.update_checking, egui::Button::new("Updates"))
+                            .on_hover_text("Check GitHub for new Reach releases")
+                            .clicked()
+                        {
+                            self.update_banner_dismissed = false;
+                            crate::update::spawn_update_check(self.shared.clone(), ctx.clone());
+                        }
+
+                        ui.separator();
+
+                        if ui
+                            .small_button("A+")
+                            .on_hover_text("Increase UI text & control size (Ctrl +)")
+                            .clicked()
+                        {
+                            self.ui_scale = (self.ui_scale + 0.15).clamp(0.85, 1.50);
+                            self.theme_dirty = true;
+                        }
+                        ui.label(
+                            egui::RichText::new(format!("{:.0}%", self.ui_scale * 100.0))
+                                .size(12.0)
+                                .color(p.text_secondary),
+                        );
+                        if ui
+                            .small_button("A-")
+                            .on_hover_text("Decrease UI text & control size (Ctrl -)")
+                            .clicked()
+                        {
+                            self.ui_scale = (self.ui_scale - 0.15).clamp(0.85, 1.50);
+                            self.theme_dirty = true;
+                        }
+
+                        egui::ComboBox::from_id_salt("reach_theme_combo")
+                            .width(105.0)
+                            .selected_text(self.theme_mode.short_label())
+                            .show_ui(ui, |ui| {
+                                for mode in ThemeMode::all() {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.theme_mode,
+                                            mode,
+                                            mode.short_label(),
+                                        )
+                                        .changed()
+                                    {
+                                        self.theme_dirty = true;
+                                    }
+                                }
+                            });
+                    });
+                });
+
+                if !self.update_banner_dismissed {
+                    if let Some(info) = &snap.update_info {
+                        if info.update_available {
+                            ui.add_space(6.0);
+                            theme::elevated_row_frame(p).show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.colored_label(
+                                        p.success_fg,
+                                        format!(
+                                            "Update available: v{} (you have v{})",
+                                            info.latest_version, info.current_version
+                                        ),
+                                    );
+                                    let dl_url = reach_net::update::select_asset_for_platform(
+                                        info,
+                                        crate::update::current_platform(),
+                                    )
+                                    .map(|a| a.download_url.clone())
+                                    .unwrap_or_else(|| info.release_url.clone());
+                                    if ui
+                                        .add(theme::filled_button(
+                                            "Download Update",
+                                            p.success_fill,
+                                            p.success_on_fill,
+                                        ))
+                                        .clicked()
+                                    {
+                                        crate::update::open_url_in_browser(&dl_url);
+                                    }
+                                    if ui.button("Release Notes").clicked() {
+                                        crate::update::open_url_in_browser(&info.release_url);
+                                    }
+                                    if ui.button("Dismiss").clicked() {
+                                        self.update_banner_dismissed = true;
+                                    }
+                                });
+                            });
                         }
                     }
-                    if ui.button("Copy Logs").clicked() {
-                        self.copy_logs();
+                }
+                if !snap.update_status.is_empty()
+                    && snap.update_info.as_ref().is_none_or(|i| !i.update_available)
+                {
+                    ui.label(
+                        egui::RichText::new(&snap.update_status)
+                            .size(11.5)
+                            .color(p.text_muted),
+                    );
+                }
+
+                if let Some(note) = &self.clipboard_note {
+                    ui.label(
+                        egui::RichText::new(note)
+                            .size(12.5)
+                            .strong()
+                            .color(p.success_fg),
+                    );
+                }
+
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    #[cfg(windows)]
+                    {
+                        if theme::tab_button(
+                            ui,
+                            p,
+                            self.active_tab == Tab::Host,
+                            "Host This PC",
+                        )
+                        .on_hover_text("Shortcut: Alt+1")
+                        .clicked()
+                        {
+                            self.active_tab = Tab::Host;
+                        }
+                        if theme::tab_button(
+                            ui,
+                            p,
+                            self.active_tab == Tab::Connect,
+                            "Connect to PC",
+                        )
+                        .on_hover_text("Shortcut: Alt+2")
+                        .clicked()
+                        {
+                            self.active_tab = Tab::Connect;
+                        }
+                        if theme::tab_button(
+                            ui,
+                            p,
+                            self.active_tab == Tab::Files,
+                            &files_tab_label,
+                        )
+                        .on_hover_text("Shortcut: Alt+3")
+                        .clicked()
+                        {
+                            self.active_tab = Tab::Files;
+                        }
+                        if theme::tab_button(
+                            ui,
+                            p,
+                            self.active_tab == Tab::Diagnostics,
+                            "Diagnostics & Driver",
+                        )
+                        .on_hover_text("Shortcut: Alt+4")
+                        .clicked()
+                        {
+                            self.active_tab = Tab::Diagnostics;
+                        }
                     }
-                    let export_btn = egui::Button::new("Export Logs to Downloads")
-                        .fill(egui::Color32::from_rgb(45, 110, 200));
-                    if ui.add(export_btn).clicked() {
-                        self.export_logs();
-                    }
-                    if ui.add_enabled(!snap.update_checking, egui::Button::new("Check Updates")).clicked() {
-                        self.update_banner_dismissed = false;
-                        crate::update::spawn_update_check(self.shared.clone(), ctx.clone());
+                    #[cfg(not(windows))]
+                    {
+                        if theme::tab_button(
+                            ui,
+                            p,
+                            self.active_tab == Tab::Connect,
+                            "Connect to PC",
+                        )
+                        .on_hover_text("Shortcut: Alt+1")
+                        .clicked()
+                        {
+                            self.active_tab = Tab::Connect;
+                        }
+                        if theme::tab_button(
+                            ui,
+                            p,
+                            self.active_tab == Tab::Host,
+                            "Host This PC",
+                        )
+                        .on_hover_text("Shortcut: Alt+2")
+                        .clicked()
+                        {
+                            self.active_tab = Tab::Host;
+                        }
+                        if theme::tab_button(
+                            ui,
+                            p,
+                            self.active_tab == Tab::Files,
+                            &files_tab_label,
+                        )
+                        .on_hover_text("Shortcut: Alt+3")
+                        .clicked()
+                        {
+                            self.active_tab = Tab::Files;
+                        }
+                        if theme::tab_button(
+                            ui,
+                            p,
+                            self.active_tab == Tab::Diagnostics,
+                            "Hyprland & GPU Diagnostics",
+                        )
+                        .on_hover_text("Shortcut: Alt+4")
+                        .clicked()
+                        {
+                            self.active_tab = Tab::Diagnostics;
+                        }
                     }
                 });
             });
 
-            if !self.update_banner_dismissed {
-                if let Some(info) = &snap.update_info {
-                    if info.update_available {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(100, 220, 145),
-                                format!(
-                                    "Update available: v{} (you have v{})",
-                                    info.latest_version, info.current_version
-                                ),
-                            );
-                            let dl_url = reach_net::update::select_asset_for_platform(
-                                info,
-                                crate::update::current_platform(),
-                            )
-                            .map(|a| a.download_url.clone())
-                            .unwrap_or_else(|| info.release_url.clone());
-                            if ui.small_button("Download Update").clicked() {
-                                crate::update::open_url_in_browser(&dl_url);
-                            }
-                            if ui.small_button("Release Notes").clicked() {
-                                crate::update::open_url_in_browser(&info.release_url);
-                            }
-                            if ui.small_button("Dismiss").clicked() {
-                                self.update_banner_dismissed = true;
-                            }
-                        });
-                    }
-                }
-            }
-            if !snap.update_status.is_empty() && snap.update_info.as_ref().is_none_or(|i| !i.update_available) {
-                ui.small(&snap.update_status);
-            }
-
-            if let Some(note) = &self.clipboard_note {
-                ui.colored_label(egui::Color32::from_rgb(120, 220, 140), note);
-            }
-
-            ui.separator();
-            ui.horizontal(|ui| {
-                #[cfg(windows)]
-                {
-                    ui.selectable_value(&mut self.active_tab, Tab::Host, "Host This PC");
-                    ui.selectable_value(
-                        &mut self.active_tab,
-                        Tab::Diagnostics,
-                        "Diagnostics & Driver",
-                    );
-                    ui.selectable_value(&mut self.active_tab, Tab::Connect, "Connect to PC");
-                    ui.selectable_value(&mut self.active_tab, Tab::Files, &files_tab_label);
-                }
-                #[cfg(not(windows))]
-                {
-                    ui.selectable_value(&mut self.active_tab, Tab::Connect, "Connect to PC");
-                    ui.selectable_value(&mut self.active_tab, Tab::Host, "Host This PC");
-                    ui.selectable_value(&mut self.active_tab, Tab::Files, &files_tab_label);
-                    ui.selectable_value(
-                        &mut self.active_tab,
-                        Tab::Diagnostics,
-                        "Hyprland & GPU Diagnostics",
-                    );
-                }
-            });
-            ui.add_space(2.0);
-        });
-
-        // Bottom collapsible live log panel
+        // Bottom collapsible compact live log panel (collapsed by default for a clean viewport)
+        let log_frame = egui::Frame::new()
+            .fill(p.bg_topbar)
+            .stroke(egui::Stroke::new(1.0, p.border_subtle))
+            .inner_margin(egui::Margin::symmetric(14, 6));
         egui::Panel::bottom("reach_logs_panel")
-            .resizable(true)
-            .default_size(190.0)
+            .frame(log_frame)
+            .resizable(self.show_logs)
+            .default_size(if self.show_logs { 185.0 } else { 32.0 })
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut self.show_logs, "Live Logs");
-                    if let Some(p) = reach_log::session_log_path() {
-                        ui.weak(format!("Session file: {}", p.display()));
+                    if let Some(path) = reach_log::session_log_path() {
+                        ui.label(
+                            egui::RichText::new(format!("Session file: {}", path.display()))
+                                .size(11.5)
+                                .color(p.text_muted),
+                        );
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new("Alt+1..4 tabs · Ctrl+± text zoom")
+                                .size(11.5)
+                                .color(p.text_muted),
+                        );
+                    });
                 });
                 if self.show_logs {
+                    ui.add_space(4.0);
                     let lines = reach_log::recent_lines(180);
                     egui::ScrollArea::vertical()
                         .stick_to_bottom(true)
-                        .max_height(160.0)
+                        .max_height(150.0)
                         .show(ui, |ui| {
                             for line in &lines {
                                 ui.monospace(line);
@@ -443,774 +702,1085 @@ impl eframe::App for ReachApp {
             });
 
         // Main content area
-        egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| match self.active_tab {
-                Tab::Host => self.ui_host(ui, &ctx, &snap),
-                Tab::Connect => self.ui_connect(ui, &ctx, &snap),
-                Tab::Files => self.ui_files(ui, &ctx, &snap),
-                Tab::Diagnostics => self.ui_diagnostics(ui, &ctx, &snap),
+        let central_frame = egui::Frame::new()
+            .fill(p.bg_canvas)
+            .inner_margin(egui::Margin::symmetric(16, 14));
+        egui::CentralPanel::default()
+            .frame(central_frame)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| match self.active_tab {
+                    Tab::Host => self.ui_host(ui, &ctx, &snap, p),
+                    Tab::Connect => self.ui_connect(ui, &ctx, &snap, p),
+                    Tab::Files => self.ui_files(ui, &ctx, &snap, p),
+                    Tab::Diagnostics => self.ui_diagnostics(ui, &ctx, &snap, p),
+                });
             });
-        });
     }
 }
 
 impl ReachApp {
-    fn ui_host(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, snap: &crate::state::SharedState) {
+    fn ui_host(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        snap: &crate::state::SharedState,
+        p: Palette,
+    ) {
         #[cfg(target_os = "linux")]
         {
             ui.heading("Host This Linux PC (Wayland / Hyprland)");
-            ui.label(format!(
-                "This PC: {} ({})",
-                snap.device_name,
-                short_id(&snap.device_id)
-            ));
-            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(format!(
+                    "This PC: {} ({})",
+                    snap.device_name,
+                    short_id(&snap.device_id)
+                ))
+                .color(p.text_secondary),
+            );
+            ui.add_space(8.0);
 
-            ui.group(|ui| {
-                ui.strong("Linux Host Streaming (Screencopy / DMA-BUF + NVENC / VA-API / OpenH264)");
-                ui.horizontal_wrapped(|ui| {
-                    if !snap.hosting {
-                        let btn = egui::Button::new("  Start Linux Hosting  ")
-                            .fill(egui::Color32::from_rgb(45, 145, 80));
-                        if ui.add(btn).clicked() {
-                            let settings = self.shared.lock().unwrap().host_settings.clone();
-                            self.linux_host_ctrl = Some(crate::linux::host::LinuxHostController::start(
-                                self.shared.clone(),
-                                settings,
-                                Some(ctx.clone()),
-                            ));
-                        }
-                    } else if ui
-                        .add(
-                            egui::Button::new("  Stop Linux Hosting  ")
-                                .fill(egui::Color32::from_rgb(175, 55, 55)),
-                        )
-                        .clicked()
-                    {
-                        if let Some(mut ctrl) = self.linux_host_ctrl.take() {
-                            ctrl.stop();
-                        }
-                    }
-                    ui.label(format!("Status: {}", snap.status_badge));
-                });
-
-                if !snap.host_stats_line.is_empty() {
-                    ui.monospace(&snap.host_stats_line);
-                }
-                if !snap.host_audio_stats.is_empty() {
-                    ui.weak(format!("Audio: {}", snap.host_audio_stats));
-                }
-                if snap.host_gamepad_count > 0 {
-                    ui.weak(format!("Virtual Gamepads Active: {}", snap.host_gamepad_count));
-                }
-
-                if let Some(ticket) = &snap.host_ticket {
+            theme::section_card(
+                ui,
+                p,
+                "Linux Host Streaming",
+                Some("Screencopy / DMA-BUF + NVENC / VA-API / OpenH264"),
+                |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label("Connection Ticket:");
-                        if ui.button("Copy Ticket").clicked() {
-                            ctx.copy_text(ticket.clone());
-                            self.clipboard_note = Some("Copied Linux host ticket!".into());
-                        }
-                        if self.linux_host_ctrl.is_some() && snap.active_pairing.is_none() {
-                            if ui.button("Pair New Device (6-digit PIN + QR)").clicked() {
-                                if let Some(ctrl) = &self.linux_host_ctrl {
-                                    if let Err(e) = ctrl.start_pairing(&self.shared) {
-                                        self.clipboard_note = Some(format!("Pair failed: {e:#}"));
-                                    }
-                                }
-                            }
-                        }
-                    });
-                    let mut ro = ticket.clone();
-                    ui.add(egui::TextEdit::singleline(&mut ro).desired_width(f32::INFINITY));
-                }
-
-                if let Some(pair) = &snap.active_pairing {
-                    ui.separator();
-                    let rem = pair.expires_at_unix.saturating_sub(reach_net::trust::now_unix_secs());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.vertical(|ui| {
-                            ui.heading(format!("PIN: {}", pair.pin_display));
-                            ui.weak(format!("Expires in {}s", rem));
-                            if ui.button("Copy Pairing Code").clicked() {
-                                ctx.copy_text(pair.pairing_code.clone());
-                                self.clipboard_note = Some("Copied pairing code!".into());
-                            }
-                            if ui.button("Cancel Pairing").clicked() {
-                                if let Some(ctrl) = &self.linux_host_ctrl {
-                                    ctrl.cancel_pairing(&self.shared);
-                                }
-                            }
-                        });
-                        draw_qr_code(ui, pair.qr_size, &pair.qr_modules, 148.0);
-                    });
-                }
-
-                ui.separator();
-                ui.collapsing("Stream Settings (takes effect next Start)", |ui| {
-                    let mut g = self.shared.lock().unwrap();
-                    let s = &mut g.host_settings;
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Target Output:");
-                        let cur_lbl = if s.target_device.is_empty() || s.target_device == "AUTO_VIRTUAL" {
-                            "Auto (Hyprland Virtual Display)".to_string()
-                        } else {
-                            s.target_device.clone()
-                        };
-                        egui::ComboBox::from_id_salt("linux_host_output")
-                            .selected_text(cur_lbl)
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut s.target_device,
-                                    String::new(),
-                                    "Auto (Hyprland Virtual Display)",
-                                );
-                                for m in &snap.monitors {
-                                    ui.selectable_value(
-                                        &mut s.target_device,
-                                        m.device_name.clone(),
-                                        m.display_label(),
-                                    );
-                                }
-                            });
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Codec:");
-                        egui::ComboBox::from_id_salt("linux_host_codec")
-                            .selected_text(s.codec.label())
-                            .show_ui(ui, |ui| {
-                                for c in [
-                                    CodecChoice::Auto,
-                                    CodecChoice::Av1,
-                                    CodecChoice::Hevc,
-                                    CodecChoice::H264,
-                                ] {
-                                    ui.selectable_value(&mut s.codec, c, c.label());
-                                }
-                            });
-                    });
-                    ui.add(egui::Slider::new(&mut s.bitrate_mbps, 5..=120).text("Max Bitrate (Mbps)"));
-                    ui.horizontal(|ui| {
-                        let fps_label = if s.target_fps == 0 {
-                            "Auto (Match Client)".to_string()
-                        } else {
-                            format!("{} Hz", s.target_fps)
-                        };
-                        egui::ComboBox::from_label("Target Refresh")
-                            .selected_text(fps_label)
-                            .show_ui(ui, |ui| {
-                                for (hz, lbl) in [(0u32, "Auto (Match Client)"), (60, "60 Hz"), (120, "120 Hz"), (144, "144 Hz")] {
-                                    ui.selectable_value(&mut s.target_fps, hz, lbl);
-                                }
-                            });
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        ui.checkbox(&mut s.adaptive_bitrate, "Adaptive Bitrate & FEC");
-                        ui.checkbox(&mut s.hdr_p010, "HDR 10-bit (P010 HEVC/AV1)");
-                        ui.checkbox(&mut s.enable_audio, "Stream Desktop Audio (PipeWire Monitor)");
-                        ui.checkbox(&mut s.enable_gamepads, "Virtual Gamepads (uinput)");
-                        ui.checkbox(&mut s.live_resize_virtual, "Live Client-Driven Resize");
-                        ui.checkbox(&mut s.freeze_on_fullscreen, "Freeze Resize in Fullscreen");
-                    });
-                });
-
-                if !snap.trusted_peers.is_empty() {
-                    ui.separator();
-                    ui.collapsing(format!("Trusted Devices ({})", snap.trusted_peers.len()), |ui| {
-                        for peer in &snap.trusted_peers {
-                            ui.horizontal(|ui| {
-                                ui.label(format!("{} ({})", peer.name, short_id(&peer.endpoint_id)));
-                                if ui.button("Revoke").clicked() {
-                                    if let Some(ctrl) = &self.linux_host_ctrl {
-                                        let _ = ctrl.revoke_peer(&peer.endpoint_id, &self.shared);
-                                    } else {
-                                        let _ = crate::linux::host::revoke_peer_offline(
-                                            &peer.endpoint_id,
-                                            &self.shared,
-                                        );
-                                    }
-                                }
-                            });
-                        }
-                    });
-                }
-            });
-            ui.add_space(6.0);
-
-            ui.group(|ui| {
-                ui.strong("Hyprland Outputs & Virtual Display (Manual Test)");
-                if !snap.hyprland_status.is_empty() {
-                    ui.monospace(&snap.hyprland_status);
-                } else {
-                    ui.weak("Click Refresh Outputs to probe Hyprland IPC.");
-                }
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    if self.hypr_vdd.is_none() {
-                        let btn = egui::Button::new("  Create Headless Virtual Display (Reach-1)  ")
-                            .fill(egui::Color32::from_rgb(45, 145, 80));
-                        if ui.add(btn).clicked() {
-                            match crate::linux::hyprland::HyprlandIpc::discover().and_then(|ipc| {
-                                crate::linux::hyprland::HyprlandVirtualDisplay::create(ipc, "Reach-1")
-                            }) {
-                                Ok(vdd) => {
-                                    let name = vdd.output_name().to_string();
-                                    if let Ok(mut g) = self.shared.lock() {
-                                        g.hyprland_virtual_output = Some(name.clone());
-                                    }
-                                    self.hypr_vdd = Some(vdd);
-                                    crate::linux::diag::run_all_probes(&self.shared);
-                                    self.clipboard_note =
-                                        Some(format!("Created Hyprland headless output {name}."));
-                                }
-                                Err(e) => {
-                                    self.clipboard_note =
-                                        Some(format!("Hyprland headless create failed: {e:#}"));
-                                }
-                            }
-                        }
-                    } else {
-                        let btn = egui::Button::new("  Remove Virtual Display  ")
-                            .fill(egui::Color32::from_rgb(175, 55, 55));
-                        if ui.add(btn).clicked() {
-                            if let Some(mut vdd) = self.hypr_vdd.take() {
-                                let _ = vdd.remove();
-                            }
-                            if let Ok(mut g) = self.shared.lock() {
-                                g.hyprland_virtual_output = None;
-                            }
-                            crate::linux::diag::run_all_probes(&self.shared);
-                            self.clipboard_note = Some("Removed Hyprland virtual display.".into());
-                        }
-                    }
-                    if ui.button("Refresh Outputs").clicked() {
-                        crate::linux::diag::run_all_probes(&self.shared);
-                    }
-                });
-
-                if let Some(vdd) = &mut self.hypr_vdd {
-                    ui.separator();
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Width:");
-                        ui.add(egui::DragValue::new(&mut self.hypr_test_w).range(640..=7680).speed(8));
-                        ui.label("Height:");
-                        ui.add(egui::DragValue::new(&mut self.hypr_test_h).range(480..=4320).speed(8));
-                        ui.label("Scale %:");
-                        ui.add(egui::DragValue::new(&mut self.hypr_test_scale_pct).range(50..=400).speed(5));
-                        if ui.button("Apply Size & Scale").clicked() {
-                            let req = reach_proto::control::DisplayRequest {
-                                width: self.hypr_test_w,
-                                height: self.hypr_test_h,
-                                scale_permille: self.hypr_test_scale_pct * 10,
-                                refresh_mhz: 60_000,
-                            };
-                            match vdd.apply_display_request(req) {
-                                Ok(ap) => {
-                                    crate::linux::diag::run_all_probes(&self.shared);
-                                    self.clipboard_note = Some(format!(
-                                        "Applied {} -> {}x{} scale {:.2} in {:.1} ms",
-                                        ap.output_name, ap.width, ap.height, ap.scale, ap.elapsed_ms
+                        if !snap.hosting {
+                            let btn = theme::filled_button(
+                                "  Start Linux Hosting  ",
+                                p.success_fill,
+                                p.success_on_fill,
+                            );
+                            if ui.add(btn).clicked() {
+                                let settings = self.shared.lock().unwrap().host_settings.clone();
+                                self.linux_host_ctrl =
+                                    Some(crate::linux::host::LinuxHostController::start(
+                                        self.shared.clone(),
+                                        settings,
+                                        Some(ctx.clone()),
                                     ));
-                                }
-                                Err(e) => {
-                                    self.clipboard_note = Some(format!("Resize failed: {e:#}"));
-                                }
+                            }
+                        } else if ui
+                            .add(theme::filled_button(
+                                "  Stop Linux Hosting  ",
+                                p.danger_fill,
+                                p.danger_on_fill,
+                            ))
+                            .clicked()
+                        {
+                            if let Some(mut ctrl) = self.linux_host_ctrl.take() {
+                                ctrl.stop();
                             }
                         }
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        for (lbl, pw, ph, psc) in [
-                            ("1920x1080 @ 100%", 1920u32, 1080u32, 100u16),
-                            ("1718x1398 @ 125%", 1718, 1398, 125),
-                            ("2560x1440 @ 150%", 2560, 1440, 150),
-                        ] {
-                            if ui.button(lbl).clicked() {
-                                self.hypr_test_w = pw;
-                                self.hypr_test_h = ph;
-                                self.hypr_test_scale_pct = psc;
-                                let req = reach_proto::control::DisplayRequest {
-                                    width: pw,
-                                    height: ph,
-                                    scale_permille: psc * 10,
-                                    refresh_mhz: 60_000,
-                                };
-                                if let Ok(ap) = vdd.apply_display_request(req) {
-                                    crate::linux::diag::run_all_probes(&self.shared);
-                                    self.clipboard_note = Some(format!(
-                                        "Applied {} -> {}x{} scale {:.2} in {:.1} ms",
-                                        ap.output_name, ap.width, ap.height, ap.scale, ap.elapsed_ms
-                                    ));
-                                }
-                            }
-                        }
-                    });
-                }
-            });
-            return;
-        }
-        #[cfg(all(not(windows), not(target_os = "linux")))]
-        {
-            let _ = (ctx, snap);
-            ui.label("Hosting is supported on Windows and Linux (Hyprland).");
-            return;
-        }
-        #[cfg(windows)]
-        {
-            ui.heading("Host This Windows PC");
-            ui.label(format!(
-                "This PC: {} ({}) — Start hosting, pair your Linux/Android device once, then connect anytime.",
-                snap.device_name,
-                short_id(&snap.device_id)
-            ));
-            ui.add_space(6.0);
-
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Copy NodeId").clicked() {
-                    self.copy_text(&snap.device_id, "NodeId");
-                }
-                if snap.service_running {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(70, 200, 110),
-                        "● ReachHost Background Service active (Login/Lock Screen/UAC supported)",
-                    );
-                } else if !snap.hosting {
-                    let btn = egui::Button::new("  Start Hosting  ")
-                        .fill(egui::Color32::from_rgb(45, 145, 80));
-                    if ui.add(btn).clicked() {
-                        let settings = self.shared.lock().unwrap().host_settings.clone();
-                        self.host_ctrl =
-                            Some(crate::win::host::HostController::start(self.shared.clone(), settings, ctx.clone()));
-                    }
-                } else {
-                    let btn = egui::Button::new("  Stop Hosting  ")
-                        .fill(egui::Color32::from_rgb(175, 55, 55));
-                    if ui.add(btn).clicked() {
-                        self.open_loopback_when_ready = false;
-                        if let Some(mut v) = self.viewer_ctrl.take() {
-                            v.stop();
-                        }
-                        if let Some(mut c) = self.host_ctrl.take() {
-                            c.stop();
-                        }
-                    }
-                }
-
-                let lb_label = if snap.hosting || snap.service_running {
-                    "  Open Local Test Stream Window  "
-                } else {
-                    "  Start & Open Local Test Stream Window  "
-                };
-                if ui.add(egui::Button::new(lb_label).fill(egui::Color32::from_rgb(45, 110, 200))).clicked() {
-                    self.start_local_loopback_test(&ctx);
-                }
-
-                if ui.button("Refresh Displays").clicked() {
-                    crate::win::diag::refresh_system_sections(&self.shared);
-                }
-
-                if snap.vdd_installed && !snap.monitors.iter().any(|m| m.is_virtual) {
-                    if ui.button("Enable Virtual Display (Extend)").clicked() {
-                        crate::win::diag::spawn_enable_virtual_display(self.shared.clone(), ctx.clone());
-                    }
-                }
-            });
-
-            if snap.vdd_installed && !snap.monitors.iter().any(|m| m.is_virtual) {
-                ui.colored_label(
-                    egui::Color32::from_rgb(245, 195, 75),
-                    "Reach Virtual Display is installed but currently disabled in Windows Display Settings. Click 'Enable Virtual Display (Extend)' or 'Start & Open Local Test Stream Window' to activate it.",
-                );
-            }
-
-            if snap.vdd_needs_update {
-                ui.add_space(4.0);
-                ui.group(|ui| {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(245, 175, 55),
-                        "Virtual display live-resize returned SETMODE_ACCESS_DENIED because your older ReachVDD driver is still installed.",
-                    );
-                    if ui.button("Update Virtual Display Driver Now (Admin UAC)").clicked() {
-                        match crate::win::vdd::launch_driver_install_uac() {
-                            Ok(p) => {
-                                self.clipboard_note = Some(format!(
-                                    "Opened driver updater ({}). Approve UAC, wait for completion, then click Refresh Displays.",
-                                    p.display()
-                                ));
-                            }
-                            Err(e) => self.clipboard_note = Some(format!("Driver launch error: {e:#}")),
-                        }
-                    }
-                });
-            }
-
-            let shown_ticket = snap.host_ticket.as_ref().or(snap.service_ticket.as_ref());
-            if let Some(ticket) = shown_ticket {
-                ui.add_space(8.0);
-                ui.group(|ui| {
-                    ui.strong(if snap.service_running {
-                        "Background Service Connection Code:"
-                    } else {
-                        "Connection Code (for internet / manual connect):"
-                    });
-                    ui.horizontal(|ui| {
-                        let mut preview = ticket.clone();
-                        ui.add(
-                            egui::TextEdit::singleline(&mut preview)
-                                .desired_width(420.0)
-                                .interactive(false),
+                        ui.label(
+                            egui::RichText::new(format!("Status: {}", snap.status_badge))
+                                .color(p.text_secondary),
                         );
-                        if ui.button("Copy Code").clicked() {
-                            self.copy_text(ticket, "Connection Code");
-                        }
                     });
+
                     if !snap.host_stats_line.is_empty() {
                         ui.monospace(&snap.host_stats_line);
                     }
-                    if snap.host_peer.is_some() && snap.host_path.is_known() {
-                        let (col, kind_lbl) = match snap.host_path.kind {
-                            PathKind::Direct => (egui::Color32::from_rgb(70, 210, 115), "Direct"),
-                            PathKind::Relay => (egui::Color32::from_rgb(245, 180, 65), "Relay"),
-                            PathKind::Unknown => (egui::Color32::LIGHT_GRAY, "Path"),
-                        };
-                        ui.colored_label(
-                            col,
-                            format!("● Connection Path ({kind_lbl}): {}", snap.host_path.label),
-                        );
-                    }
                     if !snap.host_audio_stats.is_empty() {
-                        ui.monospace(&snap.host_audio_stats);
-                    }
-                    if !snap.host_mic_stats.is_empty() {
-                        ui.monospace(&snap.host_mic_stats);
+                        ui.label(
+                            egui::RichText::new(format!("Audio: {}", snap.host_audio_stats))
+                                .size(12.0)
+                                .color(p.text_muted),
+                        );
                     }
                     if snap.host_gamepad_count > 0 {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(120, 215, 255),
-                            format!(
-                                "🎮 Active Virtual Xbox 360 Controllers: {} ({})",
-                                snap.host_gamepad_count,
-                                if snap.vigem_available { "ViGEmBus" } else { "Driver missing" }
-                            ),
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Virtual Gamepads Active: {}",
+                                snap.host_gamepad_count
+                            ))
+                            .size(12.0)
+                            .color(p.accent_fg),
                         );
                     }
-                    if snap.host_resize_frozen {
-                        let app_name = snap.host_fullscreen_app.as_deref().unwrap_or("Fullscreen App");
-                        ui.colored_label(
-                            egui::Color32::from_rgb(245, 175, 55),
-                            format!("❄ Virtual display resize FROZEN while '{app_name}' is fullscreen"),
-                        );
-                    }
-                });
-            }
 
-            if let Some((ok, msg)) = &snap.pairing_feedback {
-                ui.add_space(4.0);
-                let col = if *ok {
-                    egui::Color32::from_rgb(100, 220, 130)
-                } else {
-                    egui::Color32::from_rgb(245, 165, 85)
-                };
-                ui.colored_label(col, msg);
-            }
-
-            ui.add_space(8.0);
-            ui.group(|ui| {
-                ui.strong("Pair New Device (One-Time PIN / QR Code)");
-                if !snap.hosting {
-                    ui.weak("Start Hosting above to generate a 6-digit pairing PIN & QR code. Unpaired devices are automatically rejected.");
-                } else if let Some(pair) = &snap.active_pairing {
-                    let rem = pair.expires_at_unix.saturating_sub(reach_net::trust::now_unix_secs());
-                    let mins = rem / 60;
-                    let secs = rem % 60;
-                    ui.horizontal(|ui| {
-                        draw_qr_code(ui, pair.qr_size, &pair.qr_modules, 168.0);
-                        ui.vertical(|ui| {
-                            ui.label("Enter this 6-digit PIN on the connecting device (or copy the pairing code):");
-                            ui.label(
-                                egui::RichText::new(&pair.pin_display)
-                                    .size(30.0)
-                                    .monospace()
-                                    .strong()
-                                    .color(egui::Color32::from_rgb(120, 215, 255)),
-                            );
-                            ui.weak(format!("Expires in {mins}m {secs:02}s (single-use, max 5 tries)"));
-                            ui.add_space(4.0);
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.button("Copy Pairing Code (reachpair1:...)").clicked() {
-                                    self.copy_text(&pair.pairing_code, "Pairing Code");
-                                }
-                                if ui.button("New PIN").clicked() {
-                                    if let Some(hc) = &self.host_ctrl {
-                                        if let Err(e) = hc.start_pairing(&self.shared) {
-                                            self.clipboard_note = Some(format!("Pairing error: {e:#}"));
+                    if let Some(ticket) = &snap.host_ticket {
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Connection Ticket:");
+                            if ui.button("Copy Ticket").clicked() {
+                                ctx.copy_text(ticket.clone());
+                                self.clipboard_note = Some("Copied Linux host ticket!".into());
+                            }
+                            if self.linux_host_ctrl.is_some() && snap.active_pairing.is_none() {
+                                if ui
+                                    .add(theme::filled_button(
+                                        "Pair New Device (6-digit PIN + QR)",
+                                        p.accent_fill,
+                                        p.accent_on_fill,
+                                    ))
+                                    .clicked()
+                                {
+                                    if let Some(ctrl) = &self.linux_host_ctrl {
+                                        if let Err(e) = ctrl.start_pairing(&self.shared) {
+                                            self.clipboard_note = Some(format!("Pair failed: {e:#}"));
                                         }
                                     }
                                 }
-                                if ui.button("Cancel Pairing").clicked() {
-                                    if let Some(hc) = &self.host_ctrl {
-                                        hc.cancel_pairing(&self.shared);
+                            }
+                        });
+                        let mut ro = ticket.clone();
+                        ui.add(egui::TextEdit::singleline(&mut ro).desired_width(f32::INFINITY));
+                    }
+
+                    if let Some(pair) = &snap.active_pairing {
+                        ui.separator();
+                        let rem = pair
+                            .expires_at_unix
+                            .saturating_sub(reach_net::trust::now_unix_secs());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("PIN: {}", pair.pin_display))
+                                        .size(28.0)
+                                        .monospace()
+                                        .strong()
+                                        .color(p.accent_fg),
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!("Expires in {}s", rem))
+                                        .size(12.0)
+                                        .color(p.text_secondary),
+                                );
+                                ui.horizontal(|ui| {
+                                    if ui.button("Copy Pairing Code").clicked() {
+                                        ctx.copy_text(pair.pairing_code.clone());
+                                        self.clipboard_note = Some("Copied pairing code!".into());
                                     }
-                                }
+                                    if ui.button("Cancel Pairing").clicked() {
+                                        if let Some(ctrl) = &self.linux_host_ctrl {
+                                            ctrl.cancel_pairing(&self.shared);
+                                        }
+                                    }
+                                });
                             });
+                            draw_qr_code(ui, pair.qr_size, &pair.qr_modules, 148.0);
+                        });
+                    }
+
+                    ui.separator();
+                    ui.collapsing("Stream Settings (takes effect next Start)", |ui| {
+                        let mut g = self.shared.lock().unwrap();
+                        let s = &mut g.host_settings;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Target Output:");
+                            let cur_lbl =
+                                if s.target_device.is_empty() || s.target_device == "AUTO_VIRTUAL" {
+                                    "Auto (Hyprland Virtual Display)".to_string()
+                                } else {
+                                    s.target_device.clone()
+                                };
+                            egui::ComboBox::from_id_salt("linux_host_output")
+                                .selected_text(cur_lbl)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut s.target_device,
+                                        String::new(),
+                                        "Auto (Hyprland Virtual Display)",
+                                    );
+                                    for m in &snap.monitors {
+                                        ui.selectable_value(
+                                            &mut s.target_device,
+                                            m.device_name.clone(),
+                                            m.display_label(),
+                                        );
+                                    }
+                                });
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Codec:");
+                            egui::ComboBox::from_id_salt("linux_host_codec")
+                                .selected_text(s.codec.label())
+                                .show_ui(ui, |ui| {
+                                    for c in [
+                                        CodecChoice::Auto,
+                                        CodecChoice::Av1,
+                                        CodecChoice::Hevc,
+                                        CodecChoice::H264,
+                                    ] {
+                                        ui.selectable_value(&mut s.codec, c, c.label());
+                                    }
+                                });
+                        });
+                        ui.add(
+                            egui::Slider::new(&mut s.bitrate_mbps, 5..=120)
+                                .text("Max Bitrate (Mbps)"),
+                        );
+                        ui.horizontal(|ui| {
+                            let fps_label = if s.target_fps == 0 {
+                                "Auto (Match Client)".to_string()
+                            } else {
+                                format!("{} Hz", s.target_fps)
+                            };
+                            egui::ComboBox::from_label("Target Refresh")
+                                .selected_text(fps_label)
+                                .show_ui(ui, |ui| {
+                                    for (hz, lbl) in [
+                                        (0u32, "Auto (Match Client)"),
+                                        (60, "60 Hz"),
+                                        (120, "120 Hz"),
+                                        (144, "144 Hz"),
+                                    ] {
+                                        ui.selectable_value(&mut s.target_fps, hz, lbl);
+                                    }
+                                });
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.checkbox(&mut s.adaptive_bitrate, "Adaptive Bitrate & FEC");
+                            ui.checkbox(&mut s.hdr_p010, "HDR 10-bit (P010 HEVC/AV1)");
+                            ui.checkbox(
+                                &mut s.enable_audio,
+                                "Stream Desktop Audio (PipeWire Monitor)",
+                            );
+                            ui.checkbox(&mut s.enable_gamepads, "Virtual Gamepads (uinput)");
+                            ui.checkbox(&mut s.live_resize_virtual, "Live Client-Driven Resize");
+                            ui.checkbox(&mut s.freeze_on_fullscreen, "Freeze Resize in Fullscreen");
                         });
                     });
-                } else {
-                    ui.horizontal(|ui| {
-                        let btn = egui::Button::new("  Pair New Device (PIN / QR)  ")
-                            .fill(egui::Color32::from_rgb(55, 115, 200));
-                        if ui.add(btn).clicked() {
-                            if let Some(hc) = &self.host_ctrl {
-                                if let Err(e) = hc.start_pairing(&self.shared) {
-                                    self.clipboard_note = Some(format!("Pairing error: {e:#}"));
-                                }
-                            }
-                        }
-                        ui.weak("Generates a 5-minute 6-digit PIN + QR code.");
-                    });
-                }
-            });
 
-            ui.add_space(8.0);
-            ui.group(|ui| {
-                ui.strong(format!("Paired & Trusted Devices ({})", snap.trusted_peers.len()));
-                if snap.trusted_peers.is_empty() {
-                    ui.weak("No remote devices paired yet. Unpaired devices are rejected cleanly until paired with a PIN.");
-                } else {
-                    for peer in &snap.trusted_peers {
-                        ui.horizontal(|ui| {
-                            ui.label(format!("• {} ({})", peer.name, short_id(&peer.endpoint_id)));
-                            let revoke_btn = egui::Button::new("Revoke")
-                                .fill(egui::Color32::from_rgb(165, 55, 55));
-                            if ui.add(revoke_btn).clicked() {
-                                let res = if let Some(hc) = &self.host_ctrl {
-                                    hc.revoke_peer(&peer.endpoint_id, &self.shared)
-                                } else {
-                                    crate::win::host::revoke_peer_offline(&peer.endpoint_id, &self.shared)
-                                };
-                                match res {
-                                    Ok(()) => {
-                                        self.clipboard_note =
-                                            Some(format!("Revoked access for {}", peer.name));
+                    if !snap.trusted_peers.is_empty() {
+                        ui.separator();
+                        ui.collapsing(
+                            format!("Trusted Devices ({})", snap.trusted_peers.len()),
+                            |ui| {
+                                for peer in &snap.trusted_peers {
+                                    ui.horizontal(|ui| {
+                                        ui.label(format!(
+                                            "{} ({})",
+                                            peer.name,
+                                            short_id(&peer.endpoint_id)
+                                        ));
+                                        if ui
+                                            .add(theme::filled_button(
+                                                "Revoke",
+                                                p.danger_fill,
+                                                p.danger_on_fill,
+                                            ))
+                                            .clicked()
+                                        {
+                                            if let Some(ctrl) = &self.linux_host_ctrl {
+                                                let _ = ctrl
+                                                    .revoke_peer(&peer.endpoint_id, &self.shared);
+                                            } else {
+                                                let _ = crate::linux::host::revoke_peer_offline(
+                                                    &peer.endpoint_id,
+                                                    &self.shared,
+                                                );
+                                            }
+                                        }
+                                    });
+                                }
+                            },
+                        );
+                    }
+                },
+            );
+
+            theme::section_card(
+                ui,
+                p,
+                "Hyprland Outputs & Virtual Display",
+                Some("Manual headless output probe & resize test"),
+                |ui| {
+                    if !snap.hyprland_status.is_empty() {
+                        ui.monospace(&snap.hyprland_status);
+                    } else {
+                        ui.label(
+                            egui::RichText::new("Click Refresh Outputs to probe Hyprland IPC.")
+                                .color(p.text_secondary),
+                        );
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if self.hypr_vdd.is_none() {
+                            let btn = theme::filled_button(
+                                "  Create Headless Virtual Display (Reach-1)  ",
+                                p.success_fill,
+                                p.success_on_fill,
+                            );
+                            if ui.add(btn).clicked() {
+                                match crate::linux::hyprland::HyprlandIpc::discover().and_then(
+                                    |ipc| {
+                                        crate::linux::hyprland::HyprlandVirtualDisplay::create(
+                                            ipc, "Reach-1",
+                                        )
+                                    },
+                                ) {
+                                    Ok(vdd) => {
+                                        let name = vdd.output_name().to_string();
+                                        if let Ok(mut g) = self.shared.lock() {
+                                            g.hyprland_virtual_output = Some(name.clone());
+                                        }
+                                        self.hypr_vdd = Some(vdd);
+                                        crate::linux::diag::run_all_probes(&self.shared);
+                                        self.clipboard_note = Some(format!(
+                                            "Created Hyprland headless output {name}."
+                                        ));
                                     }
                                     Err(e) => {
-                                        self.clipboard_note = Some(format!("Revoke failed: {e:#}"));
+                                        self.clipboard_note =
+                                            Some(format!("Hyprland headless create failed: {e:#}"));
+                                    }
+                                }
+                            }
+                        } else {
+                            let btn = theme::filled_button(
+                                "  Remove Virtual Display  ",
+                                p.danger_fill,
+                                p.danger_on_fill,
+                            );
+                            if ui.add(btn).clicked() {
+                                if let Some(mut vdd) = self.hypr_vdd.take() {
+                                    let _ = vdd.remove();
+                                }
+                                if let Ok(mut g) = self.shared.lock() {
+                                    g.hyprland_virtual_output = None;
+                                }
+                                crate::linux::diag::run_all_probes(&self.shared);
+                                self.clipboard_note =
+                                    Some("Removed Hyprland virtual display.".into());
+                            }
+                        }
+                        if ui.button("Refresh Outputs").clicked() {
+                            crate::linux::diag::run_all_probes(&self.shared);
+                        }
+                    });
+
+                    if let Some(vdd) = &mut self.hypr_vdd {
+                        ui.separator();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Width:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.hypr_test_w)
+                                    .range(640..=7680)
+                                    .speed(8),
+                            );
+                            ui.label("Height:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.hypr_test_h)
+                                    .range(480..=4320)
+                                    .speed(8),
+                            );
+                            ui.label("Scale %:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.hypr_test_scale_pct)
+                                    .range(50..=400)
+                                    .speed(5),
+                            );
+                            if ui.button("Apply Size & Scale").clicked() {
+                                let req = reach_proto::control::DisplayRequest {
+                                    width: self.hypr_test_w,
+                                    height: self.hypr_test_h,
+                                    scale_permille: self.hypr_test_scale_pct * 10,
+                                    refresh_mhz: 60_000,
+                                };
+                                match vdd.apply_display_request(req) {
+                                    Ok(ap) => {
+                                        crate::linux::diag::run_all_probes(&self.shared);
+                                        self.clipboard_note = Some(format!(
+                                            "Applied {} -> {}x{} scale {:.2} in {:.1} ms",
+                                            ap.output_name,
+                                            ap.width,
+                                            ap.height,
+                                            ap.scale,
+                                            ap.elapsed_ms
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        self.clipboard_note = Some(format!("Resize failed: {e:#}"));
+                                    }
+                                }
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            for (lbl, pw, ph, psc) in [
+                                ("1920x1080 @ 100%", 1920u32, 1080u32, 100u16),
+                                ("1718x1398 @ 125%", 1718, 1398, 125),
+                                ("2560x1440 @ 150%", 2560, 1440, 150),
+                            ] {
+                                if ui.button(lbl).clicked() {
+                                    self.hypr_test_w = pw;
+                                    self.hypr_test_h = ph;
+                                    self.hypr_test_scale_pct = psc;
+                                    let req = reach_proto::control::DisplayRequest {
+                                        width: pw,
+                                        height: ph,
+                                        scale_permille: psc * 10,
+                                        refresh_mhz: 60_000,
+                                    };
+                                    if let Ok(ap) = vdd.apply_display_request(req) {
+                                        crate::linux::diag::run_all_probes(&self.shared);
+                                        self.clipboard_note = Some(format!(
+                                            "Applied {} -> {}x{} scale {:.2} in {:.1} ms",
+                                            ap.output_name,
+                                            ap.width,
+                                            ap.height,
+                                            ap.scale,
+                                            ap.elapsed_ms
+                                        ));
                                     }
                                 }
                             }
                         });
                     }
-                }
-            });
+                },
+            );
+            return;
+        }
 
+        #[cfg(all(not(windows), not(target_os = "linux")))]
+        {
+            let _ = (ctx, snap, p);
+            ui.label("Hosting is supported on Windows and Linux (Hyprland).");
+            return;
+        }
+
+        #[cfg(windows)]
+        {
+            ui.heading("Host This Windows PC");
+            ui.label(
+                egui::RichText::new(format!(
+                    "This PC: {} ({}) — Start hosting, pair your Linux/Android device once, then connect anytime.",
+                    snap.device_name,
+                    short_id(&snap.device_id)
+                ))
+                .color(p.text_secondary),
+            );
             ui.add_space(10.0);
-            ui.group(|ui| {
-                ui.strong("Stream Settings");
-                let mut g = self.shared.lock().unwrap();
-                let monitors = g.monitors.clone();
-                let s = &mut g.host_settings;
 
-                let cur_label = monitors
-                    .iter()
-                    .find(|m| m.device_name == s.target_device)
-                    .map(|m| m.display_label())
-                    .unwrap_or_else(|| s.target_device.clone());
-                egui::ComboBox::from_label("Target Display")
-                    .selected_text(cur_label)
-                    .show_ui(ui, |ui| {
-                        for m in &monitors {
-                            ui.selectable_value(&mut s.target_device, m.device_name.clone(), m.display_label());
+            theme::section_card(
+                ui,
+                p,
+                "Broadcast & Connection Control",
+                Some("Host desktop capture, virtual display, audio, and local loopback verification"),
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if snap.service_running {
+                            theme::status_pill(
+                                ui,
+                                p.bg_elevated,
+                                p.success_fg,
+                                p.success_fg,
+                                "● ReachHost Background Service active (Login/Lock Screen/UAC supported)",
+                            );
+                        } else if !snap.hosting {
+                            let btn = theme::filled_button(
+                                "  Start Hosting  ",
+                                p.success_fill,
+                                p.success_on_fill,
+                            );
+                            if ui.add(btn).clicked() {
+                                let settings = self.shared.lock().unwrap().host_settings.clone();
+                                self.host_ctrl = Some(crate::win::host::HostController::start(
+                                    self.shared.clone(),
+                                    settings,
+                                    ctx.clone(),
+                                ));
+                            }
+                        } else {
+                            let btn = theme::filled_button(
+                                "  Stop Hosting  ",
+                                p.danger_fill,
+                                p.danger_on_fill,
+                            );
+                            if ui.add(btn).clicked() {
+                                self.open_loopback_when_ready = false;
+                                if let Some(mut v) = self.viewer_ctrl.take() {
+                                    v.stop();
+                                }
+                                if let Some(mut c) = self.host_ctrl.take() {
+                                    c.stop();
+                                }
+                            }
+                        }
+
+                        let lb_label = if snap.hosting || snap.service_running {
+                            "  Open Local Test Stream Window  "
+                        } else {
+                            "  Start & Open Local Test Stream Window  "
+                        };
+                        if ui
+                            .add(theme::filled_button(
+                                lb_label,
+                                p.accent_fill,
+                                p.accent_on_fill,
+                            ))
+                            .clicked()
+                        {
+                            self.start_local_loopback_test(&ctx);
+                        }
+
+                        if ui.button("Refresh Displays").clicked() {
+                            crate::win::diag::refresh_system_sections(&self.shared);
+                        }
+                        if ui.button("Copy NodeId").clicked() {
+                            self.copy_text(&snap.device_id, "NodeId");
+                        }
+
+                        if snap.vdd_installed && !snap.monitors.iter().any(|m| m.is_virtual) {
+                            if ui.button("Enable Virtual Display (Extend)").clicked() {
+                                crate::win::diag::spawn_enable_virtual_display(
+                                    self.shared.clone(),
+                                    ctx.clone(),
+                                );
+                            }
                         }
                     });
 
-                egui::ComboBox::from_label("Screen Capturer")
-                    .selected_text(s.capture_backend.label())
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut s.capture_backend, CaptureBackend::Wgc, CaptureBackend::Wgc.label());
-                        ui.selectable_value(&mut s.capture_backend, CaptureBackend::Dda, CaptureBackend::Dda.label());
-                    });
-
-                egui::ComboBox::from_label("Video Codec")
-                    .selected_text(s.codec.label())
-                    .show_ui(ui, |ui| {
-                        for c in [CodecChoice::Auto, CodecChoice::Av1, CodecChoice::Hevc, CodecChoice::H264] {
-                            ui.selectable_value(&mut s.codec, c, c.label());
-                        }
-                    });
-
-                ui.add(egui::Slider::new(&mut s.bitrate_mbps, 5..=120).text("Max Mbps bitrate"));
-                let host_fps_lbl = if s.target_fps == 0 {
-                    "Auto (Match Client)".to_string()
-                } else {
-                    format!("{} Hz", s.target_fps)
-                };
-                egui::ComboBox::from_label("Target Refresh Rate")
-                    .selected_text(host_fps_lbl)
-                    .show_ui(ui, |ui| {
-                        for (hz, lbl) in [(0u32, "Auto (Match Client)"), (60, "60 Hz"), (120, "120 Hz"), (144, "144 Hz")] {
-                            ui.selectable_value(&mut s.target_fps, hz, lbl);
-                        }
-                    });
-                ui.checkbox(&mut s.hdr_p010, "HDR 10-bit (P010 for HEVC / AV1)");
-                ui.checkbox(&mut s.adaptive_bitrate, "Adaptive Bitrate & FEC (auto-scale on congestion or packet loss)");
-                egui::ComboBox::from_label("Network Impairment Simulator")
-                    .selected_text(s.net_sim.label())
-                    .show_ui(ui, |ui| {
-                        for p in [
-                            NetSimPreset::Off,
-                            NetSimPreset::Loss2Pct,
-                            NetSimPreset::StarlinkJitter,
-                            NetSimPreset::Tight10Mbps,
-                        ] {
-                            ui.selectable_value(&mut s.net_sim, p, p.label());
-                        }
-                    });
-                ui.checkbox(&mut s.gpu_priority, "Raise GPU Scheduling Priority (recommended for games)");
-                ui.checkbox(&mut s.enable_audio, "Stream system audio (WASAPI Loopback -> Opus 5ms)");
-                ui.checkbox(&mut s.live_resize_virtual, "Live-resize Virtual Display to match client window");
-                ui.checkbox(&mut s.freeze_on_fullscreen, "Freeze Virtual Display resolution while a fullscreen game is active");
-                ui.checkbox(&mut s.solo_virtual_display, "Solo Virtual Display while streaming (turns off physical screens)");
-                ui.checkbox(&mut s.allow_clipboard, "Sync clipboard (text & images) with connected client");
-                ui.checkbox(&mut s.enable_gamepads, "Forward gamepads to virtual Xbox 360 controllers (ViGEmBus + rumble)");
-                ui.checkbox(&mut s.allow_client_mic, "Allow client microphone forwarding -> Virtual Mic (5ms Opus)");
-                let cur_mic_label = if s.virtual_mic_device_id.is_empty() {
-                    "Auto-detect Virtual Audio Cable (VB-CABLE / VoiceMeeter)".to_string()
-                } else {
-                    snap.audio_render_devices
-                        .iter()
-                        .find(|d| d.id == s.virtual_mic_device_id)
-                        .map(|d| d.name.clone())
-                        .unwrap_or_else(|| "Selected Device (missing)".to_string())
-                };
-                egui::ComboBox::from_label("Virtual Mic Output Device")
-                    .selected_text(cur_mic_label)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut s.virtual_mic_device_id,
-                            String::new(),
-                            "Auto-detect Virtual Audio Cable (VB-CABLE / VoiceMeeter)",
+                    if snap.vdd_installed && !snap.monitors.iter().any(|m| m.is_virtual) {
+                        ui.add_space(6.0);
+                        ui.colored_label(
+                            p.warning_fg,
+                            "Reach Virtual Display is installed but disabled in Windows Display Settings. Click 'Enable Virtual Display (Extend)' or 'Open Local Test Stream Window'.",
                         );
-                        for d in &snap.audio_render_devices {
-                            let lbl = if d.is_virtual_cable {
-                                format!("★ {} [Virtual Cable]", d.name)
+                    }
+
+                    if snap.vdd_needs_update {
+                        ui.add_space(6.0);
+                        theme::elevated_row_frame(p).show(ui, |ui| {
+                            ui.colored_label(
+                                p.warning_fg,
+                                "Virtual display live-resize returned SETMODE_ACCESS_DENIED because an older ReachVDD driver is still installed.",
+                            );
+                            if ui.button("Update Virtual Display Driver Now (Admin UAC)").clicked() {
+                                match crate::win::vdd::launch_driver_install_uac() {
+                                    Ok(path) => {
+                                        self.clipboard_note = Some(format!(
+                                            "Opened driver updater ({}). Approve UAC, wait for completion, then click Refresh Displays.",
+                                            path.display()
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        self.clipboard_note =
+                                            Some(format!("Driver launch error: {e:#}"))
+                                    }
+                                }
+                            }
+                        });
+                    }
+
+                    let shown_ticket = snap.host_ticket.as_ref().or(snap.service_ticket.as_ref());
+                    if let Some(ticket) = shown_ticket {
+                        ui.add_space(8.0);
+                        theme::elevated_row_frame(p).show(ui, |ui| {
+                            ui.strong(if snap.service_running {
+                                "Background Service Connection Code:"
                             } else {
-                                d.name.clone()
-                            };
-                            ui.selectable_value(&mut s.virtual_mic_device_id, d.id.clone(), lbl);
+                                "Connection Code (for internet / manual connect):"
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                let mut preview = ticket.clone();
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut preview)
+                                        .desired_width(420.0)
+                                        .interactive(false),
+                                );
+                                if ui.button("Copy Code").clicked() {
+                                    self.copy_text(ticket, "Connection Code");
+                                }
+                            });
+                            if !snap.host_stats_line.is_empty() {
+                                ui.monospace(&snap.host_stats_line);
+                            }
+                            if snap.host_peer.is_some() && snap.host_path.is_known() {
+                                let (col, kind_lbl) = match snap.host_path.kind {
+                                    PathKind::Direct => (p.success_fg, "Direct"),
+                                    PathKind::Relay => (p.warning_fg, "Relay"),
+                                    PathKind::Unknown => (p.text_secondary, "Path"),
+                                };
+                                ui.colored_label(
+                                    col,
+                                    format!("● Connection Path ({kind_lbl}): {}", snap.host_path.label),
+                                );
+                            }
+                            if !snap.host_audio_stats.is_empty() {
+                                ui.monospace(&snap.host_audio_stats);
+                            }
+                            if !snap.host_mic_stats.is_empty() {
+                                ui.monospace(&snap.host_mic_stats);
+                            }
+                            if snap.host_gamepad_count > 0 {
+                                ui.colored_label(
+                                    p.accent_fg,
+                                    format!(
+                                        "Active Virtual Xbox 360 Controllers: {} ({})",
+                                        snap.host_gamepad_count,
+                                        if snap.vigem_available {
+                                            "ViGEmBus"
+                                        } else {
+                                            "Driver missing"
+                                        }
+                                    ),
+                                );
+                            }
+                            if snap.host_resize_frozen {
+                                let app_name =
+                                    snap.host_fullscreen_app.as_deref().unwrap_or("Fullscreen App");
+                                ui.colored_label(
+                                    p.warning_fg,
+                                    format!(
+                                        "Virtual display resize FROZEN while '{app_name}' is fullscreen"
+                                    ),
+                                );
+                            }
+                        });
+                    }
+                },
+            );
+
+            if let Some((ok, msg)) = &snap.pairing_feedback {
+                let col = if *ok { p.success_fg } else { p.warning_fg };
+                ui.colored_label(col, msg);
+                ui.add_space(4.0);
+            }
+
+            theme::section_card(
+                ui,
+                p,
+                "Pair New Device (One-Time PIN / QR Code)",
+                Some("Unpaired devices are rejected cleanly until verified with a 6-digit PIN"),
+                |ui| {
+                    if !snap.hosting {
+                        ui.label(
+                            egui::RichText::new(
+                                "Start Hosting above to generate a 6-digit pairing PIN & QR code.",
+                            )
+                            .color(p.text_secondary),
+                        );
+                    } else if let Some(pair) = &snap.active_pairing {
+                        let rem = pair
+                            .expires_at_unix
+                            .saturating_sub(reach_net::trust::now_unix_secs());
+                        let mins = rem / 60;
+                        let secs = rem % 60;
+                        ui.horizontal_wrapped(|ui| {
+                            draw_qr_code(ui, pair.qr_size, &pair.qr_modules, 164.0);
+                            ui.vertical(|ui| {
+                                ui.label("Enter this 6-digit PIN on your remote device:");
+                                ui.label(
+                                    egui::RichText::new(&pair.pin_display)
+                                        .size(32.0)
+                                        .monospace()
+                                        .strong()
+                                        .color(p.accent_fg),
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Expires in {mins}m {secs:02}s (single-use, max 5 tries)"
+                                    ))
+                                    .size(12.0)
+                                    .color(p.text_secondary),
+                                );
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.button("Copy Pairing Code (reachpair1:...)").clicked() {
+                                        self.copy_text(&pair.pairing_code, "Pairing Code");
+                                    }
+                                    if ui.button("New PIN").clicked() {
+                                        if let Some(hc) = &self.host_ctrl {
+                                            if let Err(e) = hc.start_pairing(&self.shared) {
+                                                self.clipboard_note =
+                                                    Some(format!("Pairing error: {e:#}"));
+                                            }
+                                        }
+                                    }
+                                    if ui.button("Cancel Pairing").clicked() {
+                                        if let Some(hc) = &self.host_ctrl {
+                                            hc.cancel_pairing(&self.shared);
+                                        }
+                                    }
+                                });
+                            });
+                        });
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            let btn = theme::filled_button(
+                                "  Pair New Device (PIN / QR)  ",
+                                p.accent_fill,
+                                p.accent_on_fill,
+                            );
+                            if ui.add(btn).clicked() {
+                                if let Some(hc) = &self.host_ctrl {
+                                    if let Err(e) = hc.start_pairing(&self.shared) {
+                                        self.clipboard_note = Some(format!("Pairing error: {e:#}"));
+                                    }
+                                }
+                            }
+                            ui.label(
+                                egui::RichText::new("Generates a 5-minute 6-digit PIN + QR code.")
+                                    .color(p.text_secondary),
+                            );
+                        });
+                    }
+                },
+            );
+
+            theme::section_card(
+                ui,
+                p,
+                &format!("Paired & Trusted Devices ({})", snap.trusted_peers.len()),
+                None,
+                |ui| {
+                    if snap.trusted_peers.is_empty() {
+                        ui.label(
+                            egui::RichText::new(
+                                "No remote devices paired yet. Unpaired devices are rejected until paired with a PIN.",
+                            )
+                            .color(p.text_secondary),
+                        );
+                    } else {
+                        for peer in &snap.trusted_peers {
+                            theme::elevated_row_frame(p).show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.strong(&peer.name);
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "({})",
+                                            short_id(&peer.endpoint_id)
+                                        ))
+                                        .monospace()
+                                        .color(p.text_secondary),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let revoke_btn = theme::filled_button(
+                                                "Revoke",
+                                                p.danger_fill,
+                                                p.danger_on_fill,
+                                            );
+                                            if ui.add(revoke_btn).clicked() {
+                                                let res = if let Some(hc) = &self.host_ctrl {
+                                                    hc.revoke_peer(&peer.endpoint_id, &self.shared)
+                                                } else {
+                                                    crate::win::host::revoke_peer_offline(
+                                                        &peer.endpoint_id,
+                                                        &self.shared,
+                                                    )
+                                                };
+                                                match res {
+                                                    Ok(()) => {
+                                                        self.clipboard_note = Some(format!(
+                                                            "Revoked access for {}",
+                                                            peer.name
+                                                        ));
+                                                    }
+                                                    Err(e) => {
+                                                        self.clipboard_note =
+                                                            Some(format!("Revoke failed: {e:#}"));
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                            ui.add_space(4.0);
                         }
-                    });
-            });
+                    }
+                },
+            );
 
-            ui.add_space(6.0);
-            ui.group(|ui| {
-                let col = if snap.vigem_available {
-                    egui::Color32::from_rgb(70, 210, 115)
-                } else {
-                    egui::Color32::from_rgb(245, 180, 65)
-                };
-                let txt = if snap.vigem_status.is_empty() {
-                    "ViGEmBus Driver: Checking..."
-                } else {
-                    snap.vigem_status.as_str()
-                };
-                ui.colored_label(col, format!("🎮 {txt}"));
+            theme::section_card(
+                ui,
+                p,
+                "Stream Settings",
+                Some("Encoder, capture display, adaptive FEC, virtual display & audio configuration"),
+                |ui| {
+                    let mut g = self.shared.lock().unwrap();
+                    let monitors = g.monitors.clone();
+                    let s = &mut g.host_settings;
 
-                let mcol = if snap.virtual_mic_available {
-                    egui::Color32::from_rgb(70, 210, 115)
-                } else {
-                    egui::Color32::from_rgb(245, 180, 65)
-                };
-                let mtxt = if snap.virtual_mic_status.is_empty() {
-                    "Virtual Mic Sink: Checking..."
-                } else {
-                    snap.virtual_mic_status.as_str()
-                };
-                ui.colored_label(mcol, format!("🎙 {mtxt}"));
-            });
+                    let cur_label = monitors
+                        .iter()
+                        .find(|m| m.device_name == s.target_device)
+                        .map(|m| m.display_label())
+                        .unwrap_or_else(|| s.target_device.clone());
+                    egui::ComboBox::from_label("Target Display")
+                        .selected_text(cur_label)
+                        .show_ui(ui, |ui| {
+                            for m in &monitors {
+                                ui.selectable_value(
+                                    &mut s.target_device,
+                                    m.device_name.clone(),
+                                    m.display_label(),
+                                );
+                            }
+                        });
 
-            ui.add_space(8.0);
-            self.ui_relay_config_box(ui, snap);
+                    egui::ComboBox::from_label("Screen Capturer")
+                        .selected_text(s.capture_backend.label())
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut s.capture_backend,
+                                CaptureBackend::Wgc,
+                                CaptureBackend::Wgc.label(),
+                            );
+                            ui.selectable_value(
+                                &mut s.capture_backend,
+                                CaptureBackend::Dda,
+                                CaptureBackend::Dda.label(),
+                            );
+                        });
+
+                    egui::ComboBox::from_label("Video Codec")
+                        .selected_text(s.codec.label())
+                        .show_ui(ui, |ui| {
+                            for c in [
+                                CodecChoice::Auto,
+                                CodecChoice::Av1,
+                                CodecChoice::Hevc,
+                                CodecChoice::H264,
+                            ] {
+                                ui.selectable_value(&mut s.codec, c, c.label());
+                            }
+                        });
+
+                    ui.add(
+                        egui::Slider::new(&mut s.bitrate_mbps, 5..=120).text("Max Mbps bitrate"),
+                    );
+                    let host_fps_lbl = if s.target_fps == 0 {
+                        "Auto (Match Client)".to_string()
+                    } else {
+                        format!("{} Hz", s.target_fps)
+                    };
+                    egui::ComboBox::from_label("Target Refresh Rate")
+                        .selected_text(host_fps_lbl)
+                        .show_ui(ui, |ui| {
+                            for (hz, lbl) in [
+                                (0u32, "Auto (Match Client)"),
+                                (60, "60 Hz"),
+                                (120, "120 Hz"),
+                                (144, "144 Hz"),
+                            ] {
+                                ui.selectable_value(&mut s.target_fps, hz, lbl);
+                            }
+                        });
+                    ui.checkbox(&mut s.hdr_p010, "HDR 10-bit (P010 for HEVC / AV1)");
+                    ui.checkbox(
+                        &mut s.adaptive_bitrate,
+                        "Adaptive Bitrate & FEC (auto-scale on congestion or packet loss)",
+                    );
+                    egui::ComboBox::from_label("Network Impairment Simulator")
+                        .selected_text(s.net_sim.label())
+                        .show_ui(ui, |ui| {
+                            for preset in [
+                                NetSimPreset::Off,
+                                NetSimPreset::Loss2Pct,
+                                NetSimPreset::StarlinkJitter,
+                                NetSimPreset::Tight10Mbps,
+                            ] {
+                                ui.selectable_value(&mut s.net_sim, preset, preset.label());
+                            }
+                        });
+                    ui.checkbox(
+                        &mut s.gpu_priority,
+                        "Raise GPU Scheduling Priority (recommended for games)",
+                    );
+                    ui.checkbox(
+                        &mut s.enable_audio,
+                        "Stream system audio (WASAPI Loopback -> Opus 5ms)",
+                    );
+                    ui.checkbox(
+                        &mut s.live_resize_virtual,
+                        "Live-resize Virtual Display to match client window",
+                    );
+                    ui.checkbox(
+                        &mut s.freeze_on_fullscreen,
+                        "Freeze Virtual Display resolution while a fullscreen game is active",
+                    );
+                    ui.checkbox(
+                        &mut s.solo_virtual_display,
+                        "Solo Virtual Display while streaming (turns off physical screens)",
+                    );
+                    ui.checkbox(
+                        &mut s.allow_clipboard,
+                        "Sync clipboard (text & images) with connected client",
+                    );
+                    ui.checkbox(
+                        &mut s.enable_gamepads,
+                        "Forward gamepads to virtual Xbox 360 controllers (ViGEmBus + rumble)",
+                    );
+                    ui.checkbox(
+                        &mut s.allow_client_mic,
+                        "Allow client microphone forwarding -> Virtual Mic (5ms Opus)",
+                    );
+
+                    let cur_mic_label = if s.virtual_mic_device_id.is_empty() {
+                        "Auto-detect Virtual Audio Cable (VB-CABLE / VoiceMeeter)".to_string()
+                    } else {
+                        snap.audio_render_devices
+                            .iter()
+                            .find(|d| d.id == s.virtual_mic_device_id)
+                            .map(|d| d.name.clone())
+                            .unwrap_or_else(|| "Selected Device (missing)".to_string())
+                    };
+                    egui::ComboBox::from_label("Virtual Mic Output Device")
+                        .selected_text(cur_mic_label)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut s.virtual_mic_device_id,
+                                String::new(),
+                                "Auto-detect Virtual Audio Cable (VB-CABLE / VoiceMeeter)",
+                            );
+                            for d in &snap.audio_render_devices {
+                                let lbl = if d.is_virtual_cable {
+                                    format!("★ {} [Virtual Cable]", d.name)
+                                } else {
+                                    d.name.clone()
+                                };
+                                ui.selectable_value(&mut s.virtual_mic_device_id, d.id.clone(), lbl);
+                            }
+                        });
+
+                    ui.add_space(6.0);
+                    let vcol = if snap.vigem_available {
+                        p.success_fg
+                    } else {
+                        p.warning_fg
+                    };
+                    let vtxt = if snap.vigem_status.is_empty() {
+                        "ViGEmBus Driver: Checking..."
+                    } else {
+                        snap.vigem_status.as_str()
+                    };
+                    ui.colored_label(vcol, format!("Gamepad Driver: {vtxt}"));
+
+                    let mcol = if snap.virtual_mic_available {
+                        p.success_fg
+                    } else {
+                        p.warning_fg
+                    };
+                    let mtxt = if snap.virtual_mic_status.is_empty() {
+                        "Virtual Mic Sink: Checking..."
+                    } else {
+                        snap.virtual_mic_status.as_str()
+                    };
+                    ui.colored_label(mcol, format!("Virtual Mic Sink: {mtxt}"));
+                },
+            );
+
+            self.ui_relay_config_box(ui, &snap, p);
         }
     }
 
-    fn ui_relay_config_box(&mut self, ui: &mut egui::Ui, snap: &crate::state::SharedState) {
-        ui.group(|ui| {
-            ui.strong("Internet Relay (n0 Default or Self-Hosted VPS)");
-            ui.label(format!("Active Relay Mode: {}", snap.relay_mode_label));
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.relay_url_input)
-                        .hint_text("https://relay.yourdomain.com/ (leave blank for n0 public relays)")
-                        .desired_width(380.0),
+    fn ui_relay_config_box(
+        &mut self,
+        ui: &mut egui::Ui,
+        snap: &crate::state::SharedState,
+        p: Palette,
+    ) {
+        theme::section_card(
+            ui,
+            p,
+            "Internet Relay",
+            Some("Use n0 default public relays or point to a self-hosted iroh-relay VPS"),
+            |ui| {
+                ui.label(format!("Active Relay Mode: {}", snap.relay_mode_label));
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.relay_url_input)
+                            .hint_text("https://relay.yourdomain.com/ (blank = n0 public relays)")
+                            .desired_width(380.0),
+                    );
+                    if ui.button("Save Relay URL").clicked() {
+                        let raw = self.relay_url_input.trim().to_string();
+                        let arg = if raw.is_empty() {
+                            None
+                        } else {
+                            Some(raw.as_str())
+                        };
+                        match RelaySettingsStore::load(crate::identity::relay_config_path(false))
+                            .and_then(|mut s| s.set_custom_url(arg))
+                        {
+                            Ok(_saved) => {
+                                #[cfg(windows)]
+                                if let Ok(mut svc_store) =
+                                    RelaySettingsStore::load(crate::identity::relay_config_path(true))
+                                {
+                                    let _ = svc_store.set_custom_url(_saved.as_deref());
+                                }
+                                let (_m, label, url_str) =
+                                    crate::net_cfg::configured_relay_mode(false);
+                                self.relay_url_input = url_str.clone();
+                                if let Ok(mut g) = self.shared.lock() {
+                                    g.relay_mode_label = label.clone();
+                                    g.custom_relay_url = url_str;
+                                }
+                                self.clipboard_note = Some(format!(
+                                    "Saved relay mode: {label} (restart hosting if currently active)."
+                                ));
+                            }
+                            Err(e) => {
+                                self.clipboard_note = Some(format!("Invalid relay URL: {e:#}"));
+                            }
+                        }
+                    }
+                    if ui.button("Reset to n0 Default").clicked() {
+                        if let Ok(mut s) =
+                            RelaySettingsStore::load(crate::identity::relay_config_path(false))
+                        {
+                            let _ = s.set_custom_url(None);
+                        }
+                        #[cfg(windows)]
+                        if let Ok(mut svc_store) =
+                            RelaySettingsStore::load(crate::identity::relay_config_path(true))
+                        {
+                            let _ = svc_store.set_custom_url(None);
+                        }
+                        let (_m, label, url_str) = crate::net_cfg::configured_relay_mode(false);
+                        self.relay_url_input.clear();
+                        if let Ok(mut g) = self.shared.lock() {
+                            g.relay_mode_label = label.clone();
+                            g.custom_relay_url = url_str;
+                        }
+                        self.clipboard_note = Some("Reset to n0 Public Relays (Auto).".into());
+                    }
+                });
+                ui.label(
+                    egui::RichText::new(
+                        "Self-host bundle: deploy/relay/ (iroh-relay Docker Compose + systemd + TLS).",
+                    )
+                    .size(12.0)
+                    .color(p.text_muted),
                 );
-                if ui.button("Save Relay URL").clicked() {
-                    let raw = self.relay_url_input.trim().to_string();
-                    let arg = if raw.is_empty() { None } else { Some(raw.as_str()) };
-                    match RelaySettingsStore::load(crate::identity::relay_config_path(false))
-                        .and_then(|mut s| s.set_custom_url(arg))
-                    {
-                        Ok(_saved) => {
-                            #[cfg(windows)]
-                            if let Ok(mut svc_store) =
-                                RelaySettingsStore::load(crate::identity::relay_config_path(true))
-                            {
-                                let _ = svc_store.set_custom_url(_saved.as_deref());
-                            }
-                            let (_m, label, url_str) = crate::net_cfg::configured_relay_mode(false);
-                            self.relay_url_input = url_str.clone();
-                            if let Ok(mut g) = self.shared.lock() {
-                                g.relay_mode_label = label.clone();
-                                g.custom_relay_url = url_str;
-                            }
-                            self.clipboard_note = Some(format!(
-                                "Saved relay mode: {label} (restart hosting if currently active)."
-                            ));
-                        }
-                        Err(e) => {
-                            self.clipboard_note = Some(format!("Invalid relay URL: {e:#}"));
-                        }
-                    }
-                }
-                if ui.button("Reset to n0 Default").clicked() {
-                    if let Ok(mut s) =
-                        RelaySettingsStore::load(crate::identity::relay_config_path(false))
-                    {
-                        let _ = s.set_custom_url(None);
-                    }
-                    #[cfg(windows)]
-                    if let Ok(mut svc_store) =
-                        RelaySettingsStore::load(crate::identity::relay_config_path(true))
-                    {
-                        let _ = svc_store.set_custom_url(None);
-                    }
-                    let (_m, label, url_str) = crate::net_cfg::configured_relay_mode(false);
-                    self.relay_url_input.clear();
-                    if let Ok(mut g) = self.shared.lock() {
-                        g.relay_mode_label = label.clone();
-                        g.custom_relay_url = url_str;
-                    }
-                    self.clipboard_note = Some("Reset to n0 Public Relays (Auto).".into());
-                }
-            });
-            ui.weak("Self-host bundle: deploy/relay/ (iroh-relay Docker Compose + systemd + TLS).");
-        });
+            },
+        );
     }
 
-    fn ui_connect(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, snap: &crate::state::SharedState) {
+    fn ui_connect(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        snap: &crate::state::SharedState,
+        p: Palette,
+    ) {
         ui.heading("Connect to a Host PC");
-        ui.label(format!(
-            "This Device: {} ({})",
-            snap.device_name,
-            short_id(&snap.device_id)
-        ));
+        ui.label(
+            egui::RichText::new(format!(
+                "This Device: {} ({})",
+                snap.device_name,
+                short_id(&snap.device_id)
+            ))
+            .color(p.text_secondary),
+        );
         if !snap.client_status_line.is_empty() {
             ui.monospace(&snap.client_status_line);
         }
+        ui.add_space(6.0);
+
         if snap.streaming_client {
             if snap.client_path.is_known() {
                 let (col, kind_lbl) = match snap.client_path.kind {
-                    PathKind::Direct => (egui::Color32::from_rgb(70, 210, 115), "Direct"),
-                    PathKind::Relay => (egui::Color32::from_rgb(245, 180, 65), "Relay"),
-                    PathKind::Unknown => (egui::Color32::LIGHT_GRAY, "Path"),
+                    PathKind::Direct => (p.success_fg, "Direct"),
+                    PathKind::Relay => (p.warning_fg, "Relay"),
+                    PathKind::Unknown => (p.text_secondary, "Path"),
                 };
                 ui.colored_label(
                     col,
@@ -1218,135 +1788,154 @@ impl ReachApp {
                 );
             }
             if let Some(ctrl_tx) = &snap.client_ctrl_tx {
-                ui.group(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.strong("Live Capture Target (Multi-Monitor & Seamless App Windows)");
-                        if ui.small_button("Refresh Sources").clicked() {
-                            let _ = ctrl_tx.send(reach_proto::control::ClientMsg::ListCaptureSources);
+                theme::section_card(
+                    ui,
+                    p,
+                    "Live Capture Target (Multi-Monitor & Seamless App Windows)",
+                    Some("Shortcuts: Ctrl+Alt+N cycles monitors · Ctrl+Alt+1..9 jumps directly"),
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Refresh Sources").clicked() {
+                                let _ = ctrl_tx.send(reach_proto::control::ClientMsg::ListCaptureSources);
+                            }
+                        });
+                        if !snap.remote_monitors.is_empty() {
+                            ui.label("Host Monitors:");
+                            ui.horizontal_wrapped(|ui| {
+                                for (i, m) in snap.remote_monitors.iter().enumerate() {
+                                    let is_active = snap.remote_active_target.as_ref()
+                                        == Some(&reach_proto::control::CaptureTarget::Monitor(
+                                            m.id.clone(),
+                                        ));
+                                    let virt = if m.is_virtual {
+                                        " [VDD]"
+                                    } else if m.is_primary {
+                                        " [Primary]"
+                                    } else {
+                                        ""
+                                    };
+                                    let lbl = format!(
+                                        "{}: {} ({}x{}@{}Hz){virt}",
+                                        i + 1,
+                                        m.id,
+                                        m.width,
+                                        m.height,
+                                        m.refresh_hz
+                                    );
+                                    if ui.selectable_label(is_active, lbl).clicked() {
+                                        let _ = ctrl_tx.send(
+                                            reach_proto::control::ClientMsg::SelectCaptureTarget(
+                                                reach_proto::control::CaptureTarget::Monitor(
+                                                    m.id.clone(),
+                                                ),
+                                            ),
+                                        );
+                                    }
+                                }
+                            });
                         }
-                    });
-                    ui.small("Tip: Ctrl+Alt+N cycles host monitors; Ctrl+Alt+1..9 jumps directly to monitor N.");
-                    if !snap.remote_monitors.is_empty() {
-                        ui.label("Host Monitors:");
-                        ui.horizontal_wrapped(|ui| {
-                            for (i, m) in snap.remote_monitors.iter().enumerate() {
-                                let is_active = snap.remote_active_target.as_ref()
-                                    == Some(&reach_proto::control::CaptureTarget::Monitor(m.id.clone()));
-                                let virt = if m.is_virtual { " [VDD]" } else if m.is_primary { " [Primary]" } else { "" };
-                                let lbl = format!(
-                                    "{}: {} ({}x{}@{}Hz){virt}",
-                                    i + 1,
-                                    m.id,
-                                    m.width,
-                                    m.height,
-                                    m.refresh_hz
-                                );
-                                if ui.selectable_label(is_active, lbl).clicked() {
-                                    let _ = ctrl_tx.send(
-                                        reach_proto::control::ClientMsg::SelectCaptureTarget(
-                                            reach_proto::control::CaptureTarget::Monitor(m.id.clone()),
-                                        ),
-                                    );
+                        ui.label("Seamless App Windows (Per-App WGC):");
+                        if snap.remote_windows.is_empty() {
+                            ui.label(
+                                egui::RichText::new(
+                                    "None reported yet (click Refresh Sources, or host is Linux/single-output).",
+                                )
+                                .size(12.0)
+                                .color(p.text_muted),
+                            );
+                        } else {
+                            ui.horizontal_wrapped(|ui| {
+                                for w in &snap.remote_windows {
+                                    let is_active = snap.remote_active_target.as_ref()
+                                        == Some(&reach_proto::control::CaptureTarget::Window(w.hwnd));
+                                    let short_title: String = w.title.chars().take(36).collect();
+                                    let app = if w.app_name.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(" [{}]", w.app_name)
+                                    };
+                                    let lbl = format!("{short_title}{app} ({}x{})", w.width, w.height);
+                                    if ui.selectable_label(is_active, lbl).clicked() {
+                                        let _ = ctrl_tx.send(
+                                            reach_proto::control::ClientMsg::SelectCaptureTarget(
+                                                reach_proto::control::CaptureTarget::Window(w.hwnd),
+                                            ),
+                                        );
+                                    }
                                 }
-                            }
-                        });
-                    }
-                    ui.label("Seamless App Windows (Per-App WGC):");
-                    if snap.remote_windows.is_empty() {
-                        ui.small("None reported yet (click Refresh Sources, or host is Linux/single-output).");
-                    } else {
-                        ui.horizontal_wrapped(|ui| {
-                            for w in &snap.remote_windows {
-                                let is_active = snap.remote_active_target.as_ref()
-                                    == Some(&reach_proto::control::CaptureTarget::Window(w.hwnd));
-                                let short_title: String = w.title.chars().take(36).collect();
-                                let app = if w.app_name.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!(" [{}]", w.app_name)
-                                };
-                                let lbl = format!("{short_title}{app} ({}x{})", w.width, w.height);
-                                if ui.selectable_label(is_active, lbl).clicked() {
-                                    let _ = ctrl_tx.send(
-                                        reach_proto::control::ClientMsg::SelectCaptureTarget(
-                                            reach_proto::control::CaptureTarget::Window(w.hwnd),
-                                        ),
-                                    );
-                                }
-                            }
-                        });
-                    }
-                });
+                            });
+                        }
+                    },
+                );
             }
         }
+
         if let Some((ok, msg)) = &snap.pairing_feedback {
-            let col = if *ok {
-                egui::Color32::from_rgb(100, 220, 130)
-            } else {
-                egui::Color32::from_rgb(245, 165, 85)
-            };
+            let col = if *ok { p.success_fg } else { p.warning_fg };
             ui.colored_label(col, msg);
+            ui.add_space(4.0);
         }
-        ui.add_space(6.0);
 
         if let Some(prompt) = &snap.auth_prompt {
-            ui.group(|ui| {
-                ui.colored_label(
-                    egui::Color32::from_rgb(120, 205, 255),
-                    format!(
-                        "Device Pairing Required — {} ({})",
-                        prompt.host_name,
-                        short_id(&prompt.ticket.endpoint_id)
-                    ),
-                );
-                ui.label(&prompt.message);
-                let mut pin_edit = prompt.prefilled_pin.clone();
-                ui.horizontal(|ui| {
-                    ui.label("6-digit PIN:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut pin_edit)
-                            .hint_text("123456")
-                            .desired_width(110.0),
-                    );
-                    if pin_edit != prompt.prefilled_pin {
-                        if let Ok(mut g) = self.shared.lock() {
-                            if let Some(p) = g.auth_prompt.as_mut() {
-                                p.prefilled_pin = pin_edit.clone();
+            theme::section_card(
+                ui,
+                p,
+                &format!(
+                    "Device Pairing Required — {} ({})",
+                    prompt.host_name,
+                    short_id(&prompt.ticket.endpoint_id)
+                ),
+                Some(&prompt.message),
+                |ui| {
+                    let mut pin_edit = prompt.prefilled_pin.clone();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("6-digit PIN:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut pin_edit)
+                                .hint_text("123456")
+                                .desired_width(110.0),
+                        );
+                        if pin_edit != prompt.prefilled_pin {
+                            if let Ok(mut g) = self.shared.lock() {
+                                if let Some(prm) = g.auth_prompt.as_mut() {
+                                    prm.prefilled_pin = pin_edit.clone();
+                                }
                             }
                         }
-                    }
-                    let busy = snap.busy_task.is_some();
-                    let can_pair = !busy && pin_edit.chars().filter(|c| c.is_ascii_digit()).count() == 6;
-                    let pair_btn = egui::Button::new("  Confirm & Pair  ")
-                        .fill(egui::Color32::from_rgb(45, 145, 80));
-                    if ui.add_enabled(can_pair, pair_btn).clicked() {
-                        crate::pairing::spawn_pair_request(
-                            prompt.ticket.clone(),
-                            pin_edit,
-                            self.shared.clone(),
-                            ctx.clone(),
+                        let busy = snap.busy_task.is_some();
+                        let can_pair =
+                            !busy && pin_edit.chars().filter(|c| c.is_ascii_digit()).count() == 6;
+                        let pair_btn = theme::filled_button(
+                            "  Confirm & Pair  ",
+                            p.success_fill,
+                            p.success_on_fill,
                         );
-                    }
-                    if ui.button("Cancel").clicked() {
-                        if let Ok(mut g) = self.shared.lock() {
-                            g.auth_prompt = None;
+                        if ui.add_enabled(can_pair, pair_btn).clicked() {
+                            crate::pairing::spawn_pair_request(
+                                prompt.ticket.clone(),
+                                pin_edit,
+                                self.shared.clone(),
+                                ctx.clone(),
+                            );
                         }
-                    }
-                });
-            });
-            ui.add_space(6.0);
+                        if ui.button("Cancel").clicked() {
+                            if let Ok(mut g) = self.shared.lock() {
+                                g.auth_prompt = None;
+                            }
+                        }
+                    });
+                },
+            );
         }
 
         let lan_hosts = self.scanner.discovered_hosts();
 
-        // Sync fresh LAN tickets and online status into SavedHostStore + SharedState.
         {
             let mut ticket_changed = false;
             let mut g = self.shared.lock().unwrap();
-            // Clear stale OnlineLan states for hosts no longer seen on LAN.
-            for (id, st) in g.host_online_status.iter_mut() {
+            for (_id, st) in g.host_online_status.iter_mut() {
                 if matches!(st, HostOnlineState::OnlineLan { .. })
-                    && !lan_hosts.iter().any(|lh| &lh.ticket.endpoint_id == id)
+                    && !lan_hosts.iter().any(|lh| &lh.ticket.endpoint_id == _id)
                 {
                     *st = HostOnlineState::Unknown;
                 }
@@ -1382,10 +1971,13 @@ impl ReachApp {
         }
         let snap = self.shared.lock().unwrap().clone();
 
-        ui.group(|ui| {
-            ui.horizontal(|ui| {
-                ui.strong(format!("Saved Hosts — Launcher ({})", snap.saved_hosts.len()));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        theme::section_card(
+            ui,
+            p,
+            &format!("Saved Hosts ({})", snap.saved_hosts.len()),
+            Some("Configured hosts with per-device codec, refresh rate, and HDR preferences"),
+            |ui| {
+                ui.horizontal(|ui| {
                     let probe_list: Vec<_> = snap
                         .saved_hosts
                         .iter()
@@ -1408,464 +2000,768 @@ impl ReachApp {
                         );
                     }
                 });
-            });
 
-            if snap.saved_hosts.is_empty() {
-                ui.weak("No saved hosts yet. Connect to or pair with a host below to pin it to your launcher.");
-            } else {
-                for saved in &snap.saved_hosts {
-                    let online = snap
-                        .host_online_status
-                        .get(&saved.endpoint_id)
-                        .cloned()
-                        .unwrap_or(HostOnlineState::Unknown);
-                    let lan_match = lan_hosts
-                        .iter()
-                        .find(|lh| lh.ticket.endpoint_id == saved.endpoint_id);
-                    let ticket = lan_match
-                        .map(|lh| lh.ticket.clone())
-                        .unwrap_or_else(|| saved.last_ticket.clone());
+                if snap.saved_hosts.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "No saved hosts yet. Connect to or pair with a host below to pin it here.",
+                        )
+                        .color(p.text_secondary),
+                    );
+                } else {
+                    ui.add_space(6.0);
+                    for saved in &snap.saved_hosts {
+                        let online = snap
+                            .host_online_status
+                            .get(&saved.endpoint_id)
+                            .cloned()
+                            .unwrap_or(HostOnlineState::Unknown);
+                        let lan_match = lan_hosts
+                            .iter()
+                            .find(|lh| lh.ticket.endpoint_id == saved.endpoint_id);
+                        let ticket = lan_match
+                            .map(|lh| lh.ticket.clone())
+                            .unwrap_or_else(|| saved.last_ticket.clone());
 
-                    let (dot_col, status_txt) = match &online {
-                        HostOnlineState::OnlineLan { ip } => (
-                            egui::Color32::from_rgb(70, 200, 110),
-                            format!("● Online (LAN {ip})"),
-                        ),
-                        HostOnlineState::OnlineRemote { busy: true } => (
-                            egui::Color32::from_rgb(245, 180, 65),
-                            "● Online (In Session)".into(),
-                        ),
-                        HostOnlineState::OnlineRemote { busy: false } => (
-                            egui::Color32::from_rgb(70, 200, 110),
-                            "● Online (Remote)".into(),
-                        ),
-                        HostOnlineState::Checking => (
-                            egui::Color32::from_rgb(130, 190, 240),
-                            "◌ Checking...".into(),
-                        ),
-                        HostOnlineState::Offline => {
-                            (egui::Color32::GRAY, "○ Offline".into())
-                        }
-                        HostOnlineState::Unknown => {
-                            (egui::Color32::LIGHT_GRAY, "• Saved (Click Check)".into())
-                        }
-                    };
-
-                    ui.separator();
-                    ui.horizontal_wrapped(|ui| {
-                        ui.colored_label(dot_col, status_txt);
-                        ui.strong(&saved.name);
-                        ui.weak(format!("({})", short_id(&saved.endpoint_id)));
-                        if saved.paired {
-                            ui.colored_label(egui::Color32::from_rgb(110, 210, 140), "[Paired]");
-                        } else {
-                            ui.weak("[Unpaired]");
-                        }
-
-                        let action_label = if matches!(online, HostOnlineState::OnlineRemote { busy: true }) {
-                            "Take Over"
-                        } else {
-                            "Connect"
+                        let (dot_col, status_txt) = match &online {
+                            HostOnlineState::OnlineLan { ip } => {
+                                (p.success_fg, format!("● Online (LAN {ip})"))
+                            }
+                            HostOnlineState::OnlineRemote { busy: true } => {
+                                (p.warning_fg, "● Online (In Session)".into())
+                            }
+                            HostOnlineState::OnlineRemote { busy: false } => {
+                                (p.success_fg, "● Online (Remote)".into())
+                            }
+                            HostOnlineState::Checking => {
+                                (p.accent_fg, "◌ Checking...".into())
+                            }
+                            HostOnlineState::Offline => (p.text_muted, "○ Offline".into()),
+                            HostOnlineState::Unknown => {
+                                (p.text_secondary, "• Saved".into())
+                            }
                         };
-                        let conn_btn = egui::Button::new(action_label)
-                            .fill(egui::Color32::from_rgb(45, 130, 80));
-                        if ui.add_enabled(!snap.streaming_client, conn_btn).clicked() {
-                            self.connect_with_ticket(
-                                ticket.clone(),
-                                Some(saved.settings.clone()),
-                                false,
-                                ctx,
-                            );
-                        }
 
-                        let is_open = self.expanded_host_settings.as_deref() == Some(&saved.endpoint_id);
-                        if ui.button(if is_open { "Hide Settings" } else { "Settings" }).clicked() {
-                            self.expanded_host_settings = if is_open {
-                                None
-                            } else {
-                                Some(saved.endpoint_id.clone())
-                            };
-                        }
-
-                        if !saved.paired && ui.button("Pair (PIN)").clicked() {
-                            if let Ok(mut g) = self.shared.lock() {
-                                g.auth_prompt = Some(crate::state::AuthPromptState {
-                                    ticket: ticket.clone(),
-                                    host_name: saved.name.clone(),
-                                    pairing_open: true,
-                                    message: format!(
-                                        "Click 'Pair New Device (PIN / QR)' on {} and enter the 6-digit PIN below.",
-                                        saved.name
-                                    ),
-                                    prefilled_pin: String::new(),
-                                });
-                            }
-                        }
-
-                        if ui.button("Remove").clicked() {
-                            if let Ok(mut store) =
-                                SavedHostStore::load(crate::identity::saved_hosts_path())
-                            {
-                                let _ = store.remove(&saved.endpoint_id);
-                                if let Ok(mut g) = self.shared.lock() {
-                                    g.saved_hosts = store.hosts().to_vec();
+                        theme::elevated_row_frame(p).show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.colored_label(dot_col, status_txt);
+                                ui.strong(&saved.name);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "({})",
+                                        short_id(&saved.endpoint_id)
+                                    ))
+                                    .monospace()
+                                    .color(p.text_muted),
+                                );
+                                if saved.paired {
+                                    theme::status_pill(
+                                        ui,
+                                        p.bg_card,
+                                        p.success_fg,
+                                        p.success_fg,
+                                        "Paired",
+                                    );
+                                } else {
+                                    theme::status_pill(
+                                        ui,
+                                        p.warning_bg,
+                                        p.warning_fg,
+                                        p.warning_fg,
+                                        "Unpaired",
+                                    );
                                 }
-                            }
-                            if let Ok(mut tstore) =
-                                TrustedPeerStore::load(crate::identity::trusted_hosts_path())
-                            {
-                                let _ = tstore.revoke(&saved.endpoint_id);
-                                if let Ok(mut g) = self.shared.lock() {
-                                    g.trusted_hosts = tstore.peers().to_vec();
-                                }
-                            }
-                        }
-                    });
 
-                    if self.expanded_host_settings.as_deref() == Some(&saved.endpoint_id) {
-                        let mut edited = saved.settings.clone();
-                        let prev = edited.clone();
-                        ui.indent(format!("host_cfg_{}", saved.endpoint_id), |ui| {
-                            egui::ComboBox::from_id_salt(format!("codec_{}", saved.endpoint_id))
-                                .selected_text(edited.codec.label())
-                                .show_ui(ui, |ui| {
-                                    for c in [CodecPref::Auto, CodecPref::Av1, CodecPref::Hevc, CodecPref::H264] {
-                                        ui.selectable_value(&mut edited.codec, c, c.label());
+                                let action_label = if matches!(
+                                    online,
+                                    HostOnlineState::OnlineRemote { busy: true }
+                                ) {
+                                    "Take Over"
+                                } else {
+                                    "Connect"
+                                };
+                                let conn_btn = theme::filled_button(
+                                    action_label,
+                                    p.success_fill,
+                                    p.success_on_fill,
+                                );
+                                if ui.add_enabled(!snap.streaming_client, conn_btn).clicked() {
+                                    self.connect_with_ticket(
+                                        ticket.clone(),
+                                        Some(saved.settings.clone()),
+                                        false,
+                                        ctx,
+                                    );
+                                }
+
+                                let is_open =
+                                    self.expanded_host_settings.as_deref() == Some(&saved.endpoint_id);
+                                if ui
+                                    .button(if is_open { "Hide Settings" } else { "Settings" })
+                                    .clicked()
+                                {
+                                    self.expanded_host_settings = if is_open {
+                                        None
+                                    } else {
+                                        Some(saved.endpoint_id.clone())
+                                    };
+                                }
+
+                                if !saved.paired && ui.button("Pair (PIN)").clicked() {
+                                    if let Ok(mut g) = self.shared.lock() {
+                                        g.auth_prompt = Some(crate::state::AuthPromptState {
+                                            ticket: ticket.clone(),
+                                            host_name: saved.name.clone(),
+                                            pairing_open: true,
+                                            message: format!(
+                                                "Click 'Pair New Device (PIN / QR)' on {} and enter the 6-digit PIN below.",
+                                                saved.name
+                                            ),
+                                            prefilled_pin: String::new(),
+                                        });
                                     }
-                                });
-                            ui.add(
-                                egui::Slider::new(&mut edited.max_bitrate_mbps, 5..=120)
-                                    .text("Max Mbps bitrate"),
-                            );
-                            let client_fps_lbl = if edited.target_fps == 0 {
-                                "Auto (Match Display)".to_string()
-                            } else {
-                                format!("{} Hz", edited.target_fps)
-                            };
-                            egui::ComboBox::from_id_salt(format!("fps_{}", saved.endpoint_id))
-                                .selected_text(client_fps_lbl)
-                                .show_ui(ui, |ui| {
-                                    for (hz, lbl) in [(0u32, "Auto (Match Display)"), (60, "60 Hz"), (120, "120 Hz"), (144, "144 Hz")] {
-                                        ui.selectable_value(&mut edited.target_fps, hz, lbl);
-                                    }
-                                });
-                            egui::ComboBox::from_id_salt(format!("pres_{}", saved.endpoint_id))
-                                .selected_text(edited.presentation.label())
-                                .show_ui(ui, |ui| {
-                                    for p in [PresentationMode::LowestLatency, PresentationMode::Smooth] {
-                                        ui.selectable_value(&mut edited.presentation, p, p.label());
-                                    }
-                                });
-                            ui.checkbox(&mut edited.hdr_enabled, "Prefer HDR 10-bit (P010 PQ)");
-                            ui.checkbox(&mut edited.audio_enabled, "Enable host audio");
-                            ui.checkbox(&mut edited.live_resize, "Live-resize host display to match window");
-                            ui.checkbox(&mut edited.allow_files, "Allow file transfers for this host");
-                            ui.checkbox(&mut edited.allow_clipboard, "Allow clipboard sync (text & image)");
-                        });
-                        if edited != prev {
-                            if let Ok(mut store) =
-                                SavedHostStore::load(crate::identity::saved_hosts_path())
-                            {
-                                let _ = store.update_settings(&saved.endpoint_id, edited.clone());
-                                if let Ok(mut g) = self.shared.lock() {
-                                    g.saved_hosts = store.hosts().to_vec();
                                 }
-                            }
-                        }
-                    }
-                }
-            }
-        });
 
-        ui.add_space(8.0);
-        ui.group(|ui| {
-            ui.strong("Discovered on Local Network (Auto)");
-            if let Some(err) = self.scanner.bind_error() {
-                ui.weak(format!("LAN listener note: {err}"));
-            }
-            if lan_hosts.is_empty() {
-                ui.weak("Scanning UDP port 49872... Start Hosting on your Windows PC to appear here automatically.");
-            } else {
-                for h in &lan_hosts {
-                    ui.horizontal(|ui| {
-                        let is_paired = snap
-                            .trusted_hosts
-                            .iter()
-                            .any(|th| th.endpoint_id == h.ticket.endpoint_id);
-                        let is_saved = snap
-                            .saved_hosts
-                            .iter()
-                            .any(|sh| sh.endpoint_id == h.ticket.endpoint_id);
-                        let paired_tag = if is_paired { " [Paired]" } else { "" };
-                        ui.label(format!(
-                            "{} ({}){paired_tag}",
-                            h.ticket.host_name,
-                            h.source_ip.ip()
-                        ));
-                        let btn = ui.add_enabled(!snap.streaming_client, egui::Button::new("Connect"));
-                        if btn.clicked() {
-                            self.connect_with_ticket(h.ticket.clone(), None, false, ctx);
-                        }
-                        if !is_saved && ui.button("Save Host").clicked() {
-                            if let Ok(mut store) =
-                                SavedHostStore::load(crate::identity::saved_hosts_path())
-                            {
-                                let _ = store.upsert_from_ticket(h.ticket.clone(), is_paired);
-                                if let Ok(mut g) = self.shared.lock() {
-                                    g.saved_hosts = store.hosts().to_vec();
+                                if ui.button("Remove").clicked() {
+                                    if let Ok(mut store) =
+                                        SavedHostStore::load(crate::identity::saved_hosts_path())
+                                    {
+                                        let _ = store.remove(&saved.endpoint_id);
+                                        if let Ok(mut g) = self.shared.lock() {
+                                            g.saved_hosts = store.hosts().to_vec();
+                                        }
+                                    }
+                                    if let Ok(mut tstore) = TrustedPeerStore::load(
+                                        crate::identity::trusted_hosts_path(),
+                                    ) {
+                                        let _ = tstore.revoke(&saved.endpoint_id);
+                                        if let Ok(mut g) = self.shared.lock() {
+                                            g.trusted_hosts = tstore.peers().to_vec();
+                                        }
+                                    }
                                 }
-                            }
-                        }
-                        if !is_paired && ui.button("Pair (PIN)").clicked() {
-                            if let Ok(mut g) = self.shared.lock() {
-                                g.auth_prompt = Some(crate::state::AuthPromptState {
-                                    ticket: h.ticket.clone(),
-                                    host_name: h.ticket.host_name.clone(),
-                                    pairing_open: true,
-                                    message: format!(
-                                        "Click 'Pair New Device (PIN / QR)' on {} and enter the 6-digit PIN below.",
-                                        h.ticket.host_name
-                                    ),
-                                    prefilled_pin: String::new(),
-                                });
-                            }
-                        }
-                        if let Ok(code) = h.ticket.encode() {
-                            if ui.button("Copy Code").clicked() {
-                                self.copy_text(&code, "host code");
-                            }
-                        }
-                    });
-                }
-            }
-        });
+                            });
 
-        ui.add_space(8.0);
-        ui.group(|ui| {
-            ui.strong("Connect or Pair by Code (reach1:... or reachpair1:...)");
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.manual_code)
-                        .hint_text("Paste reach1:... or reachpair1:... code here")
-                        .desired_width(420.0),
-                );
-                if ui.button("Paste").clicked() {
-                    if let Ok(mut cb) = arboard::Clipboard::new() {
-                        if let Ok(txt) = cb.get_text() {
-                            self.manual_code = txt.trim().to_string();
-                        }
-                    }
-                }
-                let is_pair_code = self.manual_code.trim().starts_with("reachpair1:");
-                let can_act = !self.manual_code.trim().is_empty() && (is_pair_code || !snap.streaming_client);
-                let action_label = if is_pair_code { "Review Pairing" } else { "Connect" };
-                if ui.add_enabled(can_act, egui::Button::new(action_label)).clicked() {
-                    let trimmed = self.manual_code.trim().to_string();
-                    if is_pair_code {
-                        match PairingTicket::decode(&trimmed) {
-                            Ok(pt) => {
-                                let hname = pt.ticket.host_name.clone();
-                                let hid = short_id(&pt.ticket.endpoint_id);
-                                if let Ok(mut g) = self.shared.lock() {
-                                    g.auth_prompt = Some(crate::state::AuthPromptState {
-                                        ticket: pt.ticket,
-                                        host_name: hname.clone(),
-                                        pairing_open: true,
-                                        message: format!(
-                                            "Confirm pairing with {hname} ({hid})?"
-                                        ),
-                                        prefilled_pin: pt.pin,
+                            if self.expanded_host_settings.as_deref() == Some(&saved.endpoint_id) {
+                                ui.add_space(6.0);
+                                let mut edited = saved.settings.clone();
+                                let prev = edited.clone();
+                                ui.indent(format!("host_cfg_{}", saved.endpoint_id), |ui| {
+                                    egui::ComboBox::from_id_salt(format!(
+                                        "codec_{}",
+                                        saved.endpoint_id
+                                    ))
+                                    .selected_text(edited.codec.label())
+                                    .show_ui(ui, |ui| {
+                                        for c in [
+                                            CodecPref::Auto,
+                                            CodecPref::Av1,
+                                            CodecPref::Hevc,
+                                            CodecPref::H264,
+                                        ] {
+                                            ui.selectable_value(&mut edited.codec, c, c.label());
+                                        }
                                     });
+                                    ui.add(
+                                        egui::Slider::new(&mut edited.max_bitrate_mbps, 5..=120)
+                                            .text("Max Mbps bitrate"),
+                                    );
+                                    let client_fps_lbl = if edited.target_fps == 0 {
+                                        "Auto (Match Display)".to_string()
+                                    } else {
+                                        format!("{} Hz", edited.target_fps)
+                                    };
+                                    egui::ComboBox::from_id_salt(format!(
+                                        "fps_{}",
+                                        saved.endpoint_id
+                                    ))
+                                    .selected_text(client_fps_lbl)
+                                    .show_ui(ui, |ui| {
+                                        for (hz, lbl) in [
+                                            (0u32, "Auto (Match Display)"),
+                                            (60, "60 Hz"),
+                                            (120, "120 Hz"),
+                                            (144, "144 Hz"),
+                                        ] {
+                                            ui.selectable_value(&mut edited.target_fps, hz, lbl);
+                                        }
+                                    });
+                                    egui::ComboBox::from_id_salt(format!(
+                                        "pres_{}",
+                                        saved.endpoint_id
+                                    ))
+                                    .selected_text(edited.presentation.label())
+                                    .show_ui(ui, |ui| {
+                                        for pr in [
+                                            PresentationMode::LowestLatency,
+                                            PresentationMode::Smooth,
+                                        ] {
+                                            ui.selectable_value(
+                                                &mut edited.presentation,
+                                                pr,
+                                                pr.label(),
+                                            );
+                                        }
+                                    });
+                                    ui.checkbox(&mut edited.hdr_enabled, "Prefer HDR 10-bit (P010 PQ)");
+                                    ui.checkbox(&mut edited.audio_enabled, "Enable host audio");
+                                    ui.checkbox(
+                                        &mut edited.live_resize,
+                                        "Live-resize host display to match window",
+                                    );
+                                    ui.checkbox(
+                                        &mut edited.allow_files,
+                                        "Allow file transfers for this host",
+                                    );
+                                    ui.checkbox(
+                                        &mut edited.allow_clipboard,
+                                        "Allow clipboard sync (text & image)",
+                                    );
+                                });
+                                if edited != prev {
+                                    if let Ok(mut store) =
+                                        SavedHostStore::load(crate::identity::saved_hosts_path())
+                                    {
+                                        let _ = store.update_settings(&saved.endpoint_id, edited);
+                                        if let Ok(mut g) = self.shared.lock() {
+                                            g.saved_hosts = store.hosts().to_vec();
+                                        }
+                                    }
                                 }
                             }
-                            Err(e) => self.clipboard_note = Some(format!("Invalid pairing code: {e:#}")),
-                        }
-                    } else {
-                        match ConnectionTicket::decode(&trimmed) {
-                            Ok(ticket) => self.connect_with_ticket(ticket, None, false, ctx),
-                            Err(e) => self.clipboard_note = Some(format!("Invalid code: {e:#}")),
-                        }
+                        });
+                        ui.add_space(6.0);
                     }
                 }
-            });
-        });
+            },
+        );
 
-        ui.add_space(8.0);
-        self.ui_relay_config_box(ui, &snap);
+        theme::section_card(
+            ui,
+            p,
+            "Discovered on Local Network",
+            Some("Automatic LAN UDP discovery on port 49872"),
+            |ui| {
+                if let Some(err) = self.scanner.bind_error() {
+                    ui.label(
+                        egui::RichText::new(format!("LAN listener note: {err}"))
+                            .color(p.warning_fg),
+                    );
+                }
+                if lan_hosts.is_empty() {
+                    ui.label(
+                        egui::RichText::new(
+                            "Scanning UDP port 49872... Start Hosting on your PC to appear here automatically.",
+                        )
+                        .color(p.text_secondary),
+                    );
+                } else {
+                    for h in &lan_hosts {
+                        theme::elevated_row_frame(p).show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                let is_paired = snap
+                                    .trusted_hosts
+                                    .iter()
+                                    .any(|th| th.endpoint_id == h.ticket.endpoint_id);
+                                let is_saved = snap
+                                    .saved_hosts
+                                    .iter()
+                                    .any(|sh| sh.endpoint_id == h.ticket.endpoint_id);
+                                let paired_tag = if is_paired { " [Paired]" } else { "" };
+                                ui.strong(format!(
+                                    "{} ({}){paired_tag}",
+                                    h.ticket.host_name,
+                                    h.source_ip.ip()
+                                ));
+                                let conn_btn = theme::filled_button(
+                                    "Connect",
+                                    p.success_fill,
+                                    p.success_on_fill,
+                                );
+                                if ui.add_enabled(!snap.streaming_client, conn_btn).clicked() {
+                                    self.connect_with_ticket(h.ticket.clone(), None, false, ctx);
+                                }
+                                if !is_saved && ui.button("Save Host").clicked() {
+                                    if let Ok(mut store) =
+                                        SavedHostStore::load(crate::identity::saved_hosts_path())
+                                    {
+                                        let _ =
+                                            store.upsert_from_ticket(h.ticket.clone(), is_paired);
+                                        if let Ok(mut g) = self.shared.lock() {
+                                            g.saved_hosts = store.hosts().to_vec();
+                                        }
+                                    }
+                                }
+                                if !is_paired && ui.button("Pair (PIN)").clicked() {
+                                    if let Ok(mut g) = self.shared.lock() {
+                                        g.auth_prompt = Some(crate::state::AuthPromptState {
+                                            ticket: h.ticket.clone(),
+                                            host_name: h.ticket.host_name.clone(),
+                                            pairing_open: true,
+                                            message: format!(
+                                                "Click 'Pair New Device (PIN / QR)' on {} and enter the 6-digit PIN below.",
+                                                h.ticket.host_name
+                                            ),
+                                            prefilled_pin: String::new(),
+                                        });
+                                    }
+                                }
+                                if let Ok(code) = h.ticket.encode() {
+                                    if ui.button("Copy Code").clicked() {
+                                        self.copy_text(&code, "host code");
+                                    }
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                    }
+                }
+            },
+        );
+
+        theme::section_card(
+            ui,
+            p,
+            "Connect or Pair by Code",
+            Some("Paste a reach1:... connection code or reachpair1:... pairing ticket"),
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.manual_code)
+                            .hint_text("Paste reach1:... or reachpair1:... code here")
+                            .desired_width(420.0),
+                    );
+                    if ui.button("Paste").clicked() {
+                        if let Ok(mut cb) = arboard::Clipboard::new() {
+                            if let Ok(txt) = cb.get_text() {
+                                self.manual_code = txt.trim().to_string();
+                            }
+                        }
+                    }
+                    let is_pair_code = self.manual_code.trim().starts_with("reachpair1:");
+                    let can_act = !self.manual_code.trim().is_empty()
+                        && (is_pair_code || !snap.streaming_client);
+                    let action_label = if is_pair_code {
+                        "Review Pairing"
+                    } else {
+                        "Connect"
+                    };
+                    if ui
+                        .add_enabled(
+                            can_act,
+                            theme::filled_button(action_label, p.accent_fill, p.accent_on_fill),
+                        )
+                        .clicked()
+                    {
+                        let trimmed = self.manual_code.trim().to_string();
+                        if is_pair_code {
+                            match PairingTicket::decode(&trimmed) {
+                                Ok(pt) => {
+                                    let hname = pt.ticket.host_name.clone();
+                                    let hid = short_id(&pt.ticket.endpoint_id);
+                                    if let Ok(mut g) = self.shared.lock() {
+                                        g.auth_prompt = Some(crate::state::AuthPromptState {
+                                            ticket: pt.ticket,
+                                            host_name: hname.clone(),
+                                            pairing_open: true,
+                                            message: format!("Confirm pairing with {hname} ({hid})?"),
+                                            prefilled_pin: pt.pin,
+                                        });
+                                    }
+                                }
+                                Err(e) => {
+                                    self.clipboard_note = Some(format!("Invalid pairing code: {e:#}"))
+                                }
+                            }
+                        } else {
+                            match ConnectionTicket::decode(&trimmed) {
+                                Ok(ticket) => self.connect_with_ticket(ticket, None, false, ctx),
+                                Err(e) => {
+                                    self.clipboard_note = Some(format!("Invalid code: {e:#}"))
+                                }
+                            }
+                        }
+                    }
+                });
+            },
+        );
+
+        self.ui_relay_config_box(ui, &snap, p);
 
         #[cfg(any(target_os = "linux", windows))]
         {
-            ui.add_space(6.0);
-            ui.weak("In-stream shortcuts: Ctrl+Alt+S = stats overlay | Ctrl+Alt+P = Low-Lat/Smooth | Ctrl+Alt+M = mouse mode | Ctrl+Alt+K = Win/Forward-All | Ctrl+Alt+Z = unlock mouse | Ctrl+Alt+I = toggle input | Ctrl+Alt+A = mute | Ctrl+Alt+R = resize | Ctrl+Alt+V = mic (Linux)");
+            ui.label(
+                egui::RichText::new(
+                    "In-stream shortcuts: Ctrl+Alt+S stats · Ctrl+Alt+P Low-Lat/Smooth · Ctrl+Alt+M mouse mode · Ctrl+Alt+K Win/Forward-All · Ctrl+Alt+Z unlock mouse · Ctrl+Alt+A mute · Ctrl+Alt+R resize · Ctrl+Alt+V mic",
+                )
+                .size(11.5)
+                .color(p.text_muted),
+            );
         }
     }
 
-    fn ui_diagnostics(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, snap: &crate::state::SharedState) {
+    fn ui_diagnostics(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        snap: &crate::state::SharedState,
+        p: Palette,
+    ) {
         #[cfg(windows)]
         {
-            ui.heading("Windows Virtual Display & Performance Diagnostics");
+            ui.heading("Windows Virtual Display & System Diagnostics");
             ui.label(
-                "Run any check below, then click 'Export Logs to Downloads' at the top and send the file.",
+                egui::RichText::new(
+                    "Run any verification check below, then click 'Export Logs' in the top bar.",
+                )
+                .color(p.text_secondary),
             );
-            ui.add_space(6.0);
-
-            ui.group(|ui| {
-                ui.label(format!(
-                    "ReachVDD Driver: {} | Monitor Active: {} | Pipe: {} | Admin: {}",
-                    if snap.vdd_installed { "Installed" } else { "Not Installed" },
-                    if snap.monitors.iter().any(|m| m.is_virtual) { "Yes" } else { "No (Detached)" },
-                    if snap.vdd_pipe_ok { "Ready" } else { "Not Responding" },
-                    if snap.is_elevated { "Yes" } else { "No (normal user)" }
-                ));
-                ui.label(if snap.d3d11_presenter_status.is_empty() {
-                    "D3D11 Flip-Model & D3D11VA: Checking..."
-                } else {
-                    snap.d3d11_presenter_status.as_str()
-                });
-                ui.label(format!(
-                    "Virtual Gamepad Driver (ViGEmBus): {}",
-                    if snap.vigem_available { "Installed & Ready" } else { "Not Installed (needed on Host for controller forwarding)" }
-                ));
-                ui.label(if snap.virtual_mic_status.is_empty() {
-                    "Virtual Mic Sink: Checking..."
-                } else {
-                    snap.virtual_mic_status.as_str()
-                });
-                ui.add_space(4.0);
-                let busy = snap.busy_task.is_some();
-
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("1. Install / Update Virtual Display Driver (Admin UAC)").clicked() {
-                        match crate::win::vdd::launch_driver_install_uac() {
-                            Ok(p) => {
-                                self.clipboard_note = Some(format!(
-                                    "Opened admin installer ({}). Approve UAC, wait for it to finish, then click Refresh Displays.",
-                                    p.display()
-                                ));
-                            }
-                            Err(e) => self.clipboard_note = Some(format!("Driver launch error: {e:#}")),
-                        }
-                    }
-
-                    if ui.add_enabled(!busy, egui::Button::new("1b. Enable Virtual Display (Extend Desktop)")).clicked() {
-                        crate::win::diag::spawn_enable_virtual_display(self.shared.clone(), ctx.clone());
-                    }
-
-                    if ui.add_enabled(!busy, egui::Button::new("2. Test Virtual Display Resize Sweep")).clicked() {
-                        crate::win::diag::spawn_resize_sweep(self.shared.clone(), ctx.clone());
-                    }
-
-                    if ui.add_enabled(!busy, egui::Button::new("3. Test Solo Virtual Display (8s Auto-Restore)")).clicked() {
-                        crate::win::diag::spawn_solo_test(self.shared.clone(), ctx.clone());
-                    }
-
-                    if ui.add_enabled(!busy, egui::Button::new("4. Run 20s Game-Load Capture & Encode Benchmark")).clicked() {
-                        let s = self.shared.lock().unwrap().host_settings.clone();
-                        let codec = s.codec.forced().unwrap_or(reach_proto::control::Codec::Hevc);
-                        crate::win::diag::spawn_capture_benchmark(
-                            self.shared.clone(),
-                            ctx.clone(),
-                            s.capture_backend,
-                            s.target_device,
-                            codec,
-                        );
-                    }
-
-                    if ui.add_enabled(!busy, egui::Button::new("5. Test Windows Audio & Opus 5ms (3s)")).clicked() {
-                        crate::win::diag::spawn_audio_test(self.shared.clone(), ctx.clone());
-                    }
-
-                    if ui.button("6. Open Local Loopback Stream Viewer").clicked() {
-                        self.start_local_loopback_test(&ctx);
-                    }
-
-                    if ui.add_enabled(!busy, egui::Button::new("7. Test ABR & FEC Under 2% Loss (6s)")).clicked() {
-                        crate::win::diag::spawn_abr_fec_test(self.shared.clone(), ctx.clone());
-                    }
-
-                    if ui.add_enabled(!busy, egui::Button::new("8. Test PIN Pairing, Trusted Reconnect & Revoke (5s)")).clicked() {
-                        crate::win::diag::spawn_pairing_test(self.shared.clone(), ctx.clone());
-                    }
-
-                    if ui.add_enabled(!busy, egui::Button::new("9. Test Session Takeover & Status Probe (5s)")).clicked() {
-                        crate::win::diag::spawn_takeover_test(self.shared.clone(), ctx.clone());
-                    }
-
-                    if ui.add_enabled(!busy, egui::Button::new("10. Test Internet Relay & Direct Path Upgrade (8s)")).clicked() {
-                        crate::win::diag::spawn_relay_nat_test(self.shared.clone(), ctx.clone());
-                    }
-
-                    if ui.add_enabled(!busy, egui::Button::new("11. Test File Transfer, Resume & Non-Starvation (6s)")).clicked() {
-                        crate::win::diag::spawn_file_transfer_test(self.shared.clone(), ctx.clone());
-                    }
-
-                    if ui.add_enabled(!busy, egui::Button::new("12. Test Bidirectional Clipboard Sync (Text + PNG Image)")).clicked() {
-                        crate::win::diag::spawn_clipboard_sync_test(self.shared.clone(), ctx.clone());
-                    }
-
-                    if ui.add_enabled(!busy, egui::Button::new("13. Test Drop-to-Window (CF_HDROP) & Lazy Clipboard File Pull")).clicked() {
-                        crate::win::diag::spawn_lazy_clip_drop_test(self.shared.clone(), ctx.clone());
-                    }
-
-                    if ui.add_enabled(!busy, egui::Button::new("14. Test Drag-Out Catcher & Remote OLE Drop Engine")).clicked() {
-                        crate::win::diag::spawn_ole_dnd_test(self.shared.clone(), ctx.clone());
-                    }
-
-                    if ui.add_enabled(!busy, egui::Button::new("15. Test Virtual Gamepad & Rumble Pipeline (4s)")).clicked() {
-                        crate::win::diag::spawn_gamepad_pipeline_test(self.shared.clone(), ctx.clone());
-                    }
-
-                    if ui.add_enabled(!busy, egui::Button::new("16. Test Client Mic -> Host Virtual Mic Pipeline (4s)")).clicked() {
-                        crate::win::diag::spawn_mic_pipeline_test(self.shared.clone(), ctx.clone());
-                    }
-
-                    if ui.add_enabled(!busy, egui::Button::new("17. Test D3D11 Flip-Model Presenter & Hardware Decode (4s)")).clicked() {
-                        crate::win::diag::spawn_d3d11_presenter_test(self.shared.clone(), ctx.clone());
-                    }
-
-                    if ui.add_enabled(!busy, egui::Button::new("18. Test Windows Native Input, Cursor, Raw Mouse & OLE DnD (4s)")).clicked() {
-                        crate::win::diag::spawn_win_client_input_dnd_test(self.shared.clone(), ctx.clone());
-                    }
-                });
-            });
-
             ui.add_space(8.0);
-            ui.group(|ui| {
-                ui.strong("Windows Background Service (Boot Auto-Start, Login Screen & UAC Support)");
-                ui.label(format!("ReachHost Service Status: {}", snap.service_status));
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Install / Update Background Service (Admin UAC)").clicked() {
-                        match crate::win::service::launch_install_uac() {
-                            Ok(()) => {
-                                self.clipboard_note = Some(
-                                    "Opened Admin service installer. Approve UAC, wait for completion, then click Refresh Displays."
-                                        .into(),
-                                );
-                            }
-                            Err(e) => self.clipboard_note = Some(format!("Service install launch failed: {e:#}")),
+
+            let busy = snap.busy_task.is_some();
+
+            theme::section_card(
+                ui,
+                p,
+                "System Capabilities Overview",
+                None,
+                |ui| {
+                    ui.label(format!(
+                        "ReachVDD Driver: {} | Virtual Monitor Active: {} | Pipe: {} | Admin: {}",
+                        if snap.vdd_installed { "Installed" } else { "Not Installed" },
+                        if snap.monitors.iter().any(|m| m.is_virtual) {
+                            "Yes"
+                        } else {
+                            "No (Detached)"
+                        },
+                        if snap.vdd_pipe_ok { "Ready" } else { "Not Responding" },
+                        if snap.is_elevated { "Yes" } else { "No (normal user)" }
+                    ));
+                    ui.label(if snap.d3d11_presenter_status.is_empty() {
+                        "D3D11 Flip-Model & D3D11VA: Checking..."
+                    } else {
+                        snap.d3d11_presenter_status.as_str()
+                    });
+                    ui.label(format!(
+                        "Virtual Gamepad Driver (ViGEmBus): {}",
+                        if snap.vigem_available {
+                            "Installed & Ready"
+                        } else {
+                            "Not Installed (needed on Host for controller forwarding)"
                         }
-                    }
-                    if ui.button("Stop & Uninstall Background Service (Admin UAC)").clicked() {
-                        match crate::win::service::launch_uninstall_uac() {
-                            Ok(()) => {
-                                self.clipboard_note = Some(
-                                    "Opened Admin service uninstaller. Approve UAC, wait for completion, then click Refresh Displays."
-                                        .into(),
-                                );
+                    ));
+                    ui.label(if snap.virtual_mic_status.is_empty() {
+                        "Virtual Mic Sink: Checking..."
+                    } else {
+                        snap.virtual_mic_status.as_str()
+                    });
+                },
+            );
+
+            theme::section_card(
+                ui,
+                p,
+                "Display & Virtual Driver Checks",
+                None,
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .button("1. Install / Update Virtual Display Driver (Admin UAC)")
+                            .clicked()
+                        {
+                            match crate::win::vdd::launch_driver_install_uac() {
+                                Ok(path) => {
+                                    self.clipboard_note = Some(format!(
+                                        "Opened admin installer ({}). Approve UAC, wait for completion, then click Refresh Displays.",
+                                        path.display()
+                                    ));
+                                }
+                                Err(e) => {
+                                    self.clipboard_note =
+                                        Some(format!("Driver launch error: {e:#}"))
+                                }
                             }
-                            Err(e) => self.clipboard_note = Some(format!("Service uninstall launch failed: {e:#}")),
                         }
-                    }
-                    if ui.button("Refresh Status").clicked() {
-                        crate::win::diag::refresh_system_sections(&self.shared);
-                    }
-                });
-            });
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new("1b. Enable Virtual Display (Extend Desktop)"),
+                            )
+                            .clicked()
+                        {
+                            crate::win::diag::spawn_enable_virtual_display(
+                                self.shared.clone(),
+                                ctx.clone(),
+                            );
+                        }
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new("2. Test Virtual Display Resize Sweep"),
+                            )
+                            .clicked()
+                        {
+                            crate::win::diag::spawn_resize_sweep(self.shared.clone(), ctx.clone());
+                        }
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new("3. Test Solo Virtual Display (8s Auto-Restore)"),
+                            )
+                            .clicked()
+                        {
+                            crate::win::diag::spawn_solo_test(self.shared.clone(), ctx.clone());
+                        }
+                    });
+                },
+            );
+
+            theme::section_card(
+                ui,
+                p,
+                "Video, Audio & Input Benchmarks",
+                None,
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new("4. Run 20s Game-Load Capture & Encode Benchmark"),
+                            )
+                            .clicked()
+                        {
+                            let s = self.shared.lock().unwrap().host_settings.clone();
+                            let codec = s.codec.forced().unwrap_or(reach_proto::control::Codec::Hevc);
+                            crate::win::diag::spawn_capture_benchmark(
+                                self.shared.clone(),
+                                ctx.clone(),
+                                s.capture_backend,
+                                s.target_device,
+                                codec,
+                            );
+                        }
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new("5. Test Windows Audio & Opus 5ms (3s)"),
+                            )
+                            .clicked()
+                        {
+                            crate::win::diag::spawn_audio_test(self.shared.clone(), ctx.clone());
+                        }
+                        if ui.button("6. Open Local Loopback Stream Viewer").clicked() {
+                            self.start_local_loopback_test(&ctx);
+                        }
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new("15. Test Virtual Gamepad & Rumble Pipeline (4s)"),
+                            )
+                            .clicked()
+                        {
+                            crate::win::diag::spawn_gamepad_pipeline_test(
+                                self.shared.clone(),
+                                ctx.clone(),
+                            );
+                        }
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new(
+                                    "16. Test Client Mic -> Host Virtual Mic Pipeline (4s)",
+                                ),
+                            )
+                            .clicked()
+                        {
+                            crate::win::diag::spawn_mic_pipeline_test(
+                                self.shared.clone(),
+                                ctx.clone(),
+                            );
+                        }
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new(
+                                    "17. Test D3D11 Flip-Model Presenter & Hardware Decode (4s)",
+                                ),
+                            )
+                            .clicked()
+                        {
+                            crate::win::diag::spawn_d3d11_presenter_test(
+                                self.shared.clone(),
+                                ctx.clone(),
+                            );
+                        }
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new(
+                                    "18. Test Windows Native Input, Cursor, Raw Mouse & OLE DnD (4s)",
+                                ),
+                            )
+                            .clicked()
+                        {
+                            crate::win::diag::spawn_win_client_input_dnd_test(
+                                self.shared.clone(),
+                                ctx.clone(),
+                            );
+                        }
+                    });
+                },
+            );
+
+            theme::section_card(
+                ui,
+                p,
+                "Networking, Pairing, Files & Clipboard Checks",
+                None,
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new("7. Test ABR & FEC Under 2% Loss (6s)"),
+                            )
+                            .clicked()
+                        {
+                            crate::win::diag::spawn_abr_fec_test(self.shared.clone(), ctx.clone());
+                        }
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new("8. Test PIN Pairing, Trusted Reconnect & Revoke (5s)"),
+                            )
+                            .clicked()
+                        {
+                            crate::win::diag::spawn_pairing_test(self.shared.clone(), ctx.clone());
+                        }
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new("9. Test Session Takeover & Status Probe (5s)"),
+                            )
+                            .clicked()
+                        {
+                            crate::win::diag::spawn_takeover_test(self.shared.clone(), ctx.clone());
+                        }
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new("10. Test Internet Relay & Direct Path Upgrade (8s)"),
+                            )
+                            .clicked()
+                        {
+                            crate::win::diag::spawn_relay_nat_test(self.shared.clone(), ctx.clone());
+                        }
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new(
+                                    "11. Test File Transfer, Resume & Non-Starvation (6s)",
+                                ),
+                            )
+                            .clicked()
+                        {
+                            crate::win::diag::spawn_file_transfer_test(
+                                self.shared.clone(),
+                                ctx.clone(),
+                            );
+                        }
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new(
+                                    "12. Test Bidirectional Clipboard Sync (Text + PNG Image)",
+                                ),
+                            )
+                            .clicked()
+                        {
+                            crate::win::diag::spawn_clipboard_sync_test(
+                                self.shared.clone(),
+                                ctx.clone(),
+                            );
+                        }
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new(
+                                    "13. Test Drop-to-Window (CF_HDROP) & Lazy Clipboard File Pull",
+                                ),
+                            )
+                            .clicked()
+                        {
+                            crate::win::diag::spawn_lazy_clip_drop_test(
+                                self.shared.clone(),
+                                ctx.clone(),
+                            );
+                        }
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new(
+                                    "14. Test Drag-Out Catcher & Remote OLE Drop Engine",
+                                ),
+                            )
+                            .clicked()
+                        {
+                            crate::win::diag::spawn_ole_dnd_test(self.shared.clone(), ctx.clone());
+                        }
+                    });
+                },
+            );
+
+            theme::section_card(
+                ui,
+                p,
+                "Windows Background Service",
+                Some("Boot auto-start, login screen, lock screen, and UAC prompt support"),
+                |ui| {
+                    ui.label(format!("ReachHost Service Status: {}", snap.service_status));
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .button("Install / Update Background Service (Admin UAC)")
+                            .clicked()
+                        {
+                            match crate::win::service::launch_install_uac() {
+                                Ok(()) => {
+                                    self.clipboard_note = Some(
+                                        "Opened Admin service installer. Approve UAC, wait for completion, then click Refresh Status."
+                                            .into(),
+                                    );
+                                }
+                                Err(e) => {
+                                    self.clipboard_note =
+                                        Some(format!("Service install launch failed: {e:#}"))
+                                }
+                            }
+                        }
+                        if ui
+                            .button("Stop & Uninstall Background Service (Admin UAC)")
+                            .clicked()
+                        {
+                            match crate::win::service::launch_uninstall_uac() {
+                                Ok(()) => {
+                                    self.clipboard_note = Some(
+                                        "Opened Admin service uninstaller. Approve UAC, wait for completion, then click Refresh Status."
+                                            .into(),
+                                    );
+                                }
+                                Err(e) => {
+                                    self.clipboard_note =
+                                        Some(format!("Service uninstall launch failed: {e:#}"))
+                                }
+                            }
+                        }
+                        if ui.button("Refresh Status").clicked() {
+                            crate::win::diag::refresh_system_sections(&self.shared);
+                        }
+                    });
+                },
+            );
 
             if !snap.last_diag_summary.is_empty() {
-                ui.add_space(8.0);
-                ui.group(|ui| {
-                    ui.strong("Latest Diagnostic Result:");
+                theme::section_card(ui, p, "Latest Diagnostic Result", None, |ui| {
                     ui.monospace(&snap.last_diag_summary);
                 });
             }
@@ -1875,59 +2771,80 @@ impl ReachApp {
         {
             ui.heading("Hyprland, Vulkan & NVDEC Diagnostics");
             let busy = snap.busy_task.is_some();
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Re-run System & GPU Check").clicked() {
-                    crate::linux::diag::run_all_probes(&self.shared);
-                }
-                if ui
-                    .add_enabled(
-                        !busy,
-                        egui::Button::new("Test Hyprland Headless Virtual Display & Resize Sweep (6 modes)"),
-                    )
-                    .clicked()
-                {
-                    crate::linux::diag::spawn_hyprland_resize_sweep(self.shared.clone(), ctx.clone());
-                }
-                if ui
-                    .add_enabled(
-                        !busy,
-                        egui::Button::new("Test Linux Capture & Encode Benchmark (4s)"),
-                    )
-                    .clicked()
-                {
-                    crate::linux::diag::spawn_linux_capture_encode_bench(self.shared.clone(), ctx.clone());
-                }
-                let btn = ui.add_enabled(
-                    !snap.streaming_client,
-                    egui::Button::new("Open Offline Hyprland Mouse & Tile Test Window"),
-                );
-                if btn.clicked() {
-                    crate::linux::wayland_window::spawn_window(
-                        self.shared.clone(),
-                        ctx.clone(),
-                        crate::linux::wayland_window::WindowMode::OfflineHyprlandTest,
-                    );
-                }
-            });
-            ui.weak("In the offline test window: G = toggle pointer lock | Esc = unlock | C = cycle cursor shape | Q = close. Resize the tile to verify fractional scale.");
-            ui.add_space(8.0);
-            ui.group(|ui| {
-                ui.monospace(&snap.linux_diag_summary);
-            });
+            theme::section_card(
+                ui,
+                p,
+                "Hardware & Wayland Verification",
+                Some("Offline test window shortcuts: G = lock pointer · Esc = unlock · C = cursor · Q = close"),
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Re-run System & GPU Check").clicked() {
+                            crate::linux::diag::run_all_probes(&self.shared);
+                        }
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new(
+                                    "Test Hyprland Headless Virtual Display & Resize Sweep (6 modes)",
+                                ),
+                            )
+                            .clicked()
+                        {
+                            crate::linux::diag::spawn_hyprland_resize_sweep(
+                                self.shared.clone(),
+                                ctx.clone(),
+                            );
+                        }
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new("Test Linux Capture & Encode Benchmark (4s)"),
+                            )
+                            .clicked()
+                        {
+                            crate::linux::diag::spawn_linux_capture_encode_bench(
+                                self.shared.clone(),
+                                ctx.clone(),
+                            );
+                        }
+                        let btn = ui.add_enabled(
+                            !snap.streaming_client,
+                            theme::filled_button(
+                                "Open Offline Hyprland Mouse & Tile Test Window",
+                                p.accent_fill,
+                                p.accent_on_fill,
+                            ),
+                        );
+                        if btn.clicked() {
+                            crate::linux::wayland_window::spawn_window(
+                                self.shared.clone(),
+                                ctx.clone(),
+                                crate::linux::wayland_window::WindowMode::OfflineHyprlandTest,
+                            );
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.monospace(&snap.linux_diag_summary);
+                },
+            );
             if !snap.last_diag_summary.is_empty() {
-                ui.add_space(8.0);
-                ui.group(|ui| {
-                    ui.strong("Latest Diagnostic Result:");
+                theme::section_card(ui, p, "Latest Diagnostic Result", None, |ui| {
                     ui.monospace(&snap.last_diag_summary);
                 });
             }
         }
     }
 
-    fn ui_files(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, snap: &crate::state::SharedState) {
+    fn ui_files(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        snap: &crate::state::SharedState,
+        p: Palette,
+    ) {
         use reach_files::{format_bytes, format_speed, TransferDirection, TransferStatus};
 
-        ui.heading("Quick File Transfers");
+        ui.heading("Quick File Transfers & Clipboard");
         let Some(mgr) = snap.file_mgr.clone() else {
             ui.label("File transfer manager unavailable.");
             return;
@@ -1937,172 +2854,207 @@ impl ReachApp {
         let is_connected = send_tx.is_some();
         if snap.client_file_tx.is_some() {
             ui.colored_label(
-                egui::Color32::from_rgb(70, 200, 110),
+                p.success_fg,
                 "● Connected to remote host — ready to send & receive files (low-priority QUIC stream).",
             );
         } else if snap.host_file_tx.is_some() {
             ui.colored_label(
-                egui::Color32::from_rgb(70, 200, 110),
+                p.success_fg,
                 "● Client connected — ready to send & receive files (low-priority QUIC stream).",
             );
         } else {
             ui.colored_label(
-                egui::Color32::from_rgb(245, 180, 65),
+                p.warning_fg,
                 "○ Not in an active session — connect to or host a peer to send files (you can still manage your Inbox below).",
             );
         }
-
         ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            let send_btn = egui::Button::new("  Send File...  ")
-                .fill(egui::Color32::from_rgb(45, 115, 205));
-            if ui.add_enabled(is_connected, send_btn).clicked() {
-                if let Some(tx) = send_tx.clone() {
-                    let ctx_c = ctx.clone();
-                    std::thread::spawn(move || {
-                        if let Some(paths) = rfd::FileDialog::new().pick_files() {
-                            for path in paths {
-                                let _ = tx.send(crate::net_cfg::OutboundFileRequest {
-                                    path,
-                                    purpose: reach_files::FileTransferPurpose::Standard,
-                                });
-                            }
-                            ctx_c.request_repaint();
+
+        theme::section_card(
+            ui,
+            p,
+            "File Transfer Controls",
+            Some(&format!(
+                "Inbox: {} · Tip: drag & drop files anywhere onto this window while connected",
+                mgr.inbox_dir().display()
+            )),
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let send_btn = theme::filled_button(
+                        "  Send File...  ",
+                        p.accent_fill,
+                        p.accent_on_fill,
+                    );
+                    if ui.add_enabled(is_connected, send_btn).clicked() {
+                        if let Some(tx) = send_tx.clone() {
+                            let ctx_c = ctx.clone();
+                            std::thread::spawn(move || {
+                                if let Some(paths) = rfd::FileDialog::new().pick_files() {
+                                    for path in paths {
+                                        let _ = tx.send(crate::net_cfg::OutboundFileRequest {
+                                            path,
+                                            purpose: reach_files::FileTransferPurpose::Standard,
+                                        });
+                                    }
+                                    ctx_c.request_repaint();
+                                }
+                            });
                         }
-                    });
-                }
-            }
+                    }
 
-            if ui.button("Open Inbox Folder").clicked() {
-                reach_files::open_folder(mgr.inbox_dir());
-            }
+                    if ui.button("Open Inbox Folder").clicked() {
+                        reach_files::open_folder(mgr.inbox_dir());
+                    }
 
-            if ui.button("Clear Finished").clicked() {
-                mgr.clear_finished();
-            }
+                    if ui.button("Clear Finished").clicked() {
+                        mgr.clear_finished();
+                    }
 
-            let mut allow_inc = mgr.allow_incoming();
-            if ui.checkbox(&mut allow_inc, "Allow Incoming Files").changed() {
-                mgr.set_allow_incoming(allow_inc);
-            }
-        });
+                    let mut allow_inc = mgr.allow_incoming();
+                    if ui.checkbox(&mut allow_inc, "Allow Incoming Files").changed() {
+                        mgr.set_allow_incoming(allow_inc);
+                    }
+                });
+            },
+        );
 
-        ui.weak(format!(
-            "Inbox: {}  (Tip: drag & drop files anywhere onto this window while connected)",
-            mgr.inbox_dir().display()
-        ));
-        ui.add_space(6.0);
-
-        // Live Bidirectional Clipboard Sync status & per-session toggle
-        ui.group(|ui| {
-            let clip_mgr = mgr.clipboard();
-            let cb_status = clip_mgr.status();
-            let mut allow_cb = cb_status.enabled;
-            ui.horizontal_wrapped(|ui| {
-                ui.strong("Clipboard Sync (Text, Image & Lazy Files):");
-                if ui.checkbox(&mut allow_cb, "Allow Bidirectional Sync").changed() {
-                    clip_mgr.set_enabled(allow_cb);
-                }
-                ui.weak(format!(
-                    "Synced: {} | Lazy pulls: {}",
-                    cb_status.synced_count, cb_status.lazy_pulls_completed
-                ));
-            });
-            let dir_txt = match cb_status.last_direction {
-                Some(TransferDirection::Send) => "↑ Sent: ",
-                Some(TransferDirection::Receive) => "↓ Received: ",
-                None => "",
-            };
-            ui.weak(format!("{dir_txt}{}", cb_status.last_summary));
-            if cb_status.remote_file_count > 0 {
-                let preview: Vec<String> = cb_status.remote_file_names.iter().take(3).cloned().collect();
-                let more = if cb_status.remote_file_count > 3 {
-                    format!(" +{} more", cb_status.remote_file_count - 3)
-                } else {
-                    String::new()
+        theme::section_card(
+            ui,
+            p,
+            "Bidirectional Clipboard Sync",
+            Some("Syncs plain text, PNG images, and lazy clipboard file handles"),
+            |ui| {
+                let clip_mgr = mgr.clipboard();
+                let cb_status = clip_mgr.status();
+                let mut allow_cb = cb_status.enabled;
+                ui.horizontal_wrapped(|ui| {
+                    if ui.checkbox(&mut allow_cb, "Allow Bidirectional Sync").changed() {
+                        clip_mgr.set_enabled(allow_cb);
+                    }
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Synced: {} | Lazy pulls: {}",
+                            cb_status.synced_count, cb_status.lazy_pulls_completed
+                        ))
+                        .color(p.text_secondary),
+                    );
+                });
+                let dir_txt = match cb_status.last_direction {
+                    Some(TransferDirection::Send) => "↑ Sent: ",
+                    Some(TransferDirection::Receive) => "↓ Received: ",
+                    None => "",
                 };
-                ui.colored_label(
-                    egui::Color32::from_rgb(120, 205, 255),
-                    format!(
-                        "Paste ready ({} file(s), 0 B until paste): {}{more}",
-                        cb_status.remote_file_count,
-                        preview.join(", ")
-                    ),
+                ui.label(
+                    egui::RichText::new(format!("{dir_txt}{}", cb_status.last_summary))
+                        .color(p.text_secondary),
                 );
-            }
-        });
-        ui.add_space(8.0);
+                if cb_status.remote_file_count > 0 {
+                    let preview: Vec<String> =
+                        cb_status.remote_file_names.iter().take(3).cloned().collect();
+                    let more = if cb_status.remote_file_count > 3 {
+                        format!(" +{} more", cb_status.remote_file_count - 3)
+                    } else {
+                        String::new()
+                    };
+                    ui.colored_label(
+                        p.accent_fg,
+                        format!(
+                            "Paste ready ({} file(s), 0 B until paste): {}{more}",
+                            cb_status.remote_file_count,
+                            preview.join(", ")
+                        ),
+                    );
+                }
+            },
+        );
 
         let transfers = mgr.snapshots();
         if transfers.is_empty() {
-            ui.group(|ui| {
-                ui.weak("No file transfers yet in this session.");
+            theme::section_card(ui, p, "Transfer Queue", None, |ui| {
+                ui.label(
+                    egui::RichText::new("No file transfers yet in this session.")
+                        .color(p.text_secondary),
+                );
             });
             return;
         }
 
-        for t in transfers {
-            ui.group(|ui| {
-                ui.horizontal_wrapped(|ui| {
-                    let dir_tag = match t.direction {
-                        TransferDirection::Send => "↑ Send",
-                        TransferDirection::Receive => "↓ Recv",
-                    };
-                    let status_col = match t.status {
-                        TransferStatus::Completed => egui::Color32::from_rgb(70, 210, 115),
-                        TransferStatus::Failed | TransferStatus::Cancelled => {
-                            egui::Color32::from_rgb(235, 110, 110)
-                        }
-                        _ => egui::Color32::from_rgb(120, 205, 255),
-                    };
-                    ui.strong(format!("{dir_tag}  {}", t.file_name));
-                    ui.weak(format!("[blake3:{}]", t.blake3_short));
-                    ui.colored_label(status_col, t.status.label());
+        theme::section_card(
+            ui,
+            p,
+            &format!("Transfer Queue ({})", transfers.len()),
+            None,
+            |ui| {
+                for t in transfers {
+                    theme::elevated_row_frame(p).show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let dir_tag = match t.direction {
+                                TransferDirection::Send => "↑ Send",
+                                TransferDirection::Receive => "↓ Recv",
+                            };
+                            let status_col = match t.status {
+                                TransferStatus::Completed => p.success_fg,
+                                TransferStatus::Failed | TransferStatus::Cancelled => p.danger_fg,
+                                _ => p.accent_fg,
+                            };
+                            ui.strong(format!("{dir_tag}  {}", t.file_name));
+                            ui.label(
+                                egui::RichText::new(format!("[blake3:{}]", t.blake3_short))
+                                    .monospace()
+                                    .color(p.text_muted),
+                            );
+                            ui.colored_label(status_col, t.status.label());
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if t.status.is_active() {
-                            if ui.button("Cancel").clicked() {
-                                mgr.cancel(t.transfer_id);
-                            }
-                        } else if t.status == TransferStatus::Completed {
-                            if let Some(saved) = &t.saved_path {
-                                if ui.button("Show in Folder").clicked() {
-                                    reach_log::reveal_file(saved);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if t.status.is_active() {
+                                    if ui.button("Cancel").clicked() {
+                                        mgr.cancel(t.transfer_id);
+                                    }
+                                } else if t.status == TransferStatus::Completed {
+                                    if let Some(saved) = &t.saved_path {
+                                        if ui.button("Show in Folder").clicked() {
+                                            reach_log::reveal_file(saved);
+                                        }
+                                    }
                                 }
+                            });
+                        });
+
+                        let frac = if t.status == TransferStatus::Completed {
+                            1.0
+                        } else if t.total_bytes == 0 {
+                            0.0
+                        } else {
+                            (t.transferred_bytes as f32 / t.total_bytes as f32).clamp(0.0, 1.0)
+                        };
+                        ui.add(egui::ProgressBar::new(frac).show_percentage());
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} / {}  |  Speed: {}",
+                                    format_bytes(t.transferred_bytes),
+                                    format_bytes(t.total_bytes),
+                                    format_speed(t.speed_bps)
+                                ))
+                                .size(12.0)
+                                .color(p.text_secondary),
+                            );
+                            if t.resumed_bytes > 0 {
+                                ui.colored_label(
+                                    p.success_fg,
+                                    format!("(Resumed {})", format_bytes(t.resumed_bytes)),
+                                );
                             }
-                        }
+                            if let Some(err) = &t.error {
+                                ui.colored_label(p.danger_fg, err);
+                            }
+                        });
                     });
-                });
-
-                let frac = if t.status == TransferStatus::Completed {
-                    1.0
-                } else if t.total_bytes == 0 {
-                    0.0
-                } else {
-                    (t.transferred_bytes as f32 / t.total_bytes as f32).clamp(0.0, 1.0)
-                };
-                ui.add(egui::ProgressBar::new(frac).show_percentage());
-
-                ui.horizontal_wrapped(|ui| {
-                    ui.weak(format!(
-                        "{} / {}  |  Speed: {}",
-                        format_bytes(t.transferred_bytes),
-                        format_bytes(t.total_bytes),
-                        format_speed(t.speed_bps)
-                    ));
-                    if t.resumed_bytes > 0 {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(130, 215, 160),
-                            format!("(Resumed {})", format_bytes(t.resumed_bytes)),
-                        );
-                    }
-                    if let Some(err) = &t.error {
-                        ui.colored_label(egui::Color32::LIGHT_RED, err);
-                    }
-                });
-            });
-            ui.add_space(4.0);
-        }
+                    ui.add_space(4.0);
+                }
+            },
+        );
     }
 }
 
@@ -2112,7 +3064,7 @@ fn draw_qr_code(ui: &mut egui::Ui, size: usize, modules: &[bool], pixel_size: f3
     }
     let (rect, _resp) = ui.allocate_exact_size(egui::vec2(pixel_size, pixel_size), egui::Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4.0, egui::Color32::WHITE);
+    painter.rect_filled(rect, 8.0, egui::Color32::WHITE);
     let quiet = 2.0_f32;
     let total = size as f32 + quiet * 2.0;
     let cell = pixel_size / total;

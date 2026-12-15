@@ -4,10 +4,12 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -15,7 +17,6 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -25,9 +26,8 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import uniffi.reach_android.SavedHostInfo
@@ -65,14 +65,24 @@ fun HostSettingsDialog(
                 Text(
                     host.shortId,
                     style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 460.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 Text("Preferred Codec", style = MaterialTheme.typography.labelLarge)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
                     listOf(
                         "auto" to "Auto",
                         "av1" to "AV1",
@@ -83,6 +93,7 @@ fun HostSettingsDialog(
                             selected = codec == id,
                             onClick = { codec = id },
                             label = { Text(label) },
+                            modifier = Modifier.heightIn(min = 48.dp),
                         )
                     }
                 }
@@ -95,7 +106,10 @@ fun HostSettingsDialog(
                 )
 
                 Text("Target Refresh Rate", style = MaterialTheme.typography.labelLarge)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
                     listOf(
                         0 to "Auto",
                         60 to "60 Hz",
@@ -106,56 +120,51 @@ fun HostSettingsDialog(
                             selected = targetFps == hz,
                             onClick = { targetFps = hz },
                             label = { Text(label) },
+                            modifier = Modifier.heightIn(min = 48.dp),
                         )
                     }
                 }
 
                 Text("Presentation Mode", style = MaterialTheme.typography.labelLarge)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
                     FilterChip(
                         selected = presentation == "low_lat",
                         onClick = { presentation = "low_lat" },
                         label = { Text("Lowest Latency") },
+                        modifier = Modifier.heightIn(min = 48.dp),
                     )
                     FilterChip(
                         selected = presentation == "smooth",
                         onClick = { presentation = "smooth" },
                         label = { Text("Smooth") },
+                        modifier = Modifier.heightIn(min = 48.dp),
                     )
                 }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("Forward Audio")
-                    Switch(checked = audio, onCheckedChange = { audio = it })
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("Live Virtual Display Resize")
-                    Switch(checked = liveResize, onCheckedChange = { liveResize = it })
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("HDR 10-bit (PQ)")
-                    Switch(checked = hdrEnabled, onCheckedChange = { hdrEnabled = it })
-                }
+                ReachToggleRow(
+                    title = "Forward Host Audio",
+                    checked = audio,
+                    onCheckedChange = { audio = it },
+                )
+                ReachToggleRow(
+                    title = "Live Virtual Display Resize",
+                    checked = liveResize,
+                    onCheckedChange = { liveResize = it },
+                )
+                ReachToggleRow(
+                    title = "HDR 10-bit (PQ)",
+                    checked = hdrEnabled,
+                    onCheckedChange = { hdrEnabled = it },
+                )
 
                 Spacer(Modifier.height(4.dp))
                 OutlinedButton(
                     onClick = onForget,
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFFF7A7A)),
-                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                 ) {
                     Text("Forget Host & Revoke Trust")
                 }
@@ -166,12 +175,16 @@ fun HostSettingsDialog(
                 onClick = {
                     onSave(codec, bitrate.roundToInt(), presentation, audio, liveResize, targetFps, hdrEnabled)
                 },
+                modifier = Modifier.heightIn(min = 44.dp),
             ) {
                 Text("Save")
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.heightIn(min = 44.dp),
+            ) {
                 Text("Cancel")
             }
         },
