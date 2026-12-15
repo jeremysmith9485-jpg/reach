@@ -246,6 +246,10 @@ pub struct SharedState {
 
     #[allow(dead_code)]
     pub linux_diag_summary: String,
+    #[allow(dead_code)]
+    pub hyprland_status: String,
+    #[allow(dead_code)]
+    pub hyprland_virtual_output: Option<String>,
     pub host_settings: HostSettings,
 }
 

@@ -162,7 +162,10 @@ pub fn run_all_probes(shared: &SharedHandle) {
     let gp_sum = super::gamepad::probe_gamepads();
     reach_log::set_section("Linux Gamepad (evdev) Probe", &gp_sum);
 
-    let combined = format!("{wl}\n\n{vk}\n\n{nv_sum}\n\n{pw_sum}\n\n{gp_sum}");
+    let hypr_probe = super::hyprland::probe_hyprland();
+    reach_log::set_section("Linux Hyprland Host Probe", &hypr_probe.summary);
+
+    let combined = format!("{hypr_probe_sum}\n\n{wl}\n\n{vk}\n\n{nv_sum}\n\n{pw_sum}\n\n{gp_sum}", hypr_probe_sum = hypr_probe.summary);
     if let Ok(mut g) = shared.lock() {
         g.device_id = dev_id;
         g.device_name = dev_name;
@@ -170,6 +173,37 @@ pub fn run_all_probes(shared: &SharedHandle) {
         g.saved_hosts = saved_hosts;
         g.relay_mode_label = relay_label;
         g.custom_relay_url = custom_relay;
+        g.monitors = hypr_probe.monitors;
+        g.hyprland_status = hypr_probe.summary;
         g.linux_diag_summary = combined;
     }
+}
+
+pub fn spawn_hyprland_resize_sweep(shared: SharedHandle, ctx: eframe::egui::Context) {
+    if let Ok(mut g) = shared.lock() {
+        if g.busy_task.is_some() {
+            return;
+        }
+        g.busy_task = Some("Hyprland Headless Resize Sweep".into());
+    }
+    ctx.request_repaint();
+    std::thread::spawn(move || {
+        let res = super::hyprland::run_headless_resize_sweep();
+        if let Ok(mut g) = shared.lock() {
+            g.busy_task = None;
+            g.last_diag_summary = match res {
+                Ok(s) => {
+                    reach_log::set_section("Hyprland Headless Resize Sweep", &s);
+                    s
+                }
+                Err(e) => {
+                    let msg = format!("Hyprland Headless Resize Sweep FAILED:\n{e:#}");
+                    reach_log::set_section("Hyprland Headless Resize Sweep", &msg);
+                    msg
+                }
+            };
+        }
+        run_all_probes(&shared);
+        ctx.request_repaint();
+    });
 }

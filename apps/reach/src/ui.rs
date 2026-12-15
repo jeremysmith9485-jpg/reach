@@ -39,6 +39,14 @@ pub struct ReachApp {
     viewer_ctrl: Option<crate::win::viewer::WinViewerController>,
     #[cfg(windows)]
     open_loopback_when_ready: bool,
+    #[cfg(target_os = "linux")]
+    hypr_vdd: Option<crate::linux::hyprland::HyprlandVirtualDisplay>,
+    #[cfg(target_os = "linux")]
+    hypr_test_w: u32,
+    #[cfg(target_os = "linux")]
+    hypr_test_h: u32,
+    #[cfg(target_os = "linux")]
+    hypr_test_scale_pct: u16,
 }
 
 impl ReachApp {
@@ -65,6 +73,14 @@ impl ReachApp {
             viewer_ctrl: None,
             #[cfg(windows)]
             open_loopback_when_ready: false,
+            #[cfg(target_os = "linux")]
+            hypr_vdd: None,
+            #[cfg(target_os = "linux")]
+            hypr_test_w: 1920,
+            #[cfg(target_os = "linux")]
+            hypr_test_h: 1080,
+            #[cfg(target_os = "linux")]
+            hypr_test_scale_pct: 100,
         }
     }
 
@@ -339,6 +355,7 @@ impl eframe::App for ReachApp {
                 #[cfg(not(windows))]
                 {
                     ui.selectable_value(&mut self.active_tab, Tab::Connect, "Connect to PC");
+                    ui.selectable_value(&mut self.active_tab, Tab::Host, "Host This PC");
                     ui.selectable_value(&mut self.active_tab, Tab::Files, &files_tab_label);
                     ui.selectable_value(
                         &mut self.active_tab,
@@ -388,10 +405,132 @@ impl eframe::App for ReachApp {
 
 impl ReachApp {
     fn ui_host(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, snap: &crate::state::SharedState) {
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            let _ = ctx;
+            ui.heading("Host This Linux PC (Hyprland)");
+            ui.label(format!(
+                "This PC: {} ({}) — Headless virtual display & dynamic monitor sizing ready (DMA-BUF capture + uinput arrive in Steps 8.2–8.3).",
+                snap.device_name,
+                short_id(&snap.device_id)
+            ));
+            ui.add_space(6.0);
+
+            ui.group(|ui| {
+                ui.strong("Hyprland Outputs & Virtual Display (Step 8.1)");
+                if !snap.hyprland_status.is_empty() {
+                    ui.monospace(&snap.hyprland_status);
+                } else {
+                    ui.weak("Click Refresh Outputs to probe Hyprland IPC.");
+                }
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if self.hypr_vdd.is_none() {
+                        let btn = egui::Button::new("  Create Headless Virtual Display (Reach-1)  ")
+                            .fill(egui::Color32::from_rgb(45, 145, 80));
+                        if ui.add(btn).clicked() {
+                            match crate::linux::hyprland::HyprlandIpc::discover().and_then(|ipc| {
+                                crate::linux::hyprland::HyprlandVirtualDisplay::create(ipc, "Reach-1")
+                            }) {
+                                Ok(vdd) => {
+                                    let name = vdd.output_name().to_string();
+                                    if let Ok(mut g) = self.shared.lock() {
+                                        g.hyprland_virtual_output = Some(name.clone());
+                                    }
+                                    self.hypr_vdd = Some(vdd);
+                                    crate::linux::diag::run_all_probes(&self.shared);
+                                    self.clipboard_note =
+                                        Some(format!("Created Hyprland headless output {name}."));
+                                }
+                                Err(e) => {
+                                    self.clipboard_note =
+                                        Some(format!("Hyprland headless create failed: {e:#}"));
+                                }
+                            }
+                        }
+                    } else {
+                        let btn = egui::Button::new("  Remove Virtual Display  ")
+                            .fill(egui::Color32::from_rgb(175, 55, 55));
+                        if ui.add(btn).clicked() {
+                            if let Some(mut vdd) = self.hypr_vdd.take() {
+                                let _ = vdd.remove();
+                            }
+                            if let Ok(mut g) = self.shared.lock() {
+                                g.hyprland_virtual_output = None;
+                            }
+                            crate::linux::diag::run_all_probes(&self.shared);
+                            self.clipboard_note = Some("Removed Hyprland virtual display.".into());
+                        }
+                    }
+                    if ui.button("Refresh Outputs").clicked() {
+                        crate::linux::diag::run_all_probes(&self.shared);
+                    }
+                });
+
+                if let Some(vdd) = &mut self.hypr_vdd {
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Width:");
+                        ui.add(egui::DragValue::new(&mut self.hypr_test_w).range(640..=7680).speed(8));
+                        ui.label("Height:");
+                        ui.add(egui::DragValue::new(&mut self.hypr_test_h).range(480..=4320).speed(8));
+                        ui.label("Scale %:");
+                        ui.add(egui::DragValue::new(&mut self.hypr_test_scale_pct).range(50..=400).speed(5));
+                        if ui.button("Apply Size & Scale").clicked() {
+                            let req = reach_proto::control::DisplayRequest {
+                                width: self.hypr_test_w,
+                                height: self.hypr_test_h,
+                                scale_permille: self.hypr_test_scale_pct * 10,
+                                refresh_mhz: 60_000,
+                            };
+                            match vdd.apply_display_request(req) {
+                                Ok(ap) => {
+                                    crate::linux::diag::run_all_probes(&self.shared);
+                                    self.clipboard_note = Some(format!(
+                                        "Applied {} -> {}x{} scale {:.2} in {:.1} ms",
+                                        ap.output_name, ap.width, ap.height, ap.scale, ap.elapsed_ms
+                                    ));
+                                }
+                                Err(e) => {
+                                    self.clipboard_note = Some(format!("Resize failed: {e:#}"));
+                                }
+                            }
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        for (lbl, pw, ph, psc) in [
+                            ("1920x1080 @ 100%", 1920u32, 1080u32, 100u16),
+                            ("1718x1398 @ 125%", 1718, 1398, 125),
+                            ("2560x1440 @ 150%", 2560, 1440, 150),
+                        ] {
+                            if ui.button(lbl).clicked() {
+                                self.hypr_test_w = pw;
+                                self.hypr_test_h = ph;
+                                self.hypr_test_scale_pct = psc;
+                                let req = reach_proto::control::DisplayRequest {
+                                    width: pw,
+                                    height: ph,
+                                    scale_permille: psc * 10,
+                                    refresh_mhz: 60_000,
+                                };
+                                if let Ok(ap) = vdd.apply_display_request(req) {
+                                    crate::linux::diag::run_all_probes(&self.shared);
+                                    self.clipboard_note = Some(format!(
+                                        "Applied {} -> {}x{} scale {:.2} in {:.1} ms",
+                                        ap.output_name, ap.width, ap.height, ap.scale, ap.elapsed_ms
+                                    ));
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            return;
+        }
+        #[cfg(all(not(windows), not(target_os = "linux")))]
         {
             let _ = (ctx, snap);
-            ui.label("Linux hosting arrives in Phase 8. Switch to 'Connect to PC' to stream from your Windows PC.");
+            ui.label("Hosting is supported on Windows and Linux (Hyprland).");
             return;
         }
         #[cfg(windows)]
@@ -1425,9 +1564,19 @@ impl ReachApp {
         #[cfg(target_os = "linux")]
         {
             ui.heading("Hyprland, Vulkan & NVDEC Diagnostics");
-            ui.horizontal(|ui| {
+            let busy = snap.busy_task.is_some();
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("Re-run System & GPU Check").clicked() {
                     crate::linux::diag::run_all_probes(&self.shared);
+                }
+                if ui
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new("Test Hyprland Headless Virtual Display & Resize Sweep (6 modes)"),
+                    )
+                    .clicked()
+                {
+                    crate::linux::diag::spawn_hyprland_resize_sweep(self.shared.clone(), ctx.clone());
                 }
                 let btn = ui.add_enabled(
                     !snap.streaming_client,
@@ -1446,6 +1595,13 @@ impl ReachApp {
             ui.group(|ui| {
                 ui.monospace(&snap.linux_diag_summary);
             });
+            if !snap.last_diag_summary.is_empty() {
+                ui.add_space(8.0);
+                ui.group(|ui| {
+                    ui.strong("Latest Diagnostic Result:");
+                    ui.monospace(&snap.last_diag_summary);
+                });
+            }
         }
     }
 

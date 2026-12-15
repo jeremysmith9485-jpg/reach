@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod clipboard;
+mod hyprland_proto;
 mod identity;
 #[cfg(target_os = "linux")]
 mod linux;
