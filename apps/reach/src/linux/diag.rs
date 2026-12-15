@@ -165,7 +165,18 @@ pub fn run_all_probes(shared: &SharedHandle) {
     let hypr_probe = super::hyprland::probe_hyprland();
     reach_log::set_section("Linux Hyprland Host Probe", &hypr_probe.summary);
 
-    let combined = format!("{hypr_probe_sum}\n\n{wl}\n\n{vk}\n\n{nv_sum}\n\n{pw_sum}\n\n{gp_sum}", hypr_probe_sum = hypr_probe.summary);
+    let cap_probe = super::capture::probe_wayland_capture();
+    reach_log::set_section("Linux Capture (Screencopy/DMA-BUF) Probe", &cap_probe.summary);
+
+    let enc_probe = super::encode::probe_linux_encoders();
+    reach_log::set_section("Linux Host Encoder (NVENC/VAAPI) Probe", &enc_probe.summary);
+
+    let combined = format!(
+        "{hypr_probe_sum}\n\n{cap_sum}\n\n{enc_sum}\n\n{wl}\n\n{vk}\n\n{nv_sum}\n\n{pw_sum}\n\n{gp_sum}",
+        hypr_probe_sum = hypr_probe.summary,
+        cap_sum = cap_probe.summary,
+        enc_sum = enc_probe.summary,
+    );
     if let Ok(mut g) = shared.lock() {
         g.device_id = dev_id;
         g.device_name = dev_name;
@@ -206,4 +217,100 @@ pub fn spawn_hyprland_resize_sweep(shared: SharedHandle, ctx: eframe::egui::Cont
         run_all_probes(&shared);
         ctx.request_repaint();
     });
+}
+
+pub fn spawn_linux_capture_encode_bench(shared: SharedHandle, ctx: eframe::egui::Context) {
+    if let Ok(mut g) = shared.lock() {
+        if g.busy_task.is_some() {
+            return;
+        }
+        g.busy_task = Some("Linux Capture & Encode Benchmark (4s)".into());
+    }
+    ctx.request_repaint();
+    std::thread::spawn(move || {
+        let res = run_linux_capture_encode_bench();
+        if let Ok(mut g) = shared.lock() {
+            g.busy_task = None;
+            g.last_diag_summary = match res {
+                Ok(s) => {
+                    reach_log::set_section("Linux Capture+Encode Benchmark", &s);
+                    s
+                }
+                Err(e) => {
+                    let msg = format!("Linux Capture+Encode Benchmark FAILED:\n{e:#}");
+                    reach_log::set_section("Linux Capture+Encode Benchmark", &msg);
+                    msg
+                }
+            };
+        }
+        run_all_probes(&shared);
+        ctx.request_repaint();
+    });
+}
+
+fn run_linux_capture_encode_bench() -> anyhow::Result<String> {
+    use std::time::{Duration, Instant};
+    use hdrhistogram::Histogram;
+    use reach_proto::control::Codec;
+
+    let mut capturer = super::capture::WaylandCapturer::open(None, false, true).ok();
+    let probe_frame = if let Some(cap) = capturer.as_mut() {
+        cap.capture_frame()?
+    } else {
+        super::capture::synthesize_test_frame(1280, 720, 0)
+    };
+    let w = (probe_frame.width & !1).max(64);
+    let h = (probe_frame.height & !1).max(64);
+    let cap_mode = probe_frame.capture_path;
+
+    let preferred = super::encode::supported_linux_host_codecs()
+        .into_iter()
+        .next()
+        .unwrap_or(Codec::H264);
+    let mut enc = super::encode::create_linux_encoder(super::encode::LinuxEncoderConfig {
+        codec: preferred,
+        width: w,
+        height: h,
+        fps: 60,
+        bitrate_bps: 20_000_000,
+    })?;
+
+    let mut bits = Vec::with_capacity(512 * 1024);
+    let mut h_enc = Histogram::<u64>::new_with_bounds(1, 10_000_000, 3)?;
+    let start = Instant::now();
+    let mut frames = 0u64;
+    let mut total_bytes = 0u64;
+    let mut keyframes = 0u64;
+
+    let mut first = Some(probe_frame);
+    while start.elapsed() < Duration::from_secs(4) {
+        let frame = if let Some(f) = first.take() {
+            f
+        } else if let Some(cap) = capturer.as_mut() {
+            cap.capture_frame()?
+        } else {
+            super::capture::synthesize_test_frame(w, h, frames as u32)
+        };
+        let t0 = Instant::now();
+        let kf = enc.encode_frame(&frame, frames == 0 || frames % 60 == 0, &mut bits)?;
+        let _ = h_enc.record(t0.elapsed().as_micros().max(1) as u64);
+        frames += 1;
+        total_bytes += bits.len() as u64;
+        if kf {
+            keyframes += 1;
+        }
+    }
+
+    let elapsed = start.elapsed().as_secs_f64().max(0.001);
+    let fps = frames as f64 / elapsed;
+    let mbps = total_bytes as f64 * 8.0 / 1e6 / elapsed;
+    let p50 = h_enc.value_at_quantile(0.5) as f64 / 1e3;
+    let p99 = h_enc.value_at_quantile(0.99) as f64 / 1e3;
+
+    Ok(format!(
+        "Linux Capture+Encode Benchmark (4.0s):\n  capture path: {cap_mode}\n  encoder: {} ({:?}, hw={})\n  resolution: {w}x{h}\n  frames: {frames} ({fps:.1} fps), keyframes={keyframes}, throughput={mbps:.2} Mbps\n  encode latency: p50 {p50:.2} ms, p99 {p99:.2} ms",
+        enc.backend_name(),
+        enc.codec(),
+        enc.is_hardware()
+    ))
 }

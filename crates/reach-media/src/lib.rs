@@ -3,6 +3,7 @@
 #[cfg(windows)]
 pub mod amf_dec;
 pub mod audio;
+pub mod h264_enc;
 pub mod h264_sw;
 #[cfg(windows)]
 pub mod mf_dec;

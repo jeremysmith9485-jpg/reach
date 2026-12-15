@@ -42,6 +42,8 @@ pub struct ReachApp {
     #[cfg(target_os = "linux")]
     hypr_vdd: Option<crate::linux::hyprland::HyprlandVirtualDisplay>,
     #[cfg(target_os = "linux")]
+    linux_host_ctrl: Option<crate::linux::host::LinuxHostController>,
+    #[cfg(target_os = "linux")]
     hypr_test_w: u32,
     #[cfg(target_os = "linux")]
     hypr_test_h: u32,
@@ -75,6 +77,8 @@ impl ReachApp {
             open_loopback_when_ready: false,
             #[cfg(target_os = "linux")]
             hypr_vdd: None,
+            #[cfg(target_os = "linux")]
+            linux_host_ctrl: None,
             #[cfg(target_os = "linux")]
             hypr_test_w: 1920,
             #[cfg(target_os = "linux")]
@@ -407,17 +411,164 @@ impl ReachApp {
     fn ui_host(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, snap: &crate::state::SharedState) {
         #[cfg(target_os = "linux")]
         {
-            let _ = ctx;
-            ui.heading("Host This Linux PC (Hyprland)");
+            ui.heading("Host This Linux PC (Wayland / Hyprland)");
             ui.label(format!(
-                "This PC: {} ({}) — Headless virtual display & dynamic monitor sizing ready (DMA-BUF capture + uinput arrive in Steps 8.2–8.3).",
+                "This PC: {} ({})",
                 snap.device_name,
                 short_id(&snap.device_id)
             ));
             ui.add_space(6.0);
 
             ui.group(|ui| {
-                ui.strong("Hyprland Outputs & Virtual Display (Step 8.1)");
+                ui.strong("Linux Host Streaming (Screencopy / DMA-BUF + NVENC / VA-API / OpenH264)");
+                ui.horizontal_wrapped(|ui| {
+                    if !snap.hosting {
+                        let btn = egui::Button::new("  Start Linux Hosting  ")
+                            .fill(egui::Color32::from_rgb(45, 145, 80));
+                        if ui.add(btn).clicked() {
+                            let settings = self.shared.lock().unwrap().host_settings.clone();
+                            self.linux_host_ctrl = Some(crate::linux::host::LinuxHostController::start(
+                                self.shared.clone(),
+                                settings,
+                                Some(ctx.clone()),
+                            ));
+                        }
+                    } else if ui
+                        .add(
+                            egui::Button::new("  Stop Linux Hosting  ")
+                                .fill(egui::Color32::from_rgb(175, 55, 55)),
+                        )
+                        .clicked()
+                    {
+                        if let Some(mut ctrl) = self.linux_host_ctrl.take() {
+                            ctrl.stop();
+                        }
+                    }
+                    ui.label(format!("Status: {}", snap.status_badge));
+                });
+
+                if !snap.host_stats_line.is_empty() {
+                    ui.monospace(&snap.host_stats_line);
+                }
+
+                if let Some(ticket) = &snap.host_ticket {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Connection Ticket:");
+                        if ui.button("Copy Ticket").clicked() {
+                            ctx.copy_text(ticket.clone());
+                            self.clipboard_note = "Copied Linux host ticket!".into();
+                        }
+                        if self.linux_host_ctrl.is_some() && snap.active_pairing.is_none() {
+                            if ui.button("Pair New Device (6-digit PIN + QR)").clicked() {
+                                if let Some(ctrl) = &self.linux_host_ctrl {
+                                    if let Err(e) = ctrl.start_pairing(&self.shared) {
+                                        self.clipboard_note = format!("Pair failed: {e:#}");
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    let mut ro = ticket.clone();
+                    ui.add(egui::TextEdit::singleline(&mut ro).desired_width(f32::INFINITY));
+                }
+
+                if let Some(pair) = &snap.active_pairing {
+                    ui.separator();
+                    let rem = pair.expires_at_unix.saturating_sub(reach_net::trust::now_unix_secs());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.vertical(|ui| {
+                            ui.heading(format!("PIN: {}", pair.pin_display));
+                            ui.weak(format!("Expires in {}s", rem));
+                            if ui.button("Copy Pairing Code").clicked() {
+                                ctx.copy_text(pair.pairing_code.clone());
+                                self.clipboard_note = "Copied pairing code!".into();
+                            }
+                            if ui.button("Cancel Pairing").clicked() {
+                                if let Some(ctrl) = &self.linux_host_ctrl {
+                                    ctrl.cancel_pairing(&self.shared);
+                                }
+                            }
+                        });
+                        draw_qr_code(ui, pair.qr_size, &pair.qr_modules, 148.0);
+                    });
+                }
+
+                ui.separator();
+                ui.collapsing("Stream Settings (takes effect next Start)", |ui| {
+                    let mut g = self.shared.lock().unwrap();
+                    let s = &mut g.host_settings;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Target Output:");
+                        let cur_lbl = if s.target_device.is_empty() || s.target_device == "AUTO_VIRTUAL" {
+                            "Auto (Hyprland Virtual Display)".to_string()
+                        } else {
+                            s.target_device.clone()
+                        };
+                        egui::ComboBox::from_id_salt("linux_host_output")
+                            .selected_text(cur_lbl)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut s.target_device,
+                                    String::new(),
+                                    "Auto (Hyprland Virtual Display)",
+                                );
+                                for m in &g.monitors {
+                                    ui.selectable_value(
+                                        &mut s.target_device,
+                                        m.device_name.clone(),
+                                        m.display_label(),
+                                    );
+                                }
+                            });
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Codec:");
+                        egui::ComboBox::from_id_salt("linux_host_codec")
+                            .selected_text(s.codec.label())
+                            .show_ui(ui, |ui| {
+                                for c in [
+                                    CodecChoice::Auto,
+                                    CodecChoice::Av1,
+                                    CodecChoice::Hevc,
+                                    CodecChoice::H264,
+                                ] {
+                                    ui.selectable_value(&mut s.codec, c, c.label());
+                                }
+                            });
+                    });
+                    ui.add(egui::Slider::new(&mut s.bitrate_mbps, 5..=80).text("Max Bitrate (Mbps)"));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut s.adaptive_bitrate, "Adaptive Bitrate & FEC");
+                        ui.checkbox(&mut s.live_resize_virtual, "Live Client-Driven Resize");
+                        ui.checkbox(&mut s.freeze_on_fullscreen, "Freeze Resize in Fullscreen");
+                    });
+                });
+
+                if !snap.trusted_peers.is_empty() {
+                    ui.separator();
+                    ui.collapsing(format!("Trusted Devices ({})", snap.trusted_peers.len()), |ui| {
+                        for peer in &snap.trusted_peers {
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{} ({})", peer.name, short_id(&peer.endpoint_id)));
+                                if ui.button("Revoke").clicked() {
+                                    if let Some(ctrl) = &self.linux_host_ctrl {
+                                        let _ = ctrl.revoke_peer(&peer.endpoint_id, &self.shared);
+                                    } else {
+                                        let _ = crate::linux::host::revoke_peer_offline(
+                                            &peer.endpoint_id,
+                                            &self.shared,
+                                        );
+                                    }
+                                }
+                            });
+                        }
+                    });
+                }
+            });
+            ui.add_space(6.0);
+
+            ui.group(|ui| {
+                ui.strong("Hyprland Outputs & Virtual Display (Manual Test)");
                 if !snap.hyprland_status.is_empty() {
                     ui.monospace(&snap.hyprland_status);
                 } else {
@@ -1578,6 +1729,15 @@ impl ReachApp {
                 {
                     crate::linux::diag::spawn_hyprland_resize_sweep(self.shared.clone(), ctx.clone());
                 }
+                if ui
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new("Test Linux Capture & Encode Benchmark (4s)"),
+                    )
+                    .clicked()
+                {
+                    crate::linux::diag::spawn_linux_capture_encode_bench(self.shared.clone(), ctx.clone());
+                }
                 let btn = ui.add_enabled(
                     !snap.streaming_client,
                     egui::Button::new("Open Offline Hyprland Mouse & Tile Test Window"),
@@ -1787,7 +1947,6 @@ impl ReachApp {
     }
 }
 
-#[cfg(windows)]
 fn draw_qr_code(ui: &mut egui::Ui, size: usize, modules: &[bool], pixel_size: f32) {
     if size == 0 || modules.len() != size * size {
         return;

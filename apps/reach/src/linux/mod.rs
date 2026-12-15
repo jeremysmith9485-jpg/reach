@@ -1,6 +1,9 @@
+pub mod capture;
 pub mod clip_files;
 pub mod diag;
+pub mod encode;
 pub mod gamepad;
+pub mod host;
 pub mod hyprland;
 pub mod pipewire_audio;
 pub mod vulkan_presenter;
