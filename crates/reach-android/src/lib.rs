@@ -20,8 +20,8 @@ use reach_net::relay::RelaySettingsStore;
 use reach_net::ticket::ConnectionTicket;
 use reach_net::trust::{short_id, PairingSession, PairingTicket, TrustedPeerStore};
 use reach_proto::control::{
-    encode_frame, ClientCaps, ClientMsg, Codec, ColorTransfer, DisplayRequest, FrameDecoder,
-    HostMsg, MouseButton, MouseMode, MouseModePolicy,
+    encode_frame, CaptureTarget, ClientCaps, ClientMsg, Codec, ColorTransfer, DisplayRequest,
+    FrameDecoder, HostMsg, MouseButton, MouseMode, MouseModePolicy,
 };
 use reach_proto::datagram::{self, DatagramKind};
 use reach_proto::PROTOCOL_VERSION;
@@ -194,6 +194,36 @@ pub struct EncodedVideoFrame {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct HostMonitorRecord {
+    pub id: String,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u32,
+    pub is_primary: bool,
+    pub is_virtual: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct HostWindowRecord {
+    pub hwnd: u64,
+    pub title: String,
+    pub app_name: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Default, uniffi::Record)]
+pub struct CaptureSourcesSnapshot {
+    pub monitors: Vec<HostMonitorRecord>,
+    pub windows: Vec<HostWindowRecord>,
+    pub active_kind: String,
+    pub active_monitor_id: String,
+    pub active_window_hwnd: u64,
+    pub active_label: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct SessionSnapshot {
     pub state: String,
     pub host_name: String,
@@ -209,6 +239,7 @@ pub struct SessionSnapshot {
     pub stream_refresh_hz: u32,
     pub stream_bit_depth: u32,
     pub stream_hdr: bool,
+    pub active_target_label: String,
     pub requested_width: u32,
     pub requested_height: u32,
     pub requested_scale_permille: u32,
@@ -260,6 +291,7 @@ impl Default for SessionSnapshot {
             stream_refresh_hz: 0,
             stream_bit_depth: 8,
             stream_hdr: false,
+            active_target_label: String::new(),
             requested_width: 0,
             requested_height: 0,
             requested_scale_permille: 1000,
@@ -482,6 +514,7 @@ struct ActiveSession {
     )>,
     stop: Arc<AtomicBool>,
     snapshot: Arc<Mutex<SessionSnapshot>>,
+    capture_sources: Arc<Mutex<CaptureSourcesSnapshot>>,
     live_resize: bool,
     target_fps: u32,
     last_resize: Arc<Mutex<Option<DisplayRequest>>>,
@@ -1174,6 +1207,7 @@ pub fn start_session(
     };
 
     let snapshot = Arc::new(Mutex::new(initial_snap.clone()));
+    let capture_sources = Arc::new(Mutex::new(CaptureSourcesSnapshot::default()));
     let stop = Arc::new(AtomicBool::new(false));
     let last_resize = Arc::new(Mutex::new(Some(init_display)));
     let video_queue = Arc::new(VideoFrameQueue::new());
@@ -1203,6 +1237,7 @@ pub fn start_session(
             clip_tx,
             stop: stop.clone(),
             snapshot: snapshot.clone(),
+            capture_sources: capture_sources.clone(),
             live_resize: settings.live_resize,
             target_fps: settings.target_fps,
             last_resize: last_resize.clone(),
@@ -1217,6 +1252,7 @@ pub fn start_session(
 
     let rt = runtime()?;
     let snap_bg = snapshot.clone();
+    let cs_bg = capture_sources.clone();
     let stop_bg = stop.clone();
     let ctrl_bg = ctrl_tx.clone();
     let vq_bg = video_queue.clone();
@@ -1233,6 +1269,7 @@ pub fn start_session(
             settings,
             init_display,
             snap_bg.clone(),
+            cs_bg,
             stop_bg.clone(),
             ctrl_bg,
             &mut ctrl_rx,
@@ -1270,6 +1307,7 @@ async fn run_android_session(
     settings: PerHostSettings,
     init_display: DisplayRequest,
     snapshot: Arc<Mutex<SessionSnapshot>>,
+    capture_sources: Arc<Mutex<CaptureSourcesSnapshot>>,
     stop: Arc<AtomicBool>,
     ctrl_tx: tokio::sync::mpsc::UnboundedSender<ClientMsg>,
     ctrl_rx: &mut tokio::sync::mpsc::UnboundedReceiver<ClientMsg>,
@@ -1533,6 +1571,63 @@ async fn run_android_session(
                                     if let Ok(mut g) = snapshot.lock() {
                                         g.stream_bit_depth = bit_depth as u32;
                                         g.stream_hdr = current_hdr_10bit;
+                                    }
+                                }
+                                HostMsg::CaptureSources { monitors, windows, active } => {
+                                    let (kind, mon_id, win_hwnd, label) = match &active {
+                                        CaptureTarget::Monitor(id) => {
+                                            let lbl = monitors
+                                                .iter()
+                                                .find(|m| m.id == *id)
+                                                .map(|m| {
+                                                    if m.is_virtual {
+                                                        format!("Virtual {}x{}", m.width, m.height)
+                                                    } else {
+                                                        format!("{} ({}x{})", m.id, m.width, m.height)
+                                                    }
+                                                })
+                                                .unwrap_or_else(|| id.clone());
+                                            ("monitor".to_string(), id.clone(), 0u64, lbl)
+                                        }
+                                        CaptureTarget::Window(hwnd) => {
+                                            let lbl = windows
+                                                .iter()
+                                                .find(|w| w.hwnd == *hwnd)
+                                                .map(|w| format!("App: {}", w.title))
+                                                .unwrap_or_else(|| format!("App: 0x{hwnd:x}"));
+                                            ("window".to_string(), String::new(), *hwnd, lbl)
+                                        }
+                                    };
+                                    if let Ok(mut g) = snapshot.lock() {
+                                        g.active_target_label = label.clone();
+                                    }
+                                    if let Ok(mut cs) = capture_sources.lock() {
+                                        cs.monitors = monitors
+                                            .into_iter()
+                                            .map(|m| HostMonitorRecord {
+                                                id: m.id,
+                                                name: m.name,
+                                                width: m.width,
+                                                height: m.height,
+                                                refresh_hz: m.refresh_hz,
+                                                is_primary: m.is_primary,
+                                                is_virtual: m.is_virtual,
+                                            })
+                                            .collect();
+                                        cs.windows = windows
+                                            .into_iter()
+                                            .map(|w| HostWindowRecord {
+                                                hwnd: w.hwnd,
+                                                title: w.title,
+                                                app_name: w.app_name,
+                                                width: w.width,
+                                                height: w.height,
+                                            })
+                                            .collect();
+                                        cs.active_kind = kind;
+                                        cs.active_monitor_id = mon_id;
+                                        cs.active_window_hwnd = win_hwnd;
+                                        cs.active_label = label;
                                     }
                                 }
                                 HostMsg::ResizeFrozen(frozen) => {
@@ -2115,6 +2210,60 @@ pub fn request_display_resize(
         return true;
     }
     false
+}
+
+#[uniffi::export]
+pub fn get_capture_sources() -> CaptureSourcesSnapshot {
+    let Ok(slot) = session_slot().lock() else {
+        return CaptureSourcesSnapshot::default();
+    };
+    let Some(active) = slot.as_ref() else {
+        return CaptureSourcesSnapshot::default();
+    };
+    active
+        .capture_sources
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+#[uniffi::export]
+pub fn refresh_capture_sources() -> bool {
+    let Ok(slot) = session_slot().lock() else {
+        return false;
+    };
+    let Some(active) = slot.as_ref() else {
+        return false;
+    };
+    active.ctrl_tx.send(ClientMsg::ListCaptureSources).is_ok()
+}
+
+#[uniffi::export]
+pub fn select_capture_monitor(monitor_id: String) -> bool {
+    let Ok(slot) = session_slot().lock() else {
+        return false;
+    };
+    let Some(active) = slot.as_ref() else {
+        return false;
+    };
+    active
+        .ctrl_tx
+        .send(ClientMsg::SelectCaptureTarget(CaptureTarget::Monitor(monitor_id)))
+        .is_ok()
+}
+
+#[uniffi::export]
+pub fn select_capture_window(hwnd: u64) -> bool {
+    let Ok(slot) = session_slot().lock() else {
+        return false;
+    };
+    let Some(active) = slot.as_ref() else {
+        return false;
+    };
+    active
+        .ctrl_tx
+        .send(ClientMsg::SelectCaptureTarget(CaptureTarget::Window(hwnd)))
+        .is_ok()
 }
 
 #[uniffi::export]

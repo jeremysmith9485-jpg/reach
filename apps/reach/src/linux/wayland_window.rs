@@ -22,8 +22,8 @@ use reach_net::fec::Reassembler;
 use reach_net::hosts::{PerHostSettings, PresentationMode};
 use reach_net::ticket::ConnectionTicket;
 use reach_proto::control::{
-    encode_frame, ClientCaps, ClientMsg, Codec, ColorTransfer, DisplayRequest, DragFileMeta,
-    FrameDecoder, HostMsg, MouseButton, MouseMode, MouseModePolicy,
+    encode_frame, CaptureTarget, ClientCaps, ClientMsg, Codec, ColorTransfer, DisplayRequest,
+    DragFileMeta, FrameDecoder, HostMonitorInfo, HostMsg, MouseButton, MouseMode, MouseModePolicy,
 };
 use reach_proto::datagram::{self, DatagramKind, MouseAbs, MouseRel};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
@@ -76,6 +76,8 @@ use crate::state::SharedHandle;
 
 // Linux evdev keycodes (linux/input-event-codes.h)
 const KEY_ESC: u32 = 1;
+const KEY_1: u32 = 2;
+const KEY_9: u32 = 10;
 const KEY_Q: u32 = 16;
 const KEY_R: u32 = 19;
 const KEY_P: u32 = 25;
@@ -83,6 +85,7 @@ const KEY_S: u32 = 31;
 const KEY_C: u32 = 46;
 const KEY_G: u32 = 34;
 const KEY_K: u32 = 37;
+const KEY_N: u32 = 49;
 const KEY_M: u32 = 50;
 const KEY_Z: u32 = 44;
 const KEY_A: u32 = 30;
@@ -417,6 +420,10 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         stream_refresh_hz: 60,
         stream_bit_depth: 8,
         stream_hdr: false,
+        base_host_name: String::new(),
+        remote_monitors: Vec::new(),
+        active_monitor_id: String::new(),
+        remote_active_label: String::new(),
         to_net: to_net_tx,
         audio_muted,
         mic_enabled,
@@ -1036,6 +1043,9 @@ async fn run_net_client(
     let mut audio_stats_tick = tokio::time::interval(Duration::from_millis(500));
 
     let audio_muted_net = audio_muted;
+    if let Ok(mut g) = shared.lock() {
+        g.client_ctrl_tx = Some(ctrl_tx.clone());
+    }
     while !stop.load(Ordering::Relaxed) {
         tokio::select! {
             _ = audio_stats_tick.tick() => {
@@ -1210,6 +1220,7 @@ async fn run_net_client(
     if let Ok(mut g) = shared.lock() {
         g.client_file_tx = None;
         g.client_path = Default::default();
+        g.clear_remote_capture_sources();
     }
     ep.close().await;
     Ok(())
@@ -1289,6 +1300,10 @@ struct App {
     stream_refresh_hz: u32,
     stream_bit_depth: u8,
     stream_hdr: bool,
+    base_host_name: String,
+    remote_monitors: Vec<HostMonitorInfo>,
+    active_monitor_id: String,
+    remote_active_label: String,
     to_net: Option<mpsc::Sender<WaylandToNet>>,
     audio_muted: Arc<AtomicBool>,
     mic_enabled: Arc<AtomicBool>,
@@ -1365,7 +1380,52 @@ impl App {
     fn on_host_msg(&mut self, msg: HostMsg, qh: &QueueHandle<Self>) {
         match msg {
             HostMsg::Welcome { host_name, .. } => {
-                self.window.set_title(&format!("Reach — {host_name}"));
+                self.base_host_name = host_name.clone();
+                if self.remote_active_label.is_empty() {
+                    self.window.set_title(&format!("Reach — {host_name}"));
+                } else {
+                    self.window
+                        .set_title(&format!("Reach — {host_name} [{}]", self.remote_active_label));
+                }
+            }
+            HostMsg::CaptureSources { monitors, windows, active } => {
+                let (mon_id, label) = match &active {
+                    CaptureTarget::Monitor(id) => {
+                        let lbl = monitors
+                            .iter()
+                            .find(|m| m.id == *id)
+                            .map(|m| {
+                                if m.is_virtual {
+                                    format!("Virtual {}x{}", m.width, m.height)
+                                } else {
+                                    format!("{} ({}x{})", m.id, m.width, m.height)
+                                }
+                            })
+                            .unwrap_or_else(|| id.clone());
+                        (id.clone(), lbl)
+                    }
+                    CaptureTarget::Window(hwnd) => {
+                        let lbl = windows
+                            .iter()
+                            .find(|w| w.hwnd == *hwnd)
+                            .map(|w| format!("App: {}", w.title))
+                            .unwrap_or_else(|| format!("App: 0x{hwnd:x}"));
+                        (String::new(), lbl)
+                    }
+                };
+                self.remote_monitors = monitors.clone();
+                self.active_monitor_id = mon_id;
+                self.remote_active_label = label.clone();
+                if !self.base_host_name.is_empty() {
+                    self.window
+                        .set_title(&format!("Reach — {} [{label}]", self.base_host_name));
+                }
+                if let Ok(mut g) = self.shared.lock() {
+                    g.remote_monitors = monitors;
+                    g.remote_windows = windows;
+                    g.remote_active_target = Some(active);
+                }
+                self.egui_ctx.request_repaint();
             }
             HostMsg::StreamStart { refresh_mhz, .. } => {
                 self.stream_refresh_hz = (refresh_mhz / 1000).clamp(30, 144);
@@ -2373,6 +2433,29 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                         KEY_R => {
                             app.send_ctrl(ClientMsg::ForceResize);
                             tracing::info!("Ctrl+Alt+R: requested ForceResize");
+                            return;
+                        }
+                        KEY_N if app.is_live && !app.remote_monitors.is_empty() => {
+                            let cur_idx = app
+                                .remote_monitors
+                                .iter()
+                                .position(|m| m.id == app.active_monitor_id)
+                                .unwrap_or(0);
+                            let next = &app.remote_monitors[(cur_idx + 1) % app.remote_monitors.len()];
+                            app.active_monitor_id = next.id.clone();
+                            app.send_ctrl(ClientMsg::SelectCaptureTarget(
+                                CaptureTarget::Monitor(next.id.clone()),
+                            ));
+                            return;
+                        }
+                        k @ KEY_1..=KEY_9 if app.is_live => {
+                            let idx = (k - KEY_1) as usize;
+                            if let Some(m) = app.remote_monitors.get(idx) {
+                                app.active_monitor_id = m.id.clone();
+                                app.send_ctrl(ClientMsg::SelectCaptureTarget(
+                                    CaptureTarget::Monitor(m.id.clone()),
+                                ));
+                            }
                             return;
                         }
                         KEY_A => {

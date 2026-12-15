@@ -19,8 +19,9 @@ use reach_net::fec::Reassembler;
 use reach_net::hosts::{PerHostSettings, PresentationMode};
 use reach_net::ticket::ConnectionTicket;
 use reach_proto::control::{
-    encode_frame, ClientCaps, ClientMsg, Codec, ColorTransfer, DisplayRequest, DragFileMeta,
-    FrameDecoder, HdrStaticMetadata, HostMsg, MouseButton, MouseMode,
+    encode_frame, CaptureTarget, ClientCaps, ClientMsg, Codec, ColorTransfer, DisplayRequest,
+    DragFileMeta, FrameDecoder, HdrStaticMetadata, HostMonitorInfo, HostMsg, MouseButton,
+    MouseMode,
 };
 use reach_proto::datagram::{self, AudioHeader, DatagramKind, MouseAbs, MouseRel};
 use windows::core::{w, PCWSTR};
@@ -78,6 +79,11 @@ enum HostEvent {
     StreamColor {
         is_hdr: bool,
         metadata: Option<HdrStaticMetadata>,
+    },
+    CaptureSources {
+        monitors: Vec<HostMonitorInfo>,
+        active_monitor_id: String,
+        active_label: String,
     },
     DragOutOffer {
         offer_id: u64,
@@ -398,6 +404,9 @@ struct WindowState {
     tracking_leave: bool,
     last_mouse_px: (i32, i32),
     drag_out_probe_last: Instant,
+    remote_monitors: Vec<HostMonitorInfo>,
+    active_monitor_id: String,
+    remote_active_label: String,
     last_title: String,
     egui_ctx: egui::Context,
 }
@@ -416,9 +425,15 @@ impl WindowState {
         let color_lbl = self.presenter.color_path_label();
         let lock_tag = if self.pointer_lock.locked { " [LOCKED]" } else { "" };
         let fw_tag = if self.forward_all_kb { " [FW-ALL]" } else { "" };
+        let target_tag = if self.remote_active_label.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", self.remote_active_label)
+        };
         let new_title = format!(
-            "{} | {} | {} | {} fps ({}Hz){} | {}{}{}{}  (Ctrl+Alt: S=stats P=tearing M=mouse K=win-keys Z=unlock A=mute R=resize)",
+            "{}{} | {} | {} | {} fps ({}Hz){} | {}{}{}{}  (Ctrl+Alt: S=stats P=tearing M=mouse N/1-9=monitor K=win-keys Z=unlock A=mute R=resize)",
             snap.base_title,
+            target_tag,
             mode_lbl,
             color_lbl,
             snap.fps,
@@ -720,6 +735,9 @@ fn run_d3d11_window(
         tracking_leave: false,
         last_mouse_px: (cw as i32 / 2, ch as i32 / 2),
         drag_out_probe_last: Instant::now() - Duration::from_secs(1),
+        remote_monitors: Vec::new(),
+        active_monitor_id: String::new(),
+        remote_active_label: String::new(),
         last_title: String::new(),
         egui_ctx,
     });
@@ -823,6 +841,16 @@ extern "system" fn viewer_wnd_proc(
                             st.presenter.set_stream_color(is_hdr, metadata);
                             st.sync_overlay_and_title(true);
                             st.present_now();
+                        }
+                        HostEvent::CaptureSources {
+                            monitors,
+                            active_monitor_id,
+                            active_label,
+                        } => {
+                            st.remote_monitors = monitors;
+                            st.active_monitor_id = active_monitor_id;
+                            st.remote_active_label = active_label;
+                            st.sync_overlay_and_title(true);
                         }
                         HostEvent::DragOutOffer { offer_id, files } => {
                             if !st.is_local_loopback {
@@ -1224,6 +1252,33 @@ extern "system" fn viewer_wnd_proc(
                             let _ = st.to_net.send(ToNet::Ctrl(ClientMsg::ForceResize));
                             true
                         }
+                        0x4E if !st.is_local_loopback && !st.remote_monitors.is_empty() => {
+                            // Ctrl+Alt+N -> Cycle host monitor
+                            let cur_idx = st
+                                .remote_monitors
+                                .iter()
+                                .position(|m| m.id == st.active_monitor_id)
+                                .unwrap_or(0);
+                            let next = &st.remote_monitors[(cur_idx + 1) % st.remote_monitors.len()];
+                            st.active_monitor_id = next.id.clone();
+                            let _ = st.to_net.send(ToNet::Ctrl(
+                                ClientMsg::SelectCaptureTarget(CaptureTarget::Monitor(next.id.clone())),
+                            ));
+                            true
+                        }
+                        0x31..=0x39 if !st.is_local_loopback => {
+                            // Ctrl+Alt+1..9 -> Jump directly to host monitor N
+                            let idx = (vk - 0x31) as usize;
+                            if let Some(m) = st.remote_monitors.get(idx) {
+                                st.active_monitor_id = m.id.clone();
+                                let _ = st.to_net.send(ToNet::Ctrl(
+                                    ClientMsg::SelectCaptureTarget(CaptureTarget::Monitor(m.id.clone())),
+                                ));
+                                true
+                            } else {
+                                false
+                            }
+                        }
                         0x46 if st.is_local_loopback => {
                             // Ctrl+Alt+F -> Simulate Fullscreen Game on Test Card
                             st.simulate_fullscreen = !st.simulate_fullscreen;
@@ -1399,6 +1454,9 @@ async fn run_viewer_client(
     // WASAPI speaker player (started muted in local loopback mode so there's no echo).
     let player = Arc::new(WasapiPlayer::start(mute_initial).ok());
     let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<ClientMsg>();
+    if let Ok(mut sg) = shared.lock() {
+        sg.client_ctrl_tx = Some(ctrl_tx.clone());
+    }
     let file_bridge = shared
         .lock()
         .ok()
@@ -1809,6 +1867,54 @@ async fn run_viewer_client(
                                         }
                                     }
                                 }
+                                HostMsg::CaptureSources { monitors, windows, active } => {
+                                    let (active_mon_id, active_label) = match &active {
+                                        CaptureTarget::Monitor(id) => {
+                                            let lbl = monitors
+                                                .iter()
+                                                .find(|m| m.id == *id)
+                                                .map(|m| {
+                                                    if m.is_virtual {
+                                                        format!("Virtual {}x{}", m.width, m.height)
+                                                    } else {
+                                                        format!("{} ({}x{})", m.id, m.width, m.height)
+                                                    }
+                                                })
+                                                .unwrap_or_else(|| id.clone());
+                                            (id.clone(), lbl)
+                                        }
+                                        CaptureTarget::Window(hwnd) => {
+                                            let lbl = windows
+                                                .iter()
+                                                .find(|w| w.hwnd == *hwnd)
+                                                .map(|w| format!("App: {}", w.title))
+                                                .unwrap_or_else(|| format!("App: 0x{hwnd:x}"));
+                                            (String::new(), lbl)
+                                        }
+                                    };
+                                    if let Ok(mut sg) = shared.lock() {
+                                        sg.remote_monitors = monitors.clone();
+                                        sg.remote_windows = windows;
+                                        sg.remote_active_target = Some(active);
+                                    }
+                                    egui_ctx.request_repaint();
+                                    let _ = host_ev_tx.send(HostEvent::CaptureSources {
+                                        monitors,
+                                        active_monitor_id: active_mon_id,
+                                        active_label,
+                                    });
+                                    let raw = hwnd_raw.load(Ordering::Relaxed);
+                                    if raw != 0 {
+                                        unsafe {
+                                            let _ = PostMessageW(
+                                                Some(HWND(raw as *mut c_void)),
+                                                WM_APP_HOST_EVENT,
+                                                WPARAM(0),
+                                                LPARAM(0),
+                                            );
+                                        }
+                                    }
+                                }
                                 HostMsg::Pong { client_ts_us, .. } => {
                                     let now_us = epoch.elapsed().as_micros() as u64;
                                     rtt_us.store(now_us.saturating_sub(client_ts_us), Ordering::Relaxed);
@@ -1916,6 +2022,7 @@ async fn run_viewer_client(
     if let Ok(mut sg) = shared.lock() {
         sg.client_file_tx = None;
         sg.client_path = Default::default();
+        sg.clear_remote_capture_sources();
     }
     ep.close().await;
     Ok(())

@@ -1158,16 +1158,79 @@ impl ReachApp {
         if !snap.client_status_line.is_empty() {
             ui.monospace(&snap.client_status_line);
         }
-        if snap.streaming_client && snap.client_path.is_known() {
-            let (col, kind_lbl) = match snap.client_path.kind {
-                PathKind::Direct => (egui::Color32::from_rgb(70, 210, 115), "Direct"),
-                PathKind::Relay => (egui::Color32::from_rgb(245, 180, 65), "Relay"),
-                PathKind::Unknown => (egui::Color32::LIGHT_GRAY, "Path"),
-            };
-            ui.colored_label(
-                col,
-                format!("● Stream Path ({kind_lbl}): {}", snap.client_path.label),
-            );
+        if snap.streaming_client {
+            if snap.client_path.is_known() {
+                let (col, kind_lbl) = match snap.client_path.kind {
+                    PathKind::Direct => (egui::Color32::from_rgb(70, 210, 115), "Direct"),
+                    PathKind::Relay => (egui::Color32::from_rgb(245, 180, 65), "Relay"),
+                    PathKind::Unknown => (egui::Color32::LIGHT_GRAY, "Path"),
+                };
+                ui.colored_label(
+                    col,
+                    format!("● Stream Path ({kind_lbl}): {}", snap.client_path.label),
+                );
+            }
+            if let Some(ctrl_tx) = &snap.client_ctrl_tx {
+                ui.group(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong("Live Capture Target (Multi-Monitor & Seamless App Windows)");
+                        if ui.small_button("Refresh Sources").clicked() {
+                            let _ = ctrl_tx.send(reach_proto::control::ClientMsg::ListCaptureSources);
+                        }
+                    });
+                    ui.small("Tip: Ctrl+Alt+N cycles host monitors; Ctrl+Alt+1..9 jumps directly to monitor N.");
+                    if !snap.remote_monitors.is_empty() {
+                        ui.label("Host Monitors:");
+                        ui.horizontal_wrapped(|ui| {
+                            for (i, m) in snap.remote_monitors.iter().enumerate() {
+                                let is_active = snap.remote_active_target.as_ref()
+                                    == Some(&reach_proto::control::CaptureTarget::Monitor(m.id.clone()));
+                                let virt = if m.is_virtual { " [VDD]" } else if m.is_primary { " [Primary]" } else { "" };
+                                let lbl = format!(
+                                    "{}: {} ({}x{}@{}Hz){virt}",
+                                    i + 1,
+                                    m.id,
+                                    m.width,
+                                    m.height,
+                                    m.refresh_hz
+                                );
+                                if ui.selectable_label(is_active, lbl).clicked() {
+                                    let _ = ctrl_tx.send(
+                                        reach_proto::control::ClientMsg::SelectCaptureTarget(
+                                            reach_proto::control::CaptureTarget::Monitor(m.id.clone()),
+                                        ),
+                                    );
+                                }
+                            }
+                        });
+                    }
+                    ui.label("Seamless App Windows (Per-App WGC):");
+                    if snap.remote_windows.is_empty() {
+                        ui.small("None reported yet (click Refresh Sources, or host is Linux/single-output).");
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            for w in &snap.remote_windows {
+                                let is_active = snap.remote_active_target.as_ref()
+                                    == Some(&reach_proto::control::CaptureTarget::Window(w.hwnd));
+                                let short_title: String = w.title.chars().take(36).collect();
+                                let app = if w.app_name.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" [{}]", w.app_name)
+                                };
+                                let lbl = format!("{short_title}{app} ({}x{})", w.width, w.height);
+                                if ui.selectable_label(is_active, lbl).clicked() {
+                                    let _ = ctrl_tx.send(
+                                        reach_proto::control::ClientMsg::SelectCaptureTarget(
+                                            reach_proto::control::CaptureTarget::Window(w.hwnd),
+                                        ),
+                                    );
+                                }
+                            }
+                        });
+                    }
+                });
+            }
         }
         if let Some((ok, msg)) = &snap.pairing_feedback {
             let col = if *ok {

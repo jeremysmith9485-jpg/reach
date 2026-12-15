@@ -18,8 +18,8 @@ use reach_net::fec::{FrameMeta, Packetizer, PacketizerConfig};
 use reach_net::ticket::ConnectionTicket;
 use reach_net::trust::{now_unix_secs, short_id, PairingSession, PairingTicket, TrustedPeerStore};
 use reach_proto::control::{
-    encode_frame, ClientCaps, ClientMsg, Codec, ColorTransfer, DisplayRequest, FrameDecoder,
-    HdrStaticMetadata, HostMsg, MouseModePolicy,
+    encode_frame, CaptureTarget, ClientCaps, ClientMsg, Codec, ColorTransfer, DisplayRequest,
+    FrameDecoder, HdrStaticMetadata, HostMonitorInfo, HostMsg, MouseModePolicy,
 };
 use reach_proto::datagram::{
     self, DatagramKind, GamepadStateDatagram, MouseAbs, MouseRel, VideoFlags,
@@ -759,6 +759,8 @@ async fn handle_session(
     let target_fps = Arc::new(AtomicU32::new(initial_fps));
     let client_hdr_supported = Arc::new(AtomicBool::new(false));
     let client_hdr_enabled = Arc::new(AtomicBool::new(false));
+    let requested_target: Arc<Mutex<Option<CaptureTarget>>> = Arc::new(Mutex::new(None));
+    let list_sources_now = Arc::new(AtomicBool::new(false));
 
     let file_bridge = match shared.lock().ok().and_then(|g| g.file_mgr.clone()) {
         Some(mgr) => {
@@ -844,6 +846,8 @@ async fn handle_session(
         let host_target_fps = settings.target_fps;
         let client_hdr_supported = client_hdr_supported.clone();
         let client_hdr_enabled = client_hdr_enabled.clone();
+        let requested_target_ctrl = requested_target.clone();
+        let list_sources_ctrl = list_sources_now.clone();
         tokio::spawn(async move {
             let mut buf = [0u8; 8192];
             while !sess_stop.load(Ordering::Relaxed) && !master_stop.load(Ordering::Relaxed) {
@@ -872,6 +876,12 @@ async fn handle_session(
                             }
                             client_hdr_supported.store(hdr_p010_supported, Ordering::Relaxed);
                             client_hdr_enabled.store(hdr_enabled, Ordering::Relaxed);
+                        }
+                        ClientMsg::ListCaptureSources => {
+                            list_sources_ctrl.store(true, Ordering::Relaxed);
+                        }
+                        ClientMsg::SelectCaptureTarget(target) => {
+                            *requested_target_ctrl.lock().unwrap() = Some(target);
                         }
                         ClientMsg::Resize(req) => {
                             resize_planner.lock().unwrap().queue(req, Instant::now());
@@ -1024,6 +1034,8 @@ async fn handle_session(
                     target_fps,
                     client_hdr_supported,
                     client_hdr_enabled,
+                    requested_target,
+                    list_sources_now,
                     ctx,
                 ) {
                     tracing::error!("Linux capture+encode loop ended with error: {e:#}");
@@ -1086,6 +1098,52 @@ fn monitor_rect_for_output(output_name: Option<&str>) -> Option<(i32, i32, u32, 
     Some((m.x, m.y, lw, lh))
 }
 
+fn build_linux_capture_sources(
+    active: &CaptureTarget,
+    fallback_output: &str,
+    w: u32,
+    h: u32,
+    hz: u32,
+) -> HostMsg {
+    let mut monitors: Vec<HostMonitorInfo> = HyprlandIpc::discover()
+        .and_then(|i| i.list_monitors())
+        .map(|mons| {
+            monitors_to_entries(&mons)
+                .into_iter()
+                .map(|m| HostMonitorInfo {
+                    id: m.device_name,
+                    name: m.adapter_name,
+                    width: m.width,
+                    height: m.height,
+                    refresh_hz: m.refresh_hz,
+                    left: m.left,
+                    top: m.top,
+                    is_primary: m.left == 0 && m.top == 0,
+                    is_virtual: m.is_virtual,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if monitors.is_empty() {
+        monitors.push(HostMonitorInfo {
+            id: fallback_output.to_string(),
+            name: fallback_output.to_string(),
+            width: w,
+            height: h,
+            refresh_hz: hz,
+            left: 0,
+            top: 0,
+            is_primary: true,
+            is_virtual: fallback_output.starts_with("HEADLESS-"),
+        });
+    }
+    HostMsg::CaptureSources {
+        monitors,
+        windows: Vec::new(),
+        active: active.clone(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn capture_encode_loop(
     conn: Connection,
@@ -1109,6 +1167,8 @@ fn capture_encode_loop(
     target_fps: Arc<AtomicU32>,
     client_hdr_supported: Arc<AtomicBool>,
     client_hdr_enabled: Arc<AtomicBool>,
+    requested_target: Arc<Mutex<Option<CaptureTarget>>>,
+    list_sources_now: Arc<AtomicBool>,
     egui_ctx: Option<egui::Context>,
 ) -> Result<()> {
     // Optionally spin up a Hyprland virtual display sized cleanly to the client window.
@@ -1217,6 +1277,7 @@ fn capture_encode_loop(
         });
     };
 
+    let mut active_target = CaptureTarget::Monitor(capturer.output_name().to_string());
     let mut stream_gen: u8 = 0;
     let _ = msg_tx.send(HostMsg::StreamStart {
         stream_gen,
@@ -1226,6 +1287,13 @@ fn capture_encode_loop(
         refresh_mhz: cur_fps * 1000,
     });
     send_color_info(&msg_tx, stream_gen, active_hdr_p010);
+    let _ = msg_tx.send(build_linux_capture_sources(
+        &active_target,
+        capturer.output_name(),
+        cur_w,
+        cur_h,
+        cur_fps,
+    ));
 
     let mut pending_first = Some(first_frame);
     let mut frame_id = 0u32;
@@ -1245,6 +1313,103 @@ fn capture_encode_loop(
 
     while !sess_stop.load(Ordering::Relaxed) && !master_stop.load(Ordering::Relaxed) {
         let loop_start = Instant::now();
+        if list_sources_now.swap(false, Ordering::Relaxed) {
+            let _ = msg_tx.send(build_linux_capture_sources(
+                &active_target,
+                capturer.output_name(),
+                cur_w,
+                cur_h,
+                cur_fps,
+            ));
+        }
+        if let Some(next_target) = requested_target.lock().unwrap().take() {
+            if next_target != active_target {
+                match &next_target {
+                    CaptureTarget::Monitor(out_name) => {
+                        match WaylandCapturer::open(Some(out_name), capture_cursor, true) {
+                            Ok(mut new_cap) => {
+                                match new_cap.capture_frame() {
+                                    Ok(f) => {
+                                        let nw = (f.width & !1).max(64);
+                                        let nh = (f.height & !1).max(64);
+                                        capturer = new_cap;
+                                        *target_mon_rect.lock().unwrap() =
+                                            monitor_rect_for_output(Some(capturer.output_name()));
+                                        active_target =
+                                            CaptureTarget::Monitor(capturer.output_name().to_string());
+                                        if (nw, nh) != (cur_w, cur_h) {
+                                            cur_w = nw;
+                                            cur_h = nh;
+                                            if let Ok((new_enc, hdr_ok)) = build_linux_enc(
+                                                requested_codec,
+                                                cur_w,
+                                                cur_h,
+                                                cur_fps,
+                                                abr.current_bps(),
+                                                active_hdr_p010,
+                                            ) {
+                                                enc = new_enc;
+                                                active_hdr_p010 = hdr_ok;
+                                                actual_codec = enc.codec();
+                                            }
+                                        }
+                                        pending_first = Some(f);
+                                        stream_gen = stream_gen.wrapping_add(1);
+                                        gen_frames = 0;
+                                        force_keyframe.store(true, Ordering::Relaxed);
+                                        let _ = msg_tx.send(HostMsg::StreamStart {
+                                            stream_gen,
+                                            codec: actual_codec,
+                                            width: cur_w,
+                                            height: cur_h,
+                                            refresh_mhz: cur_fps * 1000,
+                                        });
+                                        send_color_info(&msg_tx, stream_gen, active_hdr_p010);
+                                        let _ = msg_tx.send(build_linux_capture_sources(
+                                            &active_target,
+                                            capturer.output_name(),
+                                            cur_w,
+                                            cur_h,
+                                            cur_fps,
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!("capture_frame on switched output {out_name} failed: {e:#}");
+                                        let _ = msg_tx.send(build_linux_capture_sources(
+                                            &active_target,
+                                            capturer.output_name(),
+                                            cur_w,
+                                            cur_h,
+                                            cur_fps,
+                                        ));
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!("switch Linux monitor {out_name} failed: {e:#}");
+                                let _ = msg_tx.send(build_linux_capture_sources(
+                                    &active_target,
+                                    capturer.output_name(),
+                                    cur_w,
+                                    cur_h,
+                                    cur_fps,
+                                ));
+                            }
+                        }
+                    }
+                    CaptureTarget::Window(hwnd) => {
+                        tracing::debug!("Linux host ignoring Windows per-window target 0x{hwnd:x}");
+                        let _ = msg_tx.send(build_linux_capture_sources(
+                            &active_target,
+                            capturer.output_name(),
+                            cur_w,
+                            cur_h,
+                            cur_fps,
+                        ));
+                    }
+                }
+            }
+        }
         if last_cursor_poll.elapsed() >= Duration::from_millis(50) {
             last_cursor_poll = Instant::now();
             let pol = *mouse_policy.lock().unwrap();

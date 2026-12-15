@@ -16,8 +16,9 @@ use reach_net::trust::{
     now_unix_secs, short_id, PairingSession, PairingTicket, TrustedPeerStore,
 };
 use reach_proto::control::{
-    encode_frame, ClientCaps, ClientMsg, Codec, ColorTransfer, DisplayRequest, FrameDecoder,
-    HdrStaticMetadata, HostMsg, MouseMode, MouseModePolicy,
+    encode_frame, CaptureTarget, ClientCaps, ClientMsg, Codec, ColorTransfer, DisplayRequest,
+    FrameDecoder, HdrStaticMetadata, HostMonitorInfo, HostMsg, HostWindowInfo, MouseMode,
+    MouseModePolicy,
 };
 use reach_proto::datagram::{
     self, DatagramKind, GamepadStateDatagram, MicAudioHeader, MouseAbs, MouseRel, VideoFlags,
@@ -27,11 +28,15 @@ use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 use crate::identity;
 use crate::state::{ActivePairingUi, HostSettings, SharedHandle};
 use crate::win::amf::{AmfEncoder, EncoderConfig, Runtime};
-use crate::win::capture::{monitor_rect_for_device, Capturer};
+use crate::win::capture::{
+    focus_host_window, list_capturable_windows, monitor_rect_for_device, resize_host_window,
+    window_capture_rect, Capturer,
+};
 use crate::win::gpu_priority;
 use crate::win::input::{CursorTracker, InputInjector};
 use crate::win::mic::{HostMicHandle, HostMicRouter};
 use crate::win::vdd::{self, SoloGuard};
+use windows::Win32::Foundation::RECT;
 
 pub struct HostAuth {
     pub store: TrustedPeerStore,
@@ -913,6 +918,9 @@ async fn handle_session(
     let target_refresh_hz = Arc::new(AtomicU32::new(init_hz));
     let client_hdr_supported = Arc::new(AtomicBool::new(false));
     let client_hdr_enabled = Arc::new(AtomicBool::new(false));
+    let active_input_rect = Arc::new(Mutex::new(monitor_rect_for_device(&target_device)));
+    let requested_target: Arc<Mutex<Option<CaptureTarget>>> = Arc::new(Mutex::new(None));
+    let list_sources_now = Arc::new(AtomicBool::new(false));
     let (file_bridge, dnd_bridge) = match shared
         .lock()
         .ok()
@@ -955,25 +963,22 @@ async fn handle_session(
         let mic_dgram = mic_router.clone();
         let shared_dgram = shared.clone();
         let ctx_dgram = egui_ctx.clone();
-        let target_dev = target_device.clone();
+        let active_input_rect_dgram = active_input_rect.clone();
         let sess_stop = sess_stop.clone();
         let master_stop = master_stop.clone();
         tokio::spawn(async move {
-            let mut mon_rect = monitor_rect_for_device(&target_dev);
-            let mut last_rect_refresh = Instant::now();
+            let mut last_desktop_attach = Instant::now();
             let mut last_mic_stats = Instant::now();
             while !sess_stop.load(Ordering::Relaxed) && !master_stop.load(Ordering::Relaxed) {
                 let Ok(d) = conn.read_datagram().await else { break };
-                if last_rect_refresh.elapsed() > Duration::from_secs(1) {
-                    mon_rect = monitor_rect_for_device(&target_dev);
-                    last_rect_refresh = Instant::now();
-                    if is_service {
-                        crate::win::service::attach_to_input_desktop();
-                    }
+                if is_service && last_desktop_attach.elapsed() > Duration::from_secs(1) {
+                    last_desktop_attach = Instant::now();
+                    crate::win::service::attach_to_input_desktop();
                 }
                 match datagram::kind_of(&d) {
                     Ok(DatagramKind::MouseAbs) => {
                         if let Ok(m) = MouseAbs::decode(&d) {
+                            let mon_rect = *active_input_rect_dgram.lock().unwrap();
                             injector.lock().unwrap().inject_abs(m, mon_rect);
                         }
                     }
@@ -1052,9 +1057,14 @@ async fn handle_session(
         let target_refresh_hz = target_refresh_hz.clone();
         let client_hdr_supported = client_hdr_supported.clone();
         let client_hdr_enabled = client_hdr_enabled.clone();
+        let active_input_rect = active_input_rect.clone();
+        let requested_target = requested_target.clone();
+        let list_sources_now = list_sources_now.clone();
         let host_target_fps = settings.target_fps;
         let host_live_resize = settings.live_resize_virtual;
-        let target_dev_ctrl = target_device.clone();
+        let active_input_rect_ctrl = active_input_rect.clone();
+        let requested_target_ctrl = requested_target.clone();
+        let list_sources_ctrl = list_sources_now.clone();
         let dnd_ctrl = dnd_bridge.clone();
         tokio::spawn(async move {
             let mut buf = [0u8; 8192];
@@ -1083,6 +1093,12 @@ async fn handle_session(
                             target_refresh_hz.store(hz, Ordering::Relaxed);
                             client_hdr_supported.store(hdr_p010_supported, Ordering::Relaxed);
                             client_hdr_enabled.store(hdr_enabled, Ordering::Relaxed);
+                        }
+                        ClientMsg::ListCaptureSources => {
+                            list_sources_ctrl.store(true, Ordering::Relaxed);
+                        }
+                        ClientMsg::SelectCaptureTarget(target) => {
+                            *requested_target_ctrl.lock().unwrap() = Some(target);
                         }
                         ClientMsg::Resize(req) => {
                             if req.refresh_mhz > 0 {
@@ -1246,7 +1262,7 @@ async fn handle_session(
                         }
                         ClientMsg::DragInEnter { offer_id, files, x_norm, y_norm } => {
                             if let Some(dnd) = &dnd_ctrl {
-                                let r = monitor_rect_for_device(&target_dev_ctrl);
+                                let r = *active_input_rect_ctrl.lock().unwrap();
                                 dnd.on_drag_in_enter(
                                     offer_id,
                                     files,
@@ -1258,7 +1274,7 @@ async fn handle_session(
                         }
                         ClientMsg::DragInMove { x_norm, y_norm } => {
                             if let Some(dnd) = &dnd_ctrl {
-                                let r = monitor_rect_for_device(&target_dev_ctrl);
+                                let r = *active_input_rect_ctrl.lock().unwrap();
                                 dnd.on_drag_in_move(
                                     x_norm,
                                     y_norm,
@@ -1268,7 +1284,7 @@ async fn handle_session(
                         }
                         ClientMsg::DragInDrop { x_norm, y_norm } => {
                             if let Some(dnd) = &dnd_ctrl {
-                                let r = monitor_rect_for_device(&target_dev_ctrl);
+                                let r = *active_input_rect_ctrl.lock().unwrap();
                                 dnd.on_drag_in_drop(
                                     x_norm,
                                     y_norm,
@@ -1283,7 +1299,7 @@ async fn handle_session(
                         }
                         ClientMsg::DragOutProbe { x_norm, y_norm } => {
                             if let Some(dnd) = &dnd_ctrl {
-                                let r = monitor_rect_for_device(&target_dev_ctrl);
+                                let r = *active_input_rect_ctrl.lock().unwrap();
                                 dnd.on_drag_out_probe(
                                     x_norm,
                                     y_norm,
@@ -1337,6 +1353,9 @@ async fn handle_session(
         let target_refresh_hz = target_refresh_hz.clone();
         let client_hdr_supported = client_hdr_supported.clone();
         let client_hdr_enabled = client_hdr_enabled.clone();
+        let active_input_rect = active_input_rect.clone();
+        let requested_target = requested_target.clone();
+        let list_sources_now = list_sources_now.clone();
         std::thread::Builder::new()
             .name("reach-host-capture".into())
             .spawn(move || {
@@ -1361,6 +1380,9 @@ async fn handle_session(
                     target_refresh_hz,
                     client_hdr_supported,
                     client_hdr_enabled,
+                    active_input_rect,
+                    requested_target,
+                    list_sources_now,
                     !caps.cursor_forwarding,
                     egui_ctx,
                     is_service,
@@ -1452,6 +1474,43 @@ fn emit_stream_color_info(
     });
 }
 
+fn build_capture_sources_msg(active: &CaptureTarget) -> HostMsg {
+    let monitors = vdd::list_monitors()
+        .into_iter()
+        .map(|m| HostMonitorInfo {
+            id: m.entry.device_name,
+            name: m.entry.adapter_name,
+            width: m.entry.width,
+            height: m.entry.height,
+            refresh_hz: m.entry.refresh_hz,
+            left: m.entry.left,
+            top: m.entry.top,
+            is_primary: m.entry.left == 0 && m.entry.top == 0,
+            is_virtual: m.entry.is_virtual,
+        })
+        .collect();
+    let windows = list_capturable_windows()
+        .into_iter()
+        .map(|w| HostWindowInfo {
+            hwnd: w.hwnd,
+            title: w.title,
+            app_name: w.app_name,
+            width: w.width,
+            height: w.height,
+        })
+        .collect();
+    HostMsg::CaptureSources { monitors, windows, active: active.clone() }
+}
+
+fn target_rect_for(active: &CaptureTarget, fallback_device: &str) -> RECT {
+    match active {
+        CaptureTarget::Monitor(dev) => monitor_rect_for_device(dev),
+        CaptureTarget::Window(hwnd) => {
+            window_capture_rect(*hwnd).unwrap_or_else(|| monitor_rect_for_device(fallback_device))
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn capture_encode_loop(
     conn: Connection,
@@ -1474,6 +1533,9 @@ fn capture_encode_loop(
     target_refresh_hz: Arc<AtomicU32>,
     client_hdr_supported: Arc<AtomicBool>,
     client_hdr_enabled: Arc<AtomicBool>,
+    active_input_rect: Arc<Mutex<RECT>>,
+    requested_target: Arc<Mutex<Option<CaptureTarget>>>,
+    list_sources_now: Arc<AtomicBool>,
     capture_cursor: bool,
     egui_ctx: Option<egui::Context>,
     is_service: bool,
@@ -1481,6 +1543,10 @@ fn capture_encode_loop(
     if is_service {
         crate::win::service::attach_to_input_desktop();
     }
+    let default_device = target_device.clone();
+    let mut active_device = target_device.clone();
+    let mut active_is_virtual = is_virtual;
+    let mut active_target = CaptureTarget::Monitor(active_device.clone());
     let mut cur_hz = target_refresh_hz.load(Ordering::Relaxed).clamp(30, 144);
     let initial_hdr = (settings.hdr_p010 || client_hdr_enabled.load(Ordering::Relaxed))
         && client_hdr_supported.load(Ordering::Relaxed)
@@ -1488,7 +1554,7 @@ fn capture_encode_loop(
     let mut want_hdr = initial_hdr;
     let mut cap = Capturer::open_with_hdr(
         settings.capture_backend,
-        &target_device,
+        &active_device,
         capture_cursor,
         settings.hdr_p010,
     )?;
@@ -1530,7 +1596,8 @@ fn capture_encode_loop(
         height: cur_h & !1,
         refresh_mhz: cur_hz * 1000,
     });
-    emit_stream_color_info(&msg_tx, &target_device, stream_gen, enc.is_10bit);
+    emit_stream_color_info(&msg_tx, &active_device, stream_gen, enc.is_10bit);
+    let _ = msg_tx.send(build_capture_sources_msg(&active_target));
 
     let mut frame_id = 0u32;
     let mut gen_frames = 0u64;
@@ -1546,12 +1613,108 @@ fn capture_encode_loop(
     let mut dropped_bp = 0u64;
     let mut sent_bytes = 0u64;
     let mut last_report = Instant::now();
-    let mut last_rect = monitor_rect_for_device(&target_device);
+    let mut last_rect = target_rect_for(&active_target, &active_device);
+    *active_input_rect.lock().unwrap() = last_rect;
     let mut last_fs_poll = Instant::now() - Duration::from_secs(1);
+    let mut last_win_rect_poll = Instant::now();
     let mut resize_frozen = false;
     let mut deferred_resize: Option<DisplayRequest> = None;
 
     while !sess_stop.load(Ordering::Relaxed) && !master_stop.load(Ordering::Relaxed) {
+        if list_sources_now.swap(false, Ordering::Relaxed) {
+            let _ = msg_tx.send(build_capture_sources_msg(&active_target));
+        }
+
+        if let Some(next_target) = requested_target.lock().unwrap().take() {
+            if next_target != active_target {
+                let open_res = match &next_target {
+                    CaptureTarget::Monitor(dev) => Capturer::open_with_hdr(
+                        settings.capture_backend,
+                        dev,
+                        capture_cursor,
+                        settings.hdr_p010,
+                    ),
+                    CaptureTarget::Window(hwnd) => {
+                        focus_host_window(*hwnd);
+                        Capturer::open_window_with_hdr(*hwnd, capture_cursor, settings.hdr_p010)
+                    }
+                };
+                match open_res {
+                    Ok(new_cap) => {
+                        if let CaptureTarget::Monitor(dev) = &next_target {
+                            active_device = dev.clone();
+                            active_is_virtual = vdd::list_monitors()
+                                .into_iter()
+                                .find(|m| m.entry.device_name == *dev)
+                                .map(|m| m.entry.is_virtual)
+                                .unwrap_or(false);
+                        } else {
+                            active_is_virtual = false;
+                        }
+                        active_target = next_target;
+                        if !active_is_virtual && resize_frozen {
+                            resize_frozen = false;
+                            let _ = msg_tx.send(HostMsg::ResizeFrozen(false));
+                            if let Ok(mut g) = shared.lock() {
+                                g.host_resize_frozen = false;
+                                g.host_fullscreen_app = None;
+                            }
+                            request_repaint(egui_ctx.as_ref());
+                        }
+                        cap = new_cap;
+                        if settings.gpu_priority {
+                            gpu_priority::raise(cap.device());
+                        }
+                        let (nw, nh) = cap.size();
+                        cur_w = nw;
+                        cur_h = nh;
+                        last_rect = target_rect_for(&active_target, &active_device);
+                        *active_input_rect.lock().unwrap() = last_rect;
+                        stream_gen = stream_gen.wrapping_add(1);
+                        gen_frames = 0;
+                        enc = AmfEncoder::new_with_input_format(
+                            &rt,
+                            cap.device(),
+                            &EncoderConfig {
+                                codec,
+                                width: cur_w & !1,
+                                height: cur_h & !1,
+                                fps: cur_hz,
+                                bitrate: abr.current_bps(),
+                                hdr_p010: want_hdr,
+                            },
+                            true,
+                            cap.dxgi_format(),
+                        )?;
+                        force_keyframe.store(true, Ordering::Relaxed);
+                        let _ = msg_tx.send(HostMsg::StreamStart {
+                            stream_gen,
+                            codec,
+                            width: cur_w & !1,
+                            height: cur_h & !1,
+                            refresh_mhz: cur_hz * 1000,
+                        });
+                        emit_stream_color_info(&msg_tx, &active_device, stream_gen, enc.is_10bit);
+                        let _ = msg_tx.send(build_capture_sources_msg(&active_target));
+                    }
+                    Err(e) => {
+                        tracing::warn!("switch capture target {next_target:?} failed: {e:#}");
+                        let _ = msg_tx.send(build_capture_sources_msg(&active_target));
+                    }
+                }
+            }
+        }
+
+        if let CaptureTarget::Window(hwnd) = active_target {
+            if last_win_rect_poll.elapsed() >= Duration::from_millis(150) {
+                last_win_rect_poll = Instant::now();
+                if let Some(r) = window_capture_rect(hwnd) {
+                    last_rect = r;
+                    *active_input_rect.lock().unwrap() = r;
+                }
+            }
+        }
+
         let cur_cap_bps = client_max_bps.load(Ordering::Relaxed).max(3_000_000);
         if cur_cap_bps != last_cap_bps {
             last_cap_bps = cur_cap_bps;
@@ -1559,7 +1722,7 @@ fn capture_encode_loop(
             enc.set_bitrate(abr.current_bps());
         }
         // Poll fullscreen app freeze state & apply debounced live resize requests.
-        if is_virtual && client_live_resize.load(Ordering::Relaxed) {
+        if active_is_virtual && client_live_resize.load(Ordering::Relaxed) {
             if settings.freeze_on_fullscreen && last_fs_poll.elapsed() >= Duration::from_millis(250) {
                 last_fs_poll = Instant::now();
                 if is_service {
@@ -1618,7 +1781,8 @@ fn capture_encode_loop(
                                 }
                             }
                         } else {
-                            last_rect = monitor_rect_for_device(&target_device);
+                            last_rect = target_rect_for(&active_target, &active_device);
+                            *active_input_rect.lock().unwrap() = last_rect;
                         }
                     }
                 }
@@ -1636,7 +1800,35 @@ fn capture_encode_loop(
                                 }
                             }
                         } else {
-                            last_rect = monitor_rect_for_device(&target_device);
+                            last_rect = target_rect_for(&active_target, &active_device);
+                            *active_input_rect.lock().unwrap() = last_rect;
+                        }
+                    }
+                }
+            }
+        } else if let CaptureTarget::Window(hwnd) = active_target {
+            if client_live_resize.load(Ordering::Relaxed) {
+                let forced = force_resize_now.swap(false, Ordering::Relaxed);
+                let due = {
+                    let mut g = pending_resize.lock().unwrap();
+                    if let Some((req, at)) = *g {
+                        if at.elapsed() >= Duration::from_millis(250) || forced {
+                            *g = None;
+                            Some(req)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(req) = due {
+                    let rw = (req.width & !1).clamp(320, 7680);
+                    let rh = (req.height & !1).clamp(240, 4320);
+                    if (rw, rh) != (cur_w & !1, cur_h & !1) && resize_host_window(hwnd, rw, rh) {
+                        if let Some(r) = window_capture_rect(hwnd) {
+                            last_rect = r;
+                            *active_input_rect.lock().unwrap() = r;
                         }
                     }
                 }
@@ -1649,7 +1841,7 @@ fn capture_encode_loop(
             && client_hdr_supported.load(Ordering::Relaxed)
             && codec != Codec::H264;
         if desired_hz != cur_hz || desired_hdr != want_hdr {
-            if desired_hz != cur_hz && is_virtual && settings.live_resize_virtual && !resize_frozen {
+            if desired_hz != cur_hz && active_is_virtual && settings.live_resize_virtual && !resize_frozen {
                 let _ = vdd::set_mode(cur_w & !1, cur_h & !1, desired_hz);
             }
             cur_hz = desired_hz;
@@ -1678,7 +1870,7 @@ fn capture_encode_loop(
                 height: cur_h & !1,
                 refresh_mhz: cur_hz * 1000,
             });
-            emit_stream_color_info(&msg_tx, &target_device, stream_gen, enc.is_10bit);
+            emit_stream_color_info(&msg_tx, &active_device, stream_gen, enc.is_10bit);
         }
 
         // Poll cursor shape & mode even when desktop is static.
@@ -1731,8 +1923,56 @@ fn capture_encode_loop(
         }
 
         let acq_timeout = if cur_hz >= 100 { 6 } else { 14 };
-        let Some(frame) = cap.acquire(acq_timeout)? else {
-            continue;
+        let frame = match cap.acquire(acq_timeout) {
+            Ok(Some(f)) => f,
+            Ok(None) => continue,
+            Err(e) => {
+                if matches!(active_target, CaptureTarget::Window(_)) {
+                    tracing::warn!("captured window ended ({e:#}); falling back to monitor {default_device}");
+                    cap = Capturer::open_with_hdr(
+                        settings.capture_backend,
+                        &default_device,
+                        capture_cursor,
+                        settings.hdr_p010,
+                    )?;
+                    active_device = default_device.clone();
+                    active_is_virtual = is_virtual;
+                    active_target = CaptureTarget::Monitor(default_device.clone());
+                    let (nw, nh) = cap.size();
+                    cur_w = nw;
+                    cur_h = nh;
+                    last_rect = target_rect_for(&active_target, &active_device);
+                    *active_input_rect.lock().unwrap() = last_rect;
+                    stream_gen = stream_gen.wrapping_add(1);
+                    gen_frames = 0;
+                    enc = AmfEncoder::new_with_input_format(
+                        &rt,
+                        cap.device(),
+                        &EncoderConfig {
+                            codec,
+                            width: cur_w & !1,
+                            height: cur_h & !1,
+                            fps: cur_hz,
+                            bitrate: abr.current_bps(),
+                            hdr_p010: want_hdr,
+                        },
+                        true,
+                        cap.dxgi_format(),
+                    )?;
+                    force_keyframe.store(true, Ordering::Relaxed);
+                    let _ = msg_tx.send(HostMsg::StreamStart {
+                        stream_gen,
+                        codec,
+                        width: cur_w & !1,
+                        height: cur_h & !1,
+                        refresh_mhz: cur_hz * 1000,
+                    });
+                    emit_stream_color_info(&msg_tx, &active_device, stream_gen, enc.is_10bit);
+                    let _ = msg_tx.send(build_capture_sources_msg(&active_target));
+                    continue;
+                }
+                return Err(e);
+            }
         };
 
         let fw = frame.width & !1;
@@ -1766,8 +2006,9 @@ fn capture_encode_loop(
                 height: cur_h,
                 refresh_mhz: cur_hz * 1000,
             });
-            emit_stream_color_info(&msg_tx, &target_device, stream_gen, enc.is_10bit);
-            last_rect = monitor_rect_for_device(&target_device);
+            emit_stream_color_info(&msg_tx, &active_device, stream_gen, enc.is_10bit);
+            last_rect = target_rect_for(&active_target, &active_device);
+            *active_input_rect.lock().unwrap() = last_rect;
         }
 
         let cap_ts = epoch.elapsed().as_micros() as u64;

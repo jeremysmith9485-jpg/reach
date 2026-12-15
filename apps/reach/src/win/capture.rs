@@ -1,18 +1,26 @@
+use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
-use windows::core::Interface;
+use anyhow::{anyhow, Context, Result};
+use windows::core::{Interface, BOOL, PWSTR};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::{HMODULE, RECT};
+use windows::Win32::Foundation::{CloseHandle, HMODULE, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_1};
 use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
@@ -20,6 +28,12 @@ use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemIntero
 use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    BringWindowToTop, EnumWindows, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    SetForegroundWindow, SetWindowPos, ShowWindow, GWL_EXSTYLE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOZORDER, SW_RESTORE, WS_EX_TOOLWINDOW,
 };
 
 use crate::state::CaptureBackend;
@@ -101,6 +115,199 @@ fn is_hdr_dxgi_format(fmt: DXGI_FORMAT) -> bool {
 // Windows.Graphics.Capture (WGC)
 // ---------------------------------------------------------------------------------------------
 
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct HostWindowEntry {
+    pub hwnd: u64,
+    pub title: String,
+    pub app_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub rect: RECT,
+}
+
+pub fn is_window_alive(hwnd: u64) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    unsafe { IsWindow(Some(HWND(hwnd as *mut c_void))).as_bool() }
+}
+
+pub fn window_capture_rect(hwnd: u64) -> Option<RECT> {
+    if !is_window_alive(hwnd) {
+        return None;
+    }
+    let h = HWND(hwnd as *mut c_void);
+    let mut rect = RECT::default();
+    unsafe {
+        if DwmGetWindowAttribute(
+            h,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut rect as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_ok()
+            && rect.right > rect.left
+            && rect.bottom > rect.top
+        {
+            return Some(rect);
+        }
+        if GetWindowRect(h, &mut rect).is_ok()
+            && rect.right > rect.left
+            && rect.bottom > rect.top
+        {
+            return Some(rect);
+        }
+    }
+    None
+}
+
+pub fn focus_host_window(hwnd: u64) {
+    if !is_window_alive(hwnd) {
+        return;
+    }
+    let h = HWND(hwnd as *mut c_void);
+    unsafe {
+        if IsIconic(h).as_bool() {
+            let _ = ShowWindow(h, SW_RESTORE);
+        }
+        let _ = BringWindowToTop(h);
+        let _ = SetForegroundWindow(h);
+    }
+}
+
+pub fn resize_host_window(hwnd: u64, width: u32, height: u32) -> bool {
+    if !is_window_alive(hwnd) {
+        return false;
+    }
+    let h = HWND(hwnd as *mut c_void);
+    let w = width.clamp(320, 7680) as i32;
+    let ht = height.clamp(240, 4320) as i32;
+    unsafe {
+        if IsZoomed(h).as_bool() {
+            let _ = ShowWindow(h, SW_RESTORE);
+        }
+        SetWindowPos(
+            h,
+            None,
+            0,
+            0,
+            w,
+            ht,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+        .is_ok()
+    }
+}
+
+fn process_basename_for_hwnd(hwnd: HWND) -> String {
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return String::new();
+        }
+        let Ok(proc_handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return String::new();
+        };
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            proc_handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(proc_handle);
+        if !ok || len == 0 {
+            return String::new();
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        std::path::Path::new(&path)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default()
+    }
+}
+
+unsafe extern "system" fn enum_window_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    unsafe {
+        let ctx = &mut *(lparam.0 as *mut (u32, Vec<HostWindowEntry>));
+        let own_pid = ctx.0;
+
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+            return BOOL(1);
+        }
+        let mut cloaked = 0u32;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+        {
+            return BOOL(1);
+        }
+
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == own_pid {
+            return BOOL(1);
+        }
+
+        let tlen = GetWindowTextLengthW(hwnd);
+        if tlen <= 0 {
+            return BOOL(1);
+        }
+        let mut tbuf = vec![0u16; (tlen as usize) + 1];
+        let got = GetWindowTextW(hwnd, &mut tbuf);
+        if got <= 0 {
+            return BOOL(1);
+        }
+        let title = String::from_utf16_lossy(&tbuf[..got as usize]).trim().to_string();
+        if title.is_empty() || title == "Program Manager" {
+            return BOOL(1);
+        }
+
+        let hwnd_u64 = hwnd.0 as usize as u64;
+        let Some(rect) = window_capture_rect(hwnd_u64) else {
+            return BOOL(1);
+        };
+        let w = (rect.right - rect.left).max(0) as u32;
+        let h = (rect.bottom - rect.top).max(0) as u32;
+        if w < 120 || h < 80 {
+            return BOOL(1);
+        }
+
+        let app_name = process_basename_for_hwnd(hwnd);
+        ctx.1.push(HostWindowEntry {
+            hwnd: hwnd_u64,
+            title,
+            app_name,
+            width: w,
+            height: h,
+            rect,
+        });
+        BOOL(1)
+    }
+}
+
+pub fn list_capturable_windows() -> Vec<HostWindowEntry> {
+    unsafe {
+        let mut ctx = (GetCurrentProcessId(), Vec::<HostWindowEntry>::new());
+        let _ = EnumWindows(Some(enum_window_cb), LPARAM(&mut ctx as *mut _ as isize));
+        ctx.1.truncate(48);
+        ctx.1
+    }
+}
+
 pub struct WgcCapturer {
     pub device: ID3D11Device,
     pub context: ID3D11DeviceContext,
@@ -113,6 +320,7 @@ pub struct WgcCapturer {
     pixel_fmt: DirectXPixelFormat,
     dxgi_fmt: DXGI_FORMAT,
     staging: ID3D11Texture2D,
+    window_hwnd: Option<u64>,
 }
 
 impl WgcCapturer {
@@ -134,15 +342,44 @@ impl WgcCapturer {
             .or_else(|| mons.first())
             .context("no active monitors available for WGC")?;
 
+        let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+            .context("IGraphicsCaptureItemInterop factory")?;
+        let item: GraphicsCaptureItem =
+            unsafe { interop.CreateForMonitor(mon.hmonitor) }.context("WGC CreateForMonitor")?;
+        Self::from_item(item, &mon.entry.device_name, None, capture_cursor, prefer_hdr)
+    }
+
+    pub fn new_for_window(hwnd: u64, capture_cursor: bool, prefer_hdr: bool) -> Result<Self> {
+        anyhow::ensure!(is_window_alive(hwnd), "target window 0x{hwnd:x} no longer exists");
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _ = RoInitialize(RO_INIT_MULTITHREADED);
+        }
+        let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+            .context("IGraphicsCaptureItemInterop factory")?;
+        let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(HWND(hwnd as *mut c_void)) }
+            .with_context(|| format!("WGC CreateForWindow(0x{hwnd:x})"))?;
+        Self::from_item(
+            item,
+            &format!("window:0x{hwnd:x}"),
+            Some(hwnd),
+            capture_cursor,
+            prefer_hdr,
+        )
+    }
+
+    fn from_item(
+        item: GraphicsCaptureItem,
+        label: &str,
+        window_hwnd: Option<u64>,
+        capture_cursor: bool,
+        prefer_hdr: bool,
+    ) -> Result<Self> {
         let (device, context, adapter_name) = create_primary_d3d11_device()?;
         let dxgi_device: IDXGIDevice = device.cast()?;
         let inspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)? };
         let winrt_device: IDirect3DDevice = inspectable.cast()?;
 
-        let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
-            .context("IGraphicsCaptureItemInterop factory")?;
-        let item: GraphicsCaptureItem =
-            unsafe { interop.CreateForMonitor(mon.hmonitor) }.context("WGC CreateForMonitor")?;
         let size = item.Size()?;
         anyhow::ensure!(size.Width > 0 && size.Height > 0, "WGC item has zero size");
 
@@ -190,8 +427,7 @@ impl WgcCapturer {
 
         let staging = create_pool_texture(&device, size.Width as u32, size.Height as u32, dxgi_fmt)?;
         tracing::info!(
-            "WGC started on {} ({}x{}, fmt={dxgi_fmt:?}) via {adapter_name}",
-            mon.entry.device_name,
+            "WGC started on {label} ({}x{}, fmt={dxgi_fmt:?}) via {adapter_name}",
             size.Width,
             size.Height
         );
@@ -208,10 +444,16 @@ impl WgcCapturer {
             pixel_fmt,
             dxgi_fmt,
             staging,
+            window_hwnd,
         })
     }
 
     pub fn acquire(&mut self, timeout_ms: u32) -> Result<Option<CapturedFrame>> {
+        if let Some(hwnd) = self.window_hwnd {
+            if !is_window_alive(hwnd) {
+                return Err(anyhow!("captured window 0x{hwnd:x} closed"));
+            }
+        }
         let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
         loop {
             match self.pool.TryGetNextFrame() {
@@ -527,6 +769,18 @@ impl Capturer {
         }
     }
 
+    pub fn open_window_with_hdr(
+        hwnd: u64,
+        capture_cursor: bool,
+        prefer_hdr: bool,
+    ) -> Result<Self> {
+        Ok(Self::Wgc(WgcCapturer::new_for_window(
+            hwnd,
+            capture_cursor,
+            prefer_hdr,
+        )?))
+    }
+
     pub fn dxgi_format(&self) -> DXGI_FORMAT {
         match self {
             Self::Wgc(w) => w.dxgi_fmt,
@@ -576,4 +830,21 @@ pub fn monitor_rect_for_device(target_device_name: &str) -> RECT {
         .find(|m| m.entry.device_name == target_device_name)
         .map(|m| m.rect)
         .unwrap_or(RECT { left: 0, top: 0, right: 1920, bottom: 1080 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_capturable_windows_filters_invalid_and_tiny() {
+        assert!(!is_window_alive(0));
+        assert!(window_capture_rect(0).is_none());
+        let wins = list_capturable_windows();
+        for w in &wins {
+            assert_ne!(w.hwnd, 0);
+            assert!(!w.title.is_empty());
+            assert!(w.width >= 120 && w.height >= 80);
+        }
+    }
 }

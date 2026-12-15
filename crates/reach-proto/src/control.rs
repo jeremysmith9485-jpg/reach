@@ -120,6 +120,37 @@ pub struct DragFileMeta {
     pub modified_unix: u64,
 }
 
+/// Active display/monitor exposed by the host for multi-monitor switching.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostMonitorInfo {
+    pub id: String,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u32,
+    pub left: i32,
+    pub top: i32,
+    pub is_primary: bool,
+    pub is_virtual: bool,
+}
+
+/// Capturable top-level desktop application window for RemoteApp-style per-window streaming.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostWindowInfo {
+    pub hwnd: u64,
+    pub title: String,
+    pub app_name: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Active capture source target on the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CaptureTarget {
+    Monitor(String),
+    Window(u64),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientMsg {
     Hello { version: u16, caps: ClientCaps, display: DisplayRequest },
@@ -171,6 +202,10 @@ pub enum ClientMsg {
     MicEnable { enabled: bool, sample_rate: u32, channels: u8 },
     /// Negotiate high-refresh target and 10-bit P010 HDR10 preference.
     SetVideoColorPrefs { target_refresh_mhz: u32, hdr_p010_supported: bool, hdr_enabled: bool },
+    /// Ask host to refresh and send its available monitors and capturable app windows.
+    ListCaptureSources,
+    /// Switch active capture stream seamlessly to another monitor or individual app window.
+    SelectCaptureTarget(CaptureTarget),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,6 +251,12 @@ pub enum HostMsg {
         bit_depth: u8,
         transfer: ColorTransfer,
         hdr_metadata: Option<HdrStaticMetadata>,
+    },
+    /// Host monitor and capturable window inventory + currently active target.
+    CaptureSources {
+        monitors: Vec<HostMonitorInfo>,
+        windows: Vec<HostWindowInfo>,
+        active: CaptureTarget,
     },
 }
 
@@ -537,6 +578,53 @@ mod tests {
             bit_depth: 10,
             transfer: ColorTransfer::Hdr10PqBt2020,
             hdr_metadata: Some(HdrStaticMetadata::default_bt2020_1000nit()),
+        };
+        wire.clear();
+        encode_frame(&hmsg, &mut wire).unwrap();
+        let mut hdec = FrameDecoder::new();
+        hdec.push(&wire);
+        assert_eq!(hdec.next::<HostMsg>().unwrap(), Some(hmsg));
+    }
+
+    #[test]
+    fn capture_sources_and_target_messages_roundtrip() {
+        let cmsgs = vec![
+            ClientMsg::ListCaptureSources,
+            ClientMsg::SelectCaptureTarget(CaptureTarget::Monitor(r"\\.\DISPLAY2".into())),
+            ClientMsg::SelectCaptureTarget(CaptureTarget::Window(0x1234_5678)),
+        ];
+        let mut wire = Vec::new();
+        for m in &cmsgs {
+            encode_frame(m, &mut wire).unwrap();
+        }
+        let mut dec = FrameDecoder::new();
+        dec.push(&wire);
+        let mut cout = Vec::new();
+        while let Some(m) = dec.next::<ClientMsg>().unwrap() {
+            cout.push(m);
+        }
+        assert_eq!(cout, cmsgs);
+
+        let hmsg = HostMsg::CaptureSources {
+            monitors: vec![HostMonitorInfo {
+                id: r"\\.\DISPLAY1".into(),
+                name: "Primary".into(),
+                width: 3440,
+                height: 1440,
+                refresh_hz: 144,
+                left: 0,
+                top: 0,
+                is_primary: true,
+                is_virtual: false,
+            }],
+            windows: vec![HostWindowInfo {
+                hwnd: 0xABCD_1234,
+                title: "Steam".into(),
+                app_name: "steam.exe".into(),
+                width: 1600,
+                height: 900,
+            }],
+            active: CaptureTarget::Window(0xABCD_1234),
         };
         wire.clear();
         encode_frame(&hmsg, &mut wire).unwrap();

@@ -220,6 +220,10 @@ pub struct SharedState {
     pub streaming_client: bool,
     pub viewer_open: bool,
     pub client_status_line: String,
+    pub remote_monitors: Vec<reach_proto::control::HostMonitorInfo>,
+    pub remote_windows: Vec<reach_proto::control::HostWindowInfo>,
+    pub remote_active_target: Option<reach_proto::control::CaptureTarget>,
+    pub client_ctrl_tx: Option<tokio::sync::mpsc::UnboundedSender<reach_proto::control::ClientMsg>>,
 
     pub file_mgr: Option<Arc<reach_files::FileTransferManager>>,
     pub host_file_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::net_cfg::OutboundFileRequest>>,
@@ -255,6 +259,15 @@ pub struct SharedState {
     #[allow(dead_code)]
     pub hyprland_virtual_output: Option<String>,
     pub host_settings: HostSettings,
+}
+
+impl SharedState {
+    pub fn clear_remote_capture_sources(&mut self) {
+        self.remote_monitors.clear();
+        self.remote_windows.clear();
+        self.remote_active_target = None;
+        self.client_ctrl_tx = None;
+    }
 }
 
 pub type SharedHandle = Arc<Mutex<SharedState>>;

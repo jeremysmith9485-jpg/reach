@@ -36,7 +36,9 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.LinearProgressIndicator
@@ -45,6 +47,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -72,6 +75,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import uniffi.reach_android.CaptureSourcesSnapshot
 import uniffi.reach_android.ClipboardStatusInfo
 import uniffi.reach_android.FileTransferInfo
 import uniffi.reach_android.SessionSnapshot
@@ -82,11 +86,15 @@ import uniffi.reach_android.computeAndroidDisplayTarget
 import uniffi.reach_android.forceDisplayResize
 import uniffi.reach_android.getAllowClipboardSync
 import uniffi.reach_android.getAllowIncomingFiles
+import uniffi.reach_android.getCaptureSources
 import uniffi.reach_android.getClipboardStatus
 import uniffi.reach_android.getFileTransfers
 import uniffi.reach_android.getSessionSnapshot
 import uniffi.reach_android.pullRemoteClipboardFiles
+import uniffi.reach_android.refreshCaptureSources
 import uniffi.reach_android.requestDisplayResize
+import uniffi.reach_android.selectCaptureMonitor
+import uniffi.reach_android.selectCaptureWindow
 import uniffi.reach_android.sendClipboardImagePng
 import uniffi.reach_android.sendClipboardText
 import uniffi.reach_android.sendFileFromPath
@@ -194,6 +202,8 @@ fun SessionScreen(
         AndroidGamepadManager(context) { count -> gamepadCount = count }
     }
     var showFilesPanel by remember { mutableStateOf(false) }
+    var showDisplayDialog by remember { mutableStateOf(false) }
+    var captureSources by remember(ticketCode) { mutableStateOf<CaptureSourcesSnapshot?>(null) }
     var fileTransfers by remember { mutableStateOf<List<FileTransferInfo>>(emptyList()) }
     var allowIncomingFiles by remember { mutableStateOf(getAllowIncomingFiles()) }
     var allowClipboardSync by remember { mutableStateOf(getAllowClipboardSync()) }
@@ -432,6 +442,115 @@ fun SessionScreen(
         }
     }
 
+    if (showDisplayDialog) {
+        LaunchedEffect(showDisplayDialog) {
+            while (showDisplayDialog) {
+                captureSources = withContext(Dispatchers.IO) { getCaptureSources() }
+                delay(400)
+            }
+        }
+        val sources = captureSources
+        AlertDialog(
+            onDismissRequest = { showDisplayDialog = false },
+            title = { Text("Monitor & Seamless App Window", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 420.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (sources == null || (sources.monitors.isEmpty() && sources.windows.isEmpty())) {
+                        Text("Waiting for host capture sources...")
+                    } else {
+                        if (sources.monitors.isNotEmpty()) {
+                            Text("Host Monitors", style = MaterialTheme.typography.labelLarge)
+                            sources.monitors.forEach { m ->
+                                val isActive = sources.activeKind == "monitor" && sources.activeMonitorId == m.id
+                                val tag = if (m.isVirtual) " [VDD]" else if (m.isPrimary) " [Primary]" else ""
+                                val label = "${m.id} (${m.width}x${m.height}@${m.refreshHz}Hz)$tag"
+                                if (isActive) {
+                                    Button(
+                                        onClick = {
+                                            scope.launch(Dispatchers.IO) { selectCaptureMonitor(m.id) }
+                                            showDisplayDialog = false
+                                        },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(label, fontSize = 12.sp)
+                                    }
+                                } else {
+                                    OutlinedButton(
+                                        onClick = {
+                                            scope.launch(Dispatchers.IO) { selectCaptureMonitor(m.id) }
+                                            showDisplayDialog = false
+                                        },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(label, fontSize = 12.sp)
+                                    }
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        Text("Seamless App Windows", style = MaterialTheme.typography.labelLarge)
+                        if (sources.windows.isEmpty()) {
+                            Text(
+                                "No individual app windows available (Windows host WGC only).",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        } else {
+                            sources.windows.forEach { w ->
+                                val isActive = sources.activeKind == "window" && sources.activeWindowHwnd == w.hwnd
+                                val appTag = if (w.appName.isNotEmpty()) " [${w.appName}]" else ""
+                                val label = "${w.title.take(40)}$appTag (${w.width}x${w.height})"
+                                if (isActive) {
+                                    Button(
+                                        onClick = {
+                                            scope.launch(Dispatchers.IO) { selectCaptureWindow(w.hwnd) }
+                                            showDisplayDialog = false
+                                        },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(label, fontSize = 12.sp)
+                                    }
+                                } else {
+                                    OutlinedButton(
+                                        onClick = {
+                                            scope.launch(Dispatchers.IO) { selectCaptureWindow(w.hwnd) }
+                                            showDisplayDialog = false
+                                        },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(label, fontSize = 12.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        scope.launch(Dispatchers.IO) {
+                            refreshCaptureSources()
+                            captureSources = getCaptureSources()
+                        }
+                    },
+                ) {
+                    Text("Refresh")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDisplayDialog = false }) {
+                    Text("Close")
+                }
+            },
+        )
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -593,6 +712,18 @@ fun SessionScreen(
                 OutlinedButton(
                     contentPadding = btnPad,
                     onClick = {
+                        showDisplayDialog = true
+                        scope.launch(Dispatchers.IO) {
+                            refreshCaptureSources()
+                            captureSources = getCaptureSources()
+                        }
+                    },
+                ) {
+                    Text("Display", fontSize = 12.sp)
+                }
+                OutlinedButton(
+                    contentPadding = btnPad,
+                    onClick = {
                         scope.launch {
                             val res = withContext(Dispatchers.IO) {
                                 LogExporter.exportReport(context, buildDiagnosticReport())
@@ -744,6 +875,9 @@ fun SessionScreen(
                             text = buildString {
                                 val hdrBadge = if (snap.streamHdr) " HDR10" else if (snap.streamBitDepth >= 10u) " 10b" else ""
                                 appendLine("${snap.pathBadge} %.1f ms | ${snap.streamCodec} ${snap.streamWidth}x${snap.streamHeight}@${snap.streamRefreshHz}Hz$hdrBadge".format(snap.rttMs))
+                                if (snap.activeTargetLabel.isNotEmpty()) {
+                                    appendLine("Target: ${snap.activeTargetLabel}")
+                                }
                                 appendLine("Dec: ${snap.decodeFps} fps (rx ${snap.rxFps}) | p50 %.2fms p99 %.2fms".format(snap.decodeP50Ms, snap.decodeP99Ms))
                                 appendLine("HW: $decShort")
                                 appendLine("Audio: ${snap.audioMode}$muteTag | buf %.1fms xrun=${snap.audioUnderruns}".format(snap.audioBufferMs))
