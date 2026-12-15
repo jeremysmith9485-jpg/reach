@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_service_description">Allows Reach to inject remote mouse taps, drags, scrolls, and basic keyboard text input when sharing this Android screen.</string>
+</resources>

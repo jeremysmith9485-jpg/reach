@@ -145,6 +145,20 @@ pub struct AndroidHostSnapshot {
     pub target_bitrate_mbps: f64,
     pub stats_line: String,
     pub last_error: String,
+    pub input_backend: String,
+    pub input_events_injected: u64,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct HostInputEvent {
+    pub kind: String,
+    pub x: f32,
+    pub y: f32,
+    pub button: String,
+    pub hid_usage: u32,
+    pub android_keycode: u32,
+    pub down: bool,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -2091,16 +2105,15 @@ fn send_file_with_purpose_inner(
     if !path.is_file() {
         return Err(core_err("selected file does not exist"));
     }
-    let Ok(slot) = session_slot().lock() else {
-        return Err(core_err("session slot lock poisoned"));
-    };
-    let Some(active) = slot.as_ref() else {
-        return Err(core_err("no active remote session"));
-    };
-    active
-        .file_tx
-        .send((path, purpose))
-        .map_err(|_| core_err("session file channel closed"))
+    if let Ok(slot) = session_slot().lock() {
+        if let Some(active) = slot.as_ref() {
+            return active
+                .file_tx
+                .send((path, purpose))
+                .map_err(|_| core_err("session file channel closed"));
+        }
+    }
+    host::send_file(path, purpose)
 }
 
 #[uniffi::export]
@@ -2210,17 +2223,12 @@ pub fn pull_remote_clipboard_files() -> Result<Vec<String>, ReachCoreError> {
         .remote_file_offer()
         .ok_or_else(|| core_err("No remote clipboard file offer available"))?;
     let conn = {
-        let Ok(slot) = session_slot().lock() else {
-            return Err(core_err("session slot lock poisoned"));
-        };
-        let Some(active) = slot.as_ref() else {
-            return Err(core_err("no active remote session"));
-        };
-        let Ok(cg) = active.conn.lock() else {
-            return Err(core_err("session connection lock poisoned"));
-        };
-        cg.clone()
-            .ok_or_else(|| core_err("session not yet connected"))?
+        let from_viewer = session_slot().lock().ok().and_then(|slot| {
+            slot.as_ref().and_then(|active| active.conn.lock().ok().and_then(|c| c.clone()))
+        });
+        from_viewer
+            .or_else(host::active_connection)
+            .ok_or_else(|| core_err("no active remote connection"))?
     };
 
     let rt = runtime()?;
@@ -2256,17 +2264,16 @@ pub fn send_clipboard_text(text: String) -> Result<bool, ReachCoreError> {
     if !mgr.clipboard().mark_local_and_check_send(h, None) {
         return Ok(false);
     }
-    let Ok(slot) = session_slot().lock() else {
-        return Err(core_err("session slot lock poisoned"));
-    };
-    let Some(active) = slot.as_ref() else {
-        return Ok(false);
-    };
-    active
-        .clip_tx
-        .send((h, None, reach_files::ClipboardPayload::Text(text)))
-        .map_err(|_| core_err("session clipboard channel closed"))?;
-    Ok(true)
+    if let Ok(slot) = session_slot().lock() {
+        if let Some(active) = slot.as_ref() {
+            active
+                .clip_tx
+                .send((h, None, reach_files::ClipboardPayload::Text(text)))
+                .map_err(|_| core_err("session clipboard channel closed"))?;
+            return Ok(true);
+        }
+    }
+    host::send_clipboard(h, None, reach_files::ClipboardPayload::Text(text))
 }
 
 #[uniffi::export]
@@ -2281,25 +2288,21 @@ pub fn send_clipboard_image_png(png_bytes: Vec<u8>) -> Result<bool, ReachCoreErr
     if !mgr.clipboard().mark_local_and_check_send(canon_hash, Some(png_hash)) {
         return Ok(false);
     }
-    let Ok(slot) = session_slot().lock() else {
-        return Err(core_err("session slot lock poisoned"));
+    let payload = reach_files::ClipboardPayload::ImagePng {
+        width,
+        height,
+        png: png_bytes,
     };
-    let Some(active) = slot.as_ref() else {
-        return Ok(false);
-    };
-    active
-        .clip_tx
-        .send((
-            canon_hash,
-            Some(png_hash),
-            reach_files::ClipboardPayload::ImagePng {
-                width,
-                height,
-                png: png_bytes,
-            },
-        ))
-        .map_err(|_| core_err("session clipboard channel closed"))?;
-    Ok(true)
+    if let Ok(slot) = session_slot().lock() {
+        if let Some(active) = slot.as_ref() {
+            active
+                .clip_tx
+                .send((canon_hash, Some(png_hash), payload))
+                .map_err(|_| core_err("session clipboard channel closed"))?;
+            return Ok(true);
+        }
+    }
+    host::send_clipboard(canon_hash, Some(png_hash), payload)
 }
 
 #[uniffi::export]
@@ -2435,6 +2438,39 @@ pub fn submit_android_host_video_frame(
     is_keyframe: bool,
 ) -> bool {
     host::submit_video_frame(data, capture_ts_us, is_keyframe)
+}
+
+#[uniffi::export]
+pub fn wait_android_host_input_events(timeout_ms: u32) -> Vec<HostInputEvent> {
+    host::wait_input_events(timeout_ms)
+}
+
+#[uniffi::export]
+pub fn set_android_host_input_status(backend: String, detail: String) {
+    host::set_input_status(backend, detail);
+}
+
+#[uniffi::export]
+pub fn notify_android_host_text_focus(active: bool) {
+    host::notify_text_focus(active);
+}
+
+#[uniffi::export]
+pub fn list_inbox_files() -> Vec<String> {
+    with_core_state(|s| {
+        let mut out = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(s.file_mgr.inbox_dir()) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_file() {
+                    out.push(p.to_string_lossy().into_owned());
+                }
+            }
+        }
+        out.sort();
+        Ok(out)
+    })
+    .unwrap_or_default()
 }
 
 #[cfg(test)]

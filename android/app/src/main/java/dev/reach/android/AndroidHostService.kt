@@ -6,6 +6,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -17,13 +18,21 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.os.Looper
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import uniffi.reach_android.computeAndroidHostEncodeSize
+import uniffi.reach_android.getAllowClipboardSync
 import uniffi.reach_android.logInfo
+import uniffi.reach_android.sendClipboardImagePng
+import uniffi.reach_android.sendClipboardText
 import uniffi.reach_android.startAndroidHost
 import uniffi.reach_android.stopAndroidHost
+import uniffi.reach_android.takeIncomingClipboard
 import uniffi.reach_android.updateAndroidHostStreamGeometry
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
 
 class AndroidHostService : Service() {
     private var mediaProjection: MediaProjection? = null
@@ -31,6 +40,13 @@ class AndroidHostService : Service() {
     private var screenEncoder: AndroidScreenEncoder? = null
     private var callbackThread: HandlerThread? = null
     private var callbackHandler: Handler? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var clipScheduler: ScheduledExecutorService? = null
+    private var clipboardManager: ClipboardManager? = null
+    private var clipListener: ClipboardManager.OnPrimaryClipChangedListener? = null
+
+    @Volatile
+    private var suppressLocalClipUntilMs: Long = 0L
 
     private var activeCodec: String = "h264"
     private var activeBitrateMbps: Long = 20L
@@ -146,6 +162,8 @@ class AndroidHostService : Service() {
             )
 
             updateAndroidHostStreamGeometry(activeCodec, currentWidth.toUInt(), currentHeight.toUInt(), 60_000u)
+            AndroidHostInputRouter.start(applicationContext)
+            startClipboardSync()
             isRunning = true
             lastServiceError = ""
             logInfo("AndroidHostService started: ${currentWidth}x${currentHeight} codec=$activeCodec")
@@ -271,9 +289,57 @@ class AndroidHostService : Service() {
         }
     }
 
+    private fun startClipboardSync() {
+        stopClipboardSync()
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val sched = Executors.newSingleThreadScheduledExecutor()
+        clipboardManager = cm
+        clipScheduler = sched
+
+        if (cm != null) {
+            val listener = ClipboardManager.OnPrimaryClipChangedListener {
+                if (System.currentTimeMillis() < suppressLocalClipUntilMs || !getAllowClipboardSync()) {
+                    return@OnPrimaryClipChangedListener
+                }
+                sched.execute {
+                    val clip = ClipboardHelper.readCurrentClip(applicationContext) ?: return@execute
+                    when (clip) {
+                        is LocalClip.Text -> runCatching { sendClipboardText(clip.text) }
+                        is LocalClip.PngBytes -> runCatching { sendClipboardImagePng(clip.bytes) }
+                    }
+                }
+            }
+            clipListener = listener
+            mainHandler.post { runCatching { cm.addPrimaryClipChangedListener(listener) } }
+        }
+
+        sched.scheduleWithFixedDelay({
+            if (!getAllowClipboardSync()) return@scheduleWithFixedDelay
+            val ev = runCatching { takeIncomingClipboard() }.getOrNull() ?: return@scheduleWithFixedDelay
+            if (ev.kind == "text" || ev.kind == "image_png") {
+                suppressLocalClipUntilMs = System.currentTimeMillis() + 900L
+                mainHandler.post { ClipboardHelper.applyIncomingClip(applicationContext, ev) }
+            }
+        }, 250L, 250L, TimeUnit.MILLISECONDS)
+    }
+
+    private fun stopClipboardSync() {
+        val listener = clipListener
+        val cm = clipboardManager
+        clipListener = null
+        clipboardManager = null
+        if (listener != null && cm != null) {
+            mainHandler.post { runCatching { cm.removePrimaryClipChangedListener(listener) } }
+        }
+        runCatching { clipScheduler?.shutdownNow() }
+        clipScheduler = null
+    }
+
     private fun shutdownSession(clearError: Boolean) {
         isRunning = false
         if (clearError) lastServiceError = ""
+        stopClipboardSync()
+        AndroidHostInputRouter.stop()
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null
         runCatching { screenEncoder?.release() }

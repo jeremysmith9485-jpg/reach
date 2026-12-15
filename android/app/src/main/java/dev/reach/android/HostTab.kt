@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
 import android.os.Build
@@ -27,9 +28,11 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -50,18 +53,35 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.reach_android.AndroidHostSnapshot
 import uniffi.reach_android.AndroidTrustedPeerInfo
+import uniffi.reach_android.ClipboardStatusInfo
+import uniffi.reach_android.FileTransferInfo
 import uniffi.reach_android.cancelAndroidHostPairing
+import uniffi.reach_android.cancelFileTransfer
+import uniffi.reach_android.clearFinishedFileTransfers
+import uniffi.reach_android.getAllowClipboardSync
+import uniffi.reach_android.getAllowIncomingFiles
 import uniffi.reach_android.getAndroidHostSnapshot
+import uniffi.reach_android.getClipboardStatus
+import uniffi.reach_android.getFileTransfers
 import uniffi.reach_android.listAndroidTrustedPeers
+import uniffi.reach_android.listInboxFiles
+import uniffi.reach_android.pullRemoteClipboardFiles
 import uniffi.reach_android.revokeAndroidTrustedPeer
+import uniffi.reach_android.sendClipboardImagePng
+import uniffi.reach_android.sendClipboardText
+import uniffi.reach_android.sendFileFromPath
+import uniffi.reach_android.setAllowClipboardSync
+import uniffi.reach_android.setAllowIncomingFiles
 import uniffi.reach_android.setDiagnosticSection
 import uniffi.reach_android.startAndroidHostPairing
+import java.io.File
 
 @Composable
 fun HostTab(
@@ -79,16 +99,61 @@ fun HostTab(
     var hwEncBenchOutput by remember { mutableStateOf<String?>(null) }
     var benchRunning by remember { mutableStateOf(false) }
 
+    var preferShizuku by remember { mutableStateOf(AndroidHostInputRouter.isPreferShizuku(context)) }
+    var accConnected by remember { mutableStateOf(ReachAccessibilityService.isConnected()) }
+    var accEnabled by remember { mutableStateOf(ReachAccessibilityService.isEnabledInSettings(context)) }
+    var shizukuLabel by remember { mutableStateOf(ShizukuInputBackend.statusLabel(context)) }
+
+    var allowIncomingFiles by remember { mutableStateOf(getAllowIncomingFiles()) }
+    var allowClipboardSync by remember { mutableStateOf(getAllowClipboardSync()) }
+    var clipStatus by remember { mutableStateOf<ClipboardStatusInfo>(getClipboardStatus()) }
+    var transfers by remember { mutableStateOf<List<FileTransferInfo>>(emptyList()) }
+    var inboxFiles by remember { mutableStateOf<List<String>>(emptyList()) }
+
     val hwCodecs = remember { AndroidScreenEncoder.supportedHardwareCodecs() }
 
     LaunchedEffect(Unit) {
+        ShizukuInputBackend.init(context)
         trustedPeers = withContext(Dispatchers.IO) { listAndroidTrustedPeers() }
         while (true) {
             snapshot = getAndroidHostSnapshot()
-            if (snapshot.hosting) {
-                trustedPeers = withContext(Dispatchers.IO) { listAndroidTrustedPeers() }
+            accConnected = ReachAccessibilityService.isConnected()
+            accEnabled = ReachAccessibilityService.isEnabledInSettings(context)
+            shizukuLabel = ShizukuInputBackend.statusLabel(context)
+            withContext(Dispatchers.IO) {
+                if (snapshot.hosting) {
+                    trustedPeers = listAndroidTrustedPeers()
+                }
+                transfers = getFileTransfers()
+                clipStatus = getClipboardStatus()
+                inboxFiles = listInboxFiles()
             }
             delay(500L)
+        }
+    }
+
+    val pickHostFilesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            scope.launch {
+                val res = withContext(Dispatchers.IO) {
+                    runCatching {
+                        var count = 0
+                        for (uri in uris) {
+                            val tmp = LogExporter.copyUriToTempFile(context, uri).getOrThrow()
+                            sendFileFromPath(tmp.absolutePath)
+                            count += 1
+                        }
+                        count
+                    }
+                }
+                res.onSuccess { count ->
+                    onStatusMessage("Sending $count file(s) from Android host")
+                }.onFailure { err ->
+                    onStatusMessage("Host file send failed: ${err.message}")
+                }
+            }
         }
     }
 
@@ -304,6 +369,241 @@ fun HostTab(
                         },
                     ) {
                         Text("${edge}p", fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+
+        HostCard("Input Control Backend") {
+            val activeInput = if (snapshot.hosting) {
+                snapshot.inputBackend
+            } else {
+                AndroidHostInputRouter.currentBackendLabel(context)
+            }
+            Text("Active Backend: $activeInput", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+            if (snapshot.activePeerId.isNotEmpty()) {
+                Text(
+                    "Injected Events: ${snapshot.inputEventsInjected}",
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.secondary,
+                )
+            }
+            val accState = when {
+                accConnected -> "Connected"
+                accEnabled -> "Enabled (waiting for bind)"
+                else -> "Disabled"
+            }
+            Text("AccessibilityService: $accState (tap, drag, scroll, basic keys)", fontSize = 12.sp)
+            Text("Shizuku: $shizukuLabel", fontSize = 12.sp)
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Prefer Shizuku (ADB Mouse/Keyboard)", fontSize = 13.sp)
+                Switch(
+                    checked = preferShizuku,
+                    onCheckedChange = { v ->
+                        preferShizuku = v
+                        AndroidHostInputRouter.setPreferShizuku(context, v)
+                    },
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = {
+                    ReachAccessibilityService.openAccessibilitySettings(context)
+                    onStatusMessage("Enable 'Reach Remote Input' in Accessibility settings")
+                }) {
+                    Text(if (accConnected) "Accessibility Settings" else "Enable Accessibility", fontSize = 12.sp)
+                }
+                OutlinedButton(onClick = {
+                    if (ShizukuInputBackend.requestPermission()) {
+                        shizukuLabel = ShizukuInputBackend.statusLabel(context)
+                        onStatusMessage("Requested Shizuku input permission")
+                    } else {
+                        shizukuLabel = ShizukuInputBackend.statusLabel(context)
+                        onStatusMessage("Shizuku status: $shizukuLabel")
+                    }
+                }) {
+                    Text("Request Shizuku", fontSize = 12.sp)
+                }
+            }
+        }
+
+        HostCard("File & Clipboard Sharing") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Allow Incoming Files -> Inbox", fontSize = 13.sp)
+                Switch(
+                    checked = allowIncomingFiles,
+                    onCheckedChange = { v ->
+                        allowIncomingFiles = v
+                        setAllowIncomingFiles(v)
+                    },
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Sync Clipboard (Text & Images)", fontSize = 13.sp)
+                Switch(
+                    checked = allowClipboardSync,
+                    onCheckedChange = { v ->
+                        allowClipboardSync = v
+                        setAllowClipboardSync(v)
+                    },
+                )
+            }
+            if (clipStatus.lastSummary.isNotEmpty()) {
+                Text(
+                    "Clipboard: ${clipStatus.lastSummary} (synced=${clipStatus.syncedCount})",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.secondary,
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            val clientConnected = snapshot.activePeerId.isNotEmpty()
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    enabled = clientConnected,
+                    onClick = { pickHostFilesLauncher.launch(arrayOf("*/*")) },
+                ) {
+                    Text("Send File(s)", fontSize = 12.sp)
+                }
+                OutlinedButton(
+                    enabled = clientConnected,
+                    onClick = {
+                        scope.launch(Dispatchers.IO) {
+                            val clip = ClipboardHelper.readCurrentClip(context)
+                            val msg = when (clip) {
+                                is LocalClip.Text -> {
+                                    if (runCatching { sendClipboardText(clip.text) }.getOrDefault(false)) {
+                                        "Pushed clipboard text to peer"
+                                    } else {
+                                        "Clipboard push skipped (unchanged or blocked)"
+                                    }
+                                }
+                                is LocalClip.PngBytes -> {
+                                    if (runCatching { sendClipboardImagePng(clip.bytes) }.getOrDefault(false)) {
+                                        "Pushed clipboard image to peer"
+                                    } else {
+                                        "Clipboard push skipped"
+                                    }
+                                }
+                                null -> "Android clipboard is empty"
+                            }
+                            withContext(Dispatchers.Main) { onStatusMessage(msg) }
+                        }
+                    },
+                ) {
+                    Text("Push Clipboard", fontSize = 12.sp)
+                }
+            }
+            if (clipStatus.remoteFileCount > 0u) {
+                Spacer(Modifier.height(6.dp))
+                OutlinedButton(
+                    enabled = clientConnected,
+                    onClick = {
+                        scope.launch {
+                            val res = withContext(Dispatchers.IO) { runCatching { pullRemoteClipboardFiles() } }
+                            res.onSuccess { pulled ->
+                                onStatusMessage("Pulled ${pulled.size} clipboard file(s) to Inbox")
+                            }.onFailure { err ->
+                                onStatusMessage("Pull failed: ${err.message}")
+                            }
+                        }
+                    },
+                ) {
+                    Text("Pull Remote Clipboard Files (${clipStatus.remoteFileCount})", fontSize = 12.sp)
+                }
+            }
+
+            if (transfers.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Transfers (${transfers.size})", fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                    OutlinedButton(onClick = { clearFinishedFileTransfers() }) {
+                        Text("Clear Done", fontSize = 11.sp)
+                    }
+                }
+                transfers.forEach { tr ->
+                    val frac = if (tr.totalBytes > 0uL) {
+                        (tr.transferredBytes.toDouble() / tr.totalBytes.toDouble()).toFloat().coerceIn(0f, 1f)
+                    } else {
+                        0f
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 3.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("${tr.direction}: ${tr.fileName} (${tr.status})", fontSize = 11.sp)
+                            LinearProgressIndicator(progress = { frac }, modifier = Modifier.fillMaxWidth())
+                            if (tr.error.isNotEmpty()) {
+                                Text(tr.error, color = MaterialTheme.colorScheme.error, fontSize = 10.sp)
+                            }
+                        }
+                        if (tr.status == "in_progress" || tr.status == "hashing") {
+                            OutlinedButton(onClick = { cancelFileTransfer(tr.transferId) }) {
+                                Text("Cancel", fontSize = 10.sp)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (inboxFiles.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                Text("Reach Inbox (${inboxFiles.size} files)", fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                inboxFiles.take(8).forEach { path ->
+                    val f = File(path)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 2.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "${f.name} (${f.length()} B)",
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.weight(1f),
+                        )
+                        OutlinedButton(onClick = {
+                            runCatching {
+                                val uri = FileProvider.getUriForFile(
+                                    context,
+                                    "${context.packageName}.fileprovider",
+                                    f,
+                                )
+                                val mime = context.contentResolver.getType(uri) ?: "*/*"
+                                val intent = Intent(Intent.ACTION_VIEW).apply {
+                                    setDataAndType(uri, mime)
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                context.startActivity(Intent.createChooser(intent, "Open ${f.name}"))
+                            }.onFailure { err ->
+                                onStatusMessage("Open failed: ${err.message}")
+                            }
+                        }) {
+                            Text("Open", fontSize = 11.sp)
+                        }
                     }
                 }
             }

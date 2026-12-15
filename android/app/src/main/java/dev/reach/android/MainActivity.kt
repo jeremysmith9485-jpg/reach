@@ -69,6 +69,7 @@ import uniffi.reach_android.SavedHostInfo
 import uniffi.reach_android.buildDiagnosticReport
 import uniffi.reach_android.computeAndroidDisplayTarget
 import uniffi.reach_android.discoverLanHosts
+import uniffi.reach_android.getAndroidHostSnapshot
 import uniffi.reach_android.initAndroidCore
 import uniffi.reach_android.listSavedHosts
 import uniffi.reach_android.logInfo
@@ -76,6 +77,8 @@ import uniffi.reach_android.probeHostStatus
 import uniffi.reach_android.recentLogLines
 import uniffi.reach_android.removeSavedHost
 import uniffi.reach_android.saveHostFromTicket
+import uniffi.reach_android.sendClipboardText
+import uniffi.reach_android.sendSharedFileFromPath
 import uniffi.reach_android.setDiagnosticSection
 import uniffi.reach_android.setRelayUrl
 import uniffi.reach_android.updateHostSettings
@@ -208,6 +211,7 @@ fun ReachAndroidApp(
     }
 
     LaunchedEffect(Unit) {
+        ShizukuInputBackend.init(context)
         withContext(Dispatchers.IO) {
             val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
             val info = initAndroidCore(context.filesDir.absolutePath, deviceName)
@@ -221,6 +225,37 @@ fun ReachAndroidApp(
             savedHosts = hosts
             logLines = recentLogLines(25u)
             statusBanner = "Online (${info.shortId}) • ${hosts.size} saved host(s)"
+        }
+    }
+
+    LaunchedEffect(pendingSharedUris, pendingSharedText, activeSession) {
+        if (activeSession == null && AndroidHostService.isRunning && (pendingSharedUris.isNotEmpty() || !pendingSharedText.isNullOrEmpty())) {
+            val hostSnap = withContext(Dispatchers.IO) { getAndroidHostSnapshot() }
+            if (hostSnap.hosting && hostSnap.activePeerId.isNotEmpty()) {
+                val uris = pendingSharedUris
+                val txt = pendingSharedText
+                withContext(Dispatchers.IO) {
+                    var sent = 0
+                    for (uri in uris) {
+                        val tmp = LogExporter.copyUriToTempFile(context, uri).getOrNull() ?: continue
+                        runCatching { sendSharedFileFromPath(tmp.absolutePath) }
+                            .onSuccess { sent += 1 }
+                    }
+                    if (!txt.isNullOrEmpty()) {
+                        runCatching { sendClipboardText(txt) }
+                    }
+                    if (sent > 0) {
+                        withContext(Dispatchers.Main) {
+                            statusBanner = "Sent $sent shared file(s) to ${hostSnap.activePeerName}"
+                        }
+                    } else if (!txt.isNullOrEmpty()) {
+                        withContext(Dispatchers.Main) {
+                            statusBanner = "Pushed shared text to ${hostSnap.activePeerName}"
+                        }
+                    }
+                }
+                onClearShared()
+            }
         }
     }
 
@@ -783,6 +818,7 @@ private fun DiagnosticsTab(
             } else {
                 Text("${deviceProbe.deviceTitle} • ${deviceProbe.osSummary}", fontWeight = FontWeight.SemiBold)
                 Text("Display: ${deviceProbe.displaySummary}")
+                Text("Host Input: ${deviceProbe.inputSummary}", fontSize = 12.sp)
                 Spacer(Modifier.height(6.dp))
                 deviceProbe.decoders.forEach { dec ->
                     val decList = if (dec.decoders.isEmpty()) "none (SW)" else dec.decoders.joinToString(", ")

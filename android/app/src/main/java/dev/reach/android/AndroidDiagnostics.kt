@@ -19,6 +19,7 @@ data class AndroidDeviceProbe(
     val osSummary: String,
     val displaySummary: String,
     val gamepadSummary: String,
+    val inputSummary: String,
     val decoders: List<DecoderProbeEntry>,
     val encoders: List<DecoderProbeEntry>,
 ) {
@@ -27,6 +28,7 @@ data class AndroidDeviceProbe(
         appendLine("Android: $osSummary | ABIs: ${Build.SUPPORTED_ABIS.joinToString()}")
         appendLine("Display: $displaySummary")
         appendLine(gamepadSummary)
+        appendLine("Host Input Backends: $inputSummary")
         appendLine("Decoders:")
         decoders.forEach { d ->
             val hw = if (d.decoders.isEmpty()) "none (SW only)" else d.decoders.joinToString(", ")
@@ -52,6 +54,14 @@ object AndroidDiagnostics {
 
         val displaySummary = readDisplaySummary(context)
         val gamepadSummary = AndroidGamepadManager.probeConnectedGamepads(context)
+        val accConnected = ReachAccessibilityService.isConnected()
+        val accEnabled = ReachAccessibilityService.isEnabledInSettings(context)
+        val accLabel = when {
+            accConnected -> "Connected"
+            accEnabled -> "Enabled (binding)"
+            else -> "Disabled"
+        }
+        val inputSummary = "Accessibility=$accLabel | Shizuku=${ShizukuInputBackend.statusLabel(context)}"
         val codecs = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
         val targets = listOf(
             "AV1 (video/av01)" to "video/av01",
@@ -66,6 +76,7 @@ object AndroidDiagnostics {
             osSummary = osSummary,
             displaySummary = displaySummary,
             gamepadSummary = gamepadSummary,
+            inputSummary = inputSummary,
             decoders = decEntries,
             encoders = encEntries,
         )

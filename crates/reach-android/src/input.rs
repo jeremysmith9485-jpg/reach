@@ -160,6 +160,115 @@ pub fn android_keycode_to_hid(keycode: u32) -> Option<u16> {
     }
 }
 
+/// Map a USB HID Keyboard/Keypad Page (0x07) usage ID back to an Android `KeyEvent.KEYCODE_*`
+/// constant (exact inverse of [`android_keycode_to_hid`]).
+pub fn hid_to_android_keycode(usage: u16) -> Option<u32> {
+    let u = usage as u32;
+    match usage {
+        // Letters HID 0x04..=0x1D -> KEYCODE_A (29)..=KEYCODE_Z (54)
+        0x04..=0x1D => Some(29 + (u - 0x04)),
+        // Digits HID 0x1E..=0x26 -> KEYCODE_1 (8)..=KEYCODE_9 (16), 0x27 -> KEYCODE_0 (7)
+        0x1E..=0x26 => Some(8 + (u - 0x1E)),
+        0x27 => Some(7),
+        // F1..=F12 HID 0x3A..=0x45 -> KEYCODE_F1 (131)..=KEYCODE_F12 (142)
+        0x3A..=0x45 => Some(131 + (u - 0x3A)),
+        // Modifiers
+        0xE1 => Some(59),  // KEYCODE_SHIFT_LEFT
+        0xE5 => Some(60),  // KEYCODE_SHIFT_RIGHT
+        0xE0 => Some(113), // KEYCODE_CTRL_LEFT
+        0xE4 => Some(114), // KEYCODE_CTRL_RIGHT
+        0xE2 => Some(57),  // KEYCODE_ALT_LEFT
+        0xE6 => Some(58),  // KEYCODE_ALT_RIGHT
+        0xE3 => Some(117), // KEYCODE_META_LEFT
+        0xE7 => Some(118), // KEYCODE_META_RIGHT
+        // Editing & Navigation
+        0x28 => Some(66),  // KEYCODE_ENTER
+        0x2A => Some(67),  // KEYCODE_DEL (Backspace)
+        0x4C => Some(112), // KEYCODE_FORWARD_DEL (Delete)
+        0x2B => Some(61),  // KEYCODE_TAB
+        0x2C => Some(62),  // KEYCODE_SPACE
+        0x29 => Some(111), // KEYCODE_ESCAPE
+        0x39 => Some(115), // KEYCODE_CAPS_LOCK
+        0x49 => Some(124), // KEYCODE_INSERT
+        0x4A => Some(122), // KEYCODE_MOVE_HOME
+        0x4D => Some(123), // KEYCODE_MOVE_END
+        0x4B => Some(92),  // KEYCODE_PAGE_UP
+        0x4E => Some(93),  // KEYCODE_PAGE_DOWN
+        0x46 => Some(120), // KEYCODE_SYSRQ (PrintScreen)
+        0x47 => Some(116), // KEYCODE_SCROLL_LOCK
+        0x48 => Some(121), // KEYCODE_BREAK (Pause)
+        0x52 => Some(19),  // KEYCODE_DPAD_UP
+        0x51 => Some(20),  // KEYCODE_DPAD_DOWN
+        0x50 => Some(21),  // KEYCODE_DPAD_LEFT
+        0x4F => Some(22),  // KEYCODE_DPAD_RIGHT
+        0x65 => Some(82),  // KEYCODE_MENU (Application)
+        // Punctuation
+        0x35 => Some(68), // KEYCODE_GRAVE
+        0x2D => Some(69), // KEYCODE_MINUS
+        0x2E => Some(70), // KEYCODE_EQUALS
+        0x2F => Some(71), // KEYCODE_LEFT_BRACKET
+        0x30 => Some(72), // KEYCODE_RIGHT_BRACKET
+        0x31 => Some(73), // KEYCODE_BACKSLASH
+        0x33 => Some(74), // KEYCODE_SEMICOLON
+        0x34 => Some(75), // KEYCODE_APOSTROPHE
+        0x36 => Some(55), // KEYCODE_COMMA
+        0x37 => Some(56), // KEYCODE_PERIOD
+        0x38 => Some(76), // KEYCODE_SLASH
+        // Numpad
+        0x53 => Some(143),                     // KEYCODE_NUM_LOCK
+        0x62 => Some(144),                     // KEYCODE_NUMPAD_0
+        0x59..=0x61 => Some(145 + (u - 0x59)), // KEYCODE_NUMPAD_1..9
+        0x54 => Some(154),                     // KEYCODE_NUMPAD_DIVIDE
+        0x55 => Some(155),                     // KEYCODE_NUMPAD_MULTIPLY
+        0x56 => Some(156),                     // KEYCODE_NUMPAD_SUBTRACT
+        0x57 => Some(157),                     // KEYCODE_NUMPAD_ADD
+        0x63 => Some(158),                     // KEYCODE_NUMPAD_DOT
+        0x58 => Some(160),                     // KEYCODE_NUMPAD_ENTER
+        _ => None,
+    }
+}
+
+/// Map a printable USB HID Page 0x07 usage + shift state to an ASCII character for Accessibility
+/// text-entry fallback.
+pub fn hid_to_ascii(usage: u16, shift: bool) -> Option<char> {
+    let ch = match usage {
+        0x04..=0x1D => {
+            let base = if shift { b'A' } else { b'a' };
+            (base + (usage - 0x04) as u8) as char
+        }
+        0x1E..=0x26 => {
+            if shift {
+                b"!@#$%^&*("[(usage - 0x1E) as usize] as char
+            } else {
+                (b'1' + (usage - 0x1E) as u8) as char
+            }
+        }
+        0x27 => if shift { ')' } else { '0' },
+        0x2C => ' ',
+        0x35 => if shift { '~' } else { '`' },
+        0x2D => if shift { '_' } else { '-' },
+        0x2E => if shift { '+' } else { '=' },
+        0x2F => if shift { '{' } else { '[' },
+        0x30 => if shift { '}' } else { ']' },
+        0x31 => if shift { '|' } else { '\\' },
+        0x33 => if shift { ':' } else { ';' },
+        0x34 => if shift { '"' } else { '\'' },
+        0x36 => if shift { '<' } else { ',' },
+        0x37 => if shift { '>' } else { '.' },
+        0x38 => if shift { '?' } else { '/' },
+        // Numpad digits & operators
+        0x59..=0x61 => (b'1' + (usage - 0x59) as u8) as char,
+        0x62 => '0',
+        0x54 => '/',
+        0x55 => '*',
+        0x56 => '-',
+        0x57 => '+',
+        0x63 => '.',
+        _ => return None,
+    };
+    Some(ch)
+}
+
 /// Map a printable ASCII character (from Android IME when modifier keys are latched) to HID 0x07.
 pub fn ascii_char_to_hid(c: char) -> Option<u16> {
     match c {
@@ -257,5 +366,24 @@ mod tests {
         let d2 = GamepadStateDatagram::decode(&pkt2).unwrap();
         assert_eq!((d2.pad_id, d2.seq), (1, 1));
         assert!(st.encode_gamepad(4, 0, 0, 0, 0, 0, 0, 0).is_none());
+    }
+
+    #[test]
+    fn hid_to_android_keycode_roundtrips_and_ascii_fallback_works() {
+        for kc in [
+            7u32, 8, 16, 19, 20, 21, 22, 29, 41, 54, 55, 56, 57, 58, 59, 60, 61, 62, 66, 67, 68,
+            69, 70, 71, 72, 73, 74, 75, 76, 82, 92, 93, 111, 112, 113, 114, 115, 116, 117, 118,
+            120, 121, 122, 123, 124, 131, 142, 143, 144, 150, 154, 158, 160,
+        ] {
+            let hid = android_keycode_to_hid(kc).expect("expected hid mapping");
+            assert_eq!(hid_to_android_keycode(hid), Some(kc), "roundtrip failed for kc={kc}");
+        }
+        assert_eq!(hid_to_ascii(0x04, false), Some('a'));
+        assert_eq!(hid_to_ascii(0x04, true), Some('A'));
+        assert_eq!(hid_to_ascii(0x1E, false), Some('1'));
+        assert_eq!(hid_to_ascii(0x1E, true), Some('!'));
+        assert_eq!(hid_to_ascii(0x27, true), Some(')'));
+        assert_eq!(hid_to_ascii(0x2C, false), Some(' '));
+        assert_eq!(hid_to_ascii(0x29, false), None); // Esc
     }
 }

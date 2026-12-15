@@ -1,7 +1,9 @@
 //! Android QUIC remote desktop host (`MediaProjection` + `MediaCodec` feeder -> `iroh` QUIC).
 
+use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -13,20 +15,113 @@ use reach_net::discovery::LanBroadcaster;
 use reach_net::fec::{FrameMeta, Packetizer, PacketizerConfig};
 use reach_net::ticket::ConnectionTicket;
 use reach_net::trust::{now_unix_secs, short_id, PairingSession, PairingTicket, TrustedPeerStore};
-use reach_proto::control::{encode_frame, ClientMsg, Codec, FrameDecoder, HostMsg};
-use reach_proto::datagram::VideoFlags;
+use reach_proto::control::{
+    encode_frame, ClientMsg, Codec, FrameDecoder, HostMsg, MouseButton, MouseMode,
+};
+use reach_proto::datagram::{kind_of, DatagramKind, MouseAbs, MouseRel, VideoFlags};
 use reach_proto::PROTOCOL_VERSION;
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 
 use crate::{
-    core_err, relay_mode_from_dir, runtime, with_core_state, AndroidHostSnapshot,
-    AndroidTrustedPeerInfo, HostEncoderControl, ReachCoreError,
+    core_err, input, relay_mode_from_dir, runtime, with_core_state, AndroidHostSnapshot,
+    AndroidTrustedPeerInfo, HostEncoderControl, HostInputEvent, ReachCoreError,
 };
 
 static ANDROID_HOST: OnceLock<Mutex<Option<AndroidHostController>>> = OnceLock::new();
+static ANDROID_HOST_INPUT: OnceLock<Arc<HostInputQueue>> = OnceLock::new();
 
 fn host_slot() -> &'static Mutex<Option<AndroidHostController>> {
     ANDROID_HOST.get_or_init(|| Mutex::new(None))
+}
+
+fn input_queue() -> &'static Arc<HostInputQueue> {
+    ANDROID_HOST_INPUT.get_or_init(|| Arc::new(HostInputQueue::new()))
+}
+
+struct InputQueueInner {
+    events: VecDeque<HostInputEvent>,
+    closed: bool,
+}
+
+struct HostInputQueue {
+    inner: Mutex<InputQueueInner>,
+    cv: Condvar,
+}
+
+impl HostInputQueue {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(InputQueueInner {
+                events: VecDeque::with_capacity(64),
+                closed: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn reset_open(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.events.clear();
+            g.closed = false;
+        }
+        self.cv.notify_all();
+    }
+
+    fn close(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.closed = true;
+            g.events.clear();
+        }
+        self.cv.notify_all();
+    }
+
+    fn push(&self, ev: HostInputEvent) {
+        let Ok(mut g) = self.inner.lock() else {
+            return;
+        };
+        if g.closed {
+            return;
+        }
+        if let Some(last) = g.events.back_mut() {
+            if last.kind == ev.kind {
+                match ev.kind.as_str() {
+                    "mouse_abs" => {
+                        last.x = ev.x;
+                        last.y = ev.y;
+                        self.cv.notify_one();
+                        return;
+                    }
+                    "mouse_rel" | "scroll" => {
+                        last.x += ev.x;
+                        last.y += ev.y;
+                        self.cv.notify_one();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if g.events.len() >= 256 {
+            g.events.pop_front();
+        }
+        g.events.push_back(ev);
+        self.cv.notify_one();
+    }
+
+    fn wait_drain(&self, timeout_ms: u32) -> Vec<HostInputEvent> {
+        let Ok(mut g) = self.inner.lock() else {
+            return Vec::new();
+        };
+        if g.events.is_empty() && !g.closed {
+            let wait = Duration::from_millis((timeout_ms as u64).clamp(5, 1000));
+            if let Ok((guard, _)) = self.cv.wait_timeout(g, wait) {
+                g = guard;
+            } else {
+                return Vec::new();
+            }
+        }
+        g.events.drain(..).collect()
+    }
 }
 
 /// Preserve exact device aspect ratio, clamping long edge to `max_long_edge` and aligning
@@ -107,9 +202,14 @@ fn describe_path(conn: &Connection) -> (String, String, f64) {
     }
 }
 
+type ClipboardOutbound = ([u8; 32], Option<[u8; 32]>, reach_files::ClipboardPayload);
+
 struct ActiveHostStream {
     conn: Option<Connection>,
     msg_tx: Option<mpsc::UnboundedSender<HostMsg>>,
+    file_tx: Option<mpsc::UnboundedSender<(PathBuf, reach_files::FileTransferPurpose)>>,
+    clip_tx: Option<mpsc::UnboundedSender<ClipboardOutbound>>,
+    text_focus_seq: u32,
     abr: AbrController,
     max_bps_cap: u64,
     codec: Codec,
@@ -134,6 +234,9 @@ impl ActiveHostStream {
         Self {
             conn: None,
             msg_tx: None,
+            file_tx: None,
+            clip_tx: None,
+            text_focus_seq: 0,
             abr: AbrController::new(AbrConfig {
                 min_bps: 3_000_000,
                 max_bps: cap,
@@ -217,6 +320,8 @@ fn default_snapshot() -> AndroidHostSnapshot {
         target_bitrate_mbps: 20.0,
         stats_line: String::new(),
         last_error: String::new(),
+        input_backend: "Not configured".into(),
+        input_events_injected: 0,
     }
 }
 
@@ -227,6 +332,7 @@ pub fn start_host(
     max_bitrate_mbps: u32,
 ) -> Result<AndroidHostSnapshot, ReachCoreError> {
     stop_host();
+    input_queue().reset_open();
 
     let (data_dir, device_name, secret_key, relay_mode, file_mgr) = with_core_state(|state| {
         let (rm, _, _) = relay_mode_from_dir(&state.data_dir);
@@ -313,6 +419,7 @@ pub fn start_host(
 }
 
 pub fn stop_host() {
+    input_queue().close();
     let old = { host_slot().lock().unwrap().take() };
     if let Some(mut ctrl) = old {
         ctrl.stop.store(true, Ordering::Relaxed);
@@ -322,6 +429,85 @@ pub fn stop_host() {
             }
         }
     }
+}
+
+pub fn wait_input_events(timeout_ms: u32) -> Vec<HostInputEvent> {
+    input_queue().wait_drain(timeout_ms)
+}
+
+pub fn set_input_status(backend: String, detail: String) {
+    reach_log::set_section("Android Host Input", &detail);
+    if let Ok(slot) = host_slot().lock() {
+        if let Some(ctrl) = slot.as_ref() {
+            if let Ok(mut snap) = ctrl.snapshot.lock() {
+                snap.input_backend = backend;
+            }
+        }
+    }
+}
+
+pub fn notify_text_focus(active: bool) {
+    let Ok(slot) = host_slot().lock() else {
+        return;
+    };
+    let Some(ctrl) = slot.as_ref() else {
+        return;
+    };
+    let Ok(mut st) = ctrl.stream.lock() else {
+        return;
+    };
+    st.text_focus_seq = st.text_focus_seq.wrapping_add(1);
+    let seq = st.text_focus_seq;
+    if let Some(tx) = &st.msg_tx {
+        let _ = tx.send(HostMsg::TextInputFocus { active, seq });
+    }
+}
+
+pub fn active_connection() -> Option<Connection> {
+    let slot = host_slot().lock().ok()?;
+    let ctrl = slot.as_ref()?;
+    let st = ctrl.stream.lock().ok()?;
+    st.conn.clone()
+}
+
+pub fn send_file(path: PathBuf, purpose: reach_files::FileTransferPurpose) -> Result<(), ReachCoreError> {
+    let tx = {
+        let slot = host_slot().lock().map_err(|_| core_err("host slot poisoned"))?;
+        let ctrl = slot
+            .as_ref()
+            .ok_or_else(|| core_err("no active remote session or Android host"))?;
+        let st = ctrl.stream.lock().map_err(|_| core_err("host stream poisoned"))?;
+        st.file_tx
+            .clone()
+            .ok_or_else(|| core_err("no client connected to Android host"))?
+    };
+    tx.send((path, purpose))
+        .map_err(|_| core_err("Android host file channel closed"))
+}
+
+pub fn send_clipboard(
+    canon_hash: [u8; 32],
+    secondary_hash: Option<[u8; 32]>,
+    payload: reach_files::ClipboardPayload,
+) -> Result<bool, ReachCoreError> {
+    let tx = {
+        let Ok(slot) = host_slot().lock() else {
+            return Err(core_err("host slot poisoned"));
+        };
+        let Some(ctrl) = slot.as_ref() else {
+            return Ok(false);
+        };
+        let Ok(st) = ctrl.stream.lock() else {
+            return Err(core_err("host stream poisoned"));
+        };
+        let Some(tx) = st.clip_tx.clone() else {
+            return Ok(false);
+        };
+        tx
+    };
+    tx.send((canon_hash, secondary_hash, payload))
+        .map_err(|_| core_err("Android host clipboard channel closed"))?;
+    Ok(true)
 }
 
 pub fn get_snapshot() -> AndroidHostSnapshot {
@@ -893,7 +1079,11 @@ async fn handle_incoming_conn(
         host_name: device_name,
     });
     // Android host keeps its fixed device aspect ratio; tell clients to scale/letterbox cleanly.
+    let _ = msg_tx.send(HostMsg::MouseMode(MouseMode::Absolute));
     let _ = msg_tx.send(HostMsg::ResizeFrozen(true));
+
+    let (file_tx, mut file_rx) = mpsc::unbounded_channel::<(PathBuf, reach_files::FileTransferPurpose)>();
+    let (clip_tx, mut clip_rx) = mpsc::unbounded_channel::<ClipboardOutbound>();
 
     {
         let mut st = stream.lock().unwrap();
@@ -902,6 +1092,8 @@ async fn handle_incoming_conn(
         st.force_keyframe = true;
         st.conn = Some(conn.clone());
         st.msg_tx = Some(msg_tx.clone());
+        st.file_tx = Some(file_tx);
+        st.clip_tx = Some(clip_tx);
         let _ = msg_tx.send(HostMsg::StreamStart {
             stream_gen: st.stream_gen,
             codec: st.codec,
@@ -915,10 +1107,41 @@ async fn handle_incoming_conn(
         s.active_peer_id = peer_id.clone();
         s.active_peer_name = peer_name.clone();
         s.stream_codec = codec_to_str(negotiated).into();
+        s.input_events_injected = 0;
         s.status_message = format!("Streaming to {peer_name}");
     }
 
     let file_accept = file_mgr.spawn_accept_loop(conn.clone(), sess_stop.clone());
+    let file_send_task = {
+        let file_mgr = Arc::clone(&file_mgr);
+        let conn = conn.clone();
+        let sess_stop = sess_stop.clone();
+        tokio::spawn(async move {
+            while !sess_stop.load(Ordering::Relaxed) {
+                tokio::select! {
+                    Some((path, purpose)) = file_rx.recv() => {
+                        let mgr = Arc::clone(&file_mgr);
+                        let c = conn.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = mgr.send_file_with_purpose(&c, path, purpose).await {
+                                tracing::warn!("Android host file send failed: {e:#}");
+                            }
+                        });
+                    }
+                    Some((canon_h, sec_h, payload)) = clip_rx.recv() => {
+                        let mgr = Arc::clone(&file_mgr);
+                        let c = conn.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = mgr.clipboard().send_payload(&c, canon_h, sec_h, payload).await {
+                                tracing::debug!("Android host clipboard send failed: {e:#}");
+                            }
+                        });
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                }
+            }
+        })
+    };
 
     let writer_stop = sess_stop.clone();
     let writer_task = tokio::spawn(async move {
@@ -953,20 +1176,31 @@ async fn handle_incoming_conn(
         tokio::time::sleep(Duration::from_millis(60)).await;
     });
 
-    // Drain datagrams until Step 9.2 adds Accessibility / Shizuku input injection.
+    let queue = Arc::clone(input_queue());
     let dgram_task = {
         let conn = conn.clone();
         let sess_stop = sess_stop.clone();
         let master_stop = stop_master.clone();
+        let queue = Arc::clone(&queue);
+        let snap_dgram = Arc::clone(&snapshot);
         tokio::spawn(async move {
+            let mut last_abs_seq = 0u32;
+            let mut last_rel_seq = 0u32;
             while !sess_stop.load(Ordering::Relaxed) && !master_stop.load(Ordering::Relaxed) {
-                if conn.read_datagram().await.is_err() {
+                let Ok(dgram) = conn.read_datagram().await else {
                     break;
+                };
+                if let Some(ev) = process_input_datagram(&dgram, &mut last_abs_seq, &mut last_rel_seq) {
+                    queue.push(ev);
+                    if let Ok(mut s) = snap_dgram.lock() {
+                        s.input_events_injected = s.input_events_injected.saturating_add(1);
+                    }
                 }
             }
         })
     };
 
+    let mut shift_down = false;
     let mut ctrl_buf = [0u8; 8192];
     while !sess_stop.load(Ordering::Relaxed) && !stop_master.load(Ordering::Relaxed) {
         while let Ok(Some(msg)) = dec.next::<ClientMsg>() {
@@ -992,7 +1226,14 @@ async fn handle_incoming_conn(
                     sess_stop.store(true, Ordering::Relaxed);
                     break;
                 }
-                _ => {}
+                other => {
+                    if let Some(ev) = process_control_input(&other, &mut shift_down) {
+                        queue.push(ev);
+                        if let Ok(mut s) = snapshot.lock() {
+                            s.input_events_injected = s.input_events_injected.saturating_add(1);
+                        }
+                    }
+                }
             }
         }
         if sess_stop.load(Ordering::Relaxed) || stop_master.load(Ordering::Relaxed) {
@@ -1018,7 +1259,10 @@ async fn handle_incoming_conn(
         let mut st = stream.lock().unwrap();
         st.conn = None;
         st.msg_tx = None;
+        st.file_tx = None;
+        st.clip_tx = None;
     }
+    file_send_task.abort();
     file_accept.abort();
     dgram_task.abort();
     let _ = tokio::time::timeout(Duration::from_millis(350), writer_task).await;
@@ -1044,6 +1288,114 @@ async fn handle_incoming_conn(
     }
     let _ = &caps;
     Ok(())
+}
+
+fn mouse_button_str(btn: MouseButton) -> &'static str {
+    match btn {
+        MouseButton::Left => "left",
+        MouseButton::Right => "right",
+        MouseButton::Middle => "middle",
+        MouseButton::Back => "back",
+        MouseButton::Forward => "forward",
+    }
+}
+
+fn empty_input_event(kind: &str) -> HostInputEvent {
+    HostInputEvent {
+        kind: kind.into(),
+        x: 0.0,
+        y: 0.0,
+        button: String::new(),
+        hid_usage: 0,
+        android_keycode: 0,
+        down: false,
+        text: String::new(),
+    }
+}
+
+fn process_input_datagram(
+    buf: &[u8],
+    last_abs_seq: &mut u32,
+    last_rel_seq: &mut u32,
+) -> Option<HostInputEvent> {
+    match kind_of(buf).ok()? {
+        DatagramKind::MouseAbs => {
+            let ma = MouseAbs::decode(buf).ok()?;
+            let delta_seq = ma.seq.wrapping_sub(*last_abs_seq);
+            if *last_abs_seq != 0 && (delta_seq == 0 || delta_seq > u32::MAX / 2) {
+                return None;
+            }
+            *last_abs_seq = ma.seq;
+            let mut ev = empty_input_event("mouse_abs");
+            ev.x = (ma.x as f32) / (u16::MAX as f32);
+            ev.y = (ma.y as f32) / (u16::MAX as f32);
+            Some(ev)
+        }
+        DatagramKind::MouseRel => {
+            let mr = MouseRel::decode(buf).ok()?;
+            let mut sum_x = 0i32;
+            let mut sum_y = 0i32;
+            let mut any = false;
+            for (dx, dy) in mr.unseen_since(*last_rel_seq) {
+                sum_x += dx as i32;
+                sum_y += dy as i32;
+                any = true;
+            }
+            if mr.newest_seq.wrapping_sub(*last_rel_seq) < u32::MAX / 2 {
+                *last_rel_seq = mr.newest_seq;
+            }
+            if !any || (sum_x == 0 && sum_y == 0) {
+                return None;
+            }
+            let mut ev = empty_input_event("mouse_rel");
+            ev.x = sum_x as f32;
+            ev.y = sum_y as f32;
+            Some(ev)
+        }
+        _ => None,
+    }
+}
+
+fn process_control_input(msg: &ClientMsg, shift_down: &mut bool) -> Option<HostInputEvent> {
+    match msg {
+        ClientMsg::Button { button, down } => {
+            let mut ev = empty_input_event("button");
+            ev.button = mouse_button_str(*button).into();
+            ev.down = *down;
+            Some(ev)
+        }
+        ClientMsg::Scroll { dx, dy } => {
+            let mut ev = empty_input_event("scroll");
+            ev.x = (*dx as f32) / 120.0;
+            ev.y = (*dy as f32) / 120.0;
+            Some(ev)
+        }
+        ClientMsg::Key { usage, down } => {
+            if *usage == 0xE1 || *usage == 0xE5 {
+                *shift_down = *down;
+            }
+            let mut ev = empty_input_event("key");
+            ev.hid_usage = *usage as u32;
+            ev.android_keycode = input::hid_to_android_keycode(*usage).unwrap_or(0);
+            ev.down = *down;
+            if *down {
+                if let Some(ch) = input::hid_to_ascii(*usage, *shift_down) {
+                    ev.text = ch.to_string();
+                }
+            }
+            Some(ev)
+        }
+        ClientMsg::Text(text) if !text.is_empty() => {
+            let mut ev = empty_input_event("text");
+            ev.text = text.clone();
+            Some(ev)
+        }
+        ClientMsg::ReleaseAll => {
+            *shift_down = false;
+            Some(empty_input_event("release_all"))
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -1218,6 +1570,170 @@ mod tests {
             assert!(saw_keyframe, "expected at least one keyframe");
             assert!(received_frames >= 4, "expected >=4 frames, got {received_frames}");
             let _ = host_task.await;
+        });
+    }
+
+    #[test]
+    fn android_host_input_and_clipboard_e2e_roundtrip() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let tmp_inbox = std::env::temp_dir().join(format!("reach-android-host-92-{nanos}"));
+            let host_fm = Arc::new(reach_files::FileTransferManager::new(tmp_inbox.clone()));
+
+            let host_ep = Endpoint::builder(presets::N0)
+                .relay_mode(RelayMode::Disabled)
+                .alpns(vec![reach_proto::ALPN.to_vec()])
+                .transport_config(transport_config())
+                .bind()
+                .await
+                .unwrap();
+            let client_ep = Endpoint::builder(presets::N0)
+                .relay_mode(RelayMode::Disabled)
+                .alpns(vec![reach_proto::ALPN.to_vec()])
+                .transport_config(transport_config())
+                .bind()
+                .await
+                .unwrap();
+
+            let host_addr = host_ep.addr();
+            let q = Arc::new(HostInputQueue::new());
+            let q_host = Arc::clone(&q);
+            let fm_host = Arc::clone(&host_fm);
+
+            let host_task = tokio::spawn(async move {
+                let inc = host_ep.accept().await.unwrap();
+                let conn = inc.accept().unwrap().await.unwrap();
+                let (mut send, mut recv, mut dec, first) = classify_first_msg(&conn).await.unwrap();
+                assert!(matches!(first, ClientMsg::Hello { .. }));
+
+                let stop = Arc::new(AtomicBool::new(false));
+                let _accept = fm_host.spawn_accept_loop(conn.clone(), stop.clone());
+
+                let mut wire = Vec::new();
+                encode_frame(&HostMsg::MouseMode(MouseMode::Absolute), &mut wire).unwrap();
+                send.write_all(&wire).await.unwrap();
+
+                let q_dgram = Arc::clone(&q_host);
+                let stop_dgram = Arc::clone(&stop);
+                let conn_dgram = conn.clone();
+                let d_task = tokio::spawn(async move {
+                    let mut last_abs = 0u32;
+                    let mut last_rel = 0u32;
+                    while !stop_dgram.load(Ordering::Relaxed) {
+                        let Ok(Ok(d)) =
+                            tokio::time::timeout(Duration::from_millis(120), conn_dgram.read_datagram()).await
+                        else {
+                            if stop_dgram.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            continue;
+                        };
+                        if let Some(ev) = process_input_datagram(&d, &mut last_abs, &mut last_rel) {
+                            q_dgram.push(ev);
+                        }
+                    }
+                });
+
+                let mut shift = false;
+                let mut buf = [0u8; 4096];
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < deadline {
+                    while let Ok(Some(msg)) = dec.next::<ClientMsg>() {
+                        if matches!(msg, ClientMsg::Goodbye) {
+                            stop.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        if let Some(ev) = process_control_input(&msg, &mut shift) {
+                            q_host.push(ev);
+                        }
+                    }
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    match tokio::time::timeout(Duration::from_millis(200), recv.read(&mut buf)).await {
+                        Ok(Ok(Some(n))) => dec.push(&buf[..n]),
+                        _ => break,
+                    }
+                }
+                stop.store(true, Ordering::Relaxed);
+                let _ = d_task.await;
+            });
+
+            let conn = client_ep.connect(host_addr, reach_proto::ALPN).await.unwrap();
+            let (mut send, _recv) = conn.open_bi().await.unwrap();
+
+            let mut inp = input::AndroidInputState::new();
+            let mut wire = Vec::new();
+            encode_frame(
+                &ClientMsg::Hello {
+                    version: PROTOCOL_VERSION,
+                    caps: ClientCaps {
+                        codecs: vec![Codec::H264],
+                        max_width: 1920,
+                        max_height: 1080,
+                        cursor_forwarding: false,
+                        relative_mouse: true,
+                    },
+                    display: DisplayRequest {
+                        width: 1920,
+                        height: 1080,
+                        scale_permille: 1000,
+                        refresh_mhz: 60_000,
+                    },
+                },
+                &mut wire,
+            )
+            .unwrap();
+            encode_frame(&ClientMsg::Button { button: MouseButton::Left, down: true }, &mut wire).unwrap();
+            encode_frame(&ClientMsg::Scroll { dx: 0, dy: 240 }, &mut wire).unwrap();
+            encode_frame(&ClientMsg::Key { usage: 0x04, down: true }, &mut wire).unwrap();
+            encode_frame(&ClientMsg::Text("reach-9.2".into()), &mut wire).unwrap();
+            encode_frame(&ClientMsg::ReleaseAll, &mut wire).unwrap();
+            send.write_all(&wire).await.unwrap();
+
+            let abs_pkt = inp.encode_abs(0.25, 0.75);
+            let rel_pkt = inp.encode_rel(12, -8).unwrap();
+            let _ = conn.send_datagram(Bytes::copy_from_slice(&abs_pkt));
+            let _ = conn.send_datagram(Bytes::copy_from_slice(&rel_pkt));
+
+            let clip_text = "Clipboard from Linux desktop".to_string();
+            let h = reach_files::hash_clipboard_text(&clip_text);
+            let client_fm = reach_files::FileTransferManager::new(tmp_inbox.join("client"));
+            client_fm
+                .clipboard()
+                .send_payload(&conn, h, None, reach_files::ClipboardPayload::Text(clip_text.clone()))
+                .await
+                .unwrap();
+
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let mut bye = Vec::new();
+            encode_frame(&ClientMsg::Goodbye, &mut bye).unwrap();
+            send.write_all(&bye).await.unwrap();
+            let _ = host_task.await;
+
+            let events = q.wait_drain(50);
+            assert!(events.iter().any(|e| e.kind == "button" && e.button == "left" && e.down));
+            assert!(events.iter().any(|e| e.kind == "scroll" && (e.y - 2.0).abs() < 0.01));
+            assert!(events.iter().any(|e| e.kind == "key" && e.android_keycode == 29 && e.text == "a"));
+            assert!(events.iter().any(|e| e.kind == "text" && e.text == "reach-9.2"));
+            assert!(events.iter().any(|e| e.kind == "release_all"));
+            assert!(events.iter().any(|e| e.kind == "mouse_abs" && (e.x - 0.25).abs() < 0.01));
+            assert!(events.iter().any(|e| e.kind == "mouse_rel" && (e.x - 12.0).abs() < 0.01 && (e.y + 8.0).abs() < 0.01));
+
+            let inc_clip = host_fm.clipboard().take_incoming().expect("expected incoming clipboard");
+            match inc_clip.payload {
+                reach_files::ClipboardPayload::Text(t) => assert_eq!(t, clip_text),
+                other => panic!("unexpected payload: {other:?}"),
+            }
+            let _ = std::fs::remove_dir_all(&tmp_inbox);
         });
     }
 }
