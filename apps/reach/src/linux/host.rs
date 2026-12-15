@@ -1569,7 +1569,7 @@ mod tests {
                     let _ = tx.send(m);
                 }
 
-                let router = GamepadSessionRouter::new(
+                let mut router = GamepadSessionRouter::new(
                     Arc::clone(&mock_gp_host) as Arc<dyn reach_input::gamepad::VirtualGamepadBackend>,
                     Arc::new({
                         let tx_r = tx.clone();
@@ -1582,6 +1582,13 @@ mod tests {
                         }
                     }),
                 );
+
+                // Flush Welcome + Cursor messages first.
+                while let Ok(hm) = rx.try_recv() {
+                    let mut w = Vec::new();
+                    encode_frame(&hm, &mut w).unwrap();
+                    let _ = send.write_all(&w).await;
+                }
 
                 // Stream 4 Opus 5ms audio datagrams to client.
                 let mut aenc = AudioOpusEncoder::new(96_000).unwrap();
@@ -1618,7 +1625,7 @@ mod tests {
                         Ok(d) = conn.read_datagram() => {
                             if let Ok(DatagramKind::GamepadState) = datagram::kind_of(&d) {
                                 if let Ok(gs) = GamepadStateDatagram::decode(&d) {
-                                    let _ = router.submit_datagram(gs.pad_id, gs.seq, GamepadReport {
+                                    if router.submit_datagram(gs.pad_id, gs.seq, GamepadReport {
                                         buttons: gs.buttons,
                                         left_trigger: gs.left_trigger,
                                         right_trigger: gs.right_trigger,
@@ -1626,12 +1633,13 @@ mod tests {
                                         thumb_ly: gs.thumb_ly,
                                         thumb_rx: gs.thumb_rx,
                                         thumb_ry: gs.thumb_ry,
-                                    });
-                                    saw_gp_report = true;
+                                    }).is_ok() {
+                                        saw_gp_report = true;
+                                    }
                                 }
                             }
                         }
-                        Ok(Ok(Some(n))) = tokio::time::timeout(Duration::from_millis(50), recv.read(&mut ctrl_buf)) => {
+                        Ok(Some(n)) = recv.read(&mut ctrl_buf) => {
                             dec.push(&ctrl_buf[..n]);
                             while let Ok(Some(cm)) = dec.next::<ClientMsg>() {
                                 match cm {
@@ -1649,7 +1657,7 @@ mod tests {
                                 }
                             }
                         }
-                        _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                        _ = tokio::time::sleep(Duration::from_millis(20)) => {}
                     }
                 }
 
@@ -1701,26 +1709,12 @@ mod tests {
             .unwrap();
             send.write_all(&wire).await.unwrap();
 
-            let mut gp_bytes = Vec::new();
-            GamepadStateDatagram {
-                pad_id: 0,
-                seq: 1,
-                buttons: buttons::A | buttons::START,
-                left_trigger: 128,
-                right_trigger: 255,
-                thumb_lx: 12000,
-                thumb_ly: -8000,
-                thumb_rx: 0,
-                thumb_ry: 0,
-            }
-            .encode(&mut gp_bytes);
-            let _ = conn.send_datagram(Bytes::from(gp_bytes));
-
             let mut adec = AudioOpusDecoder::new().unwrap();
             let mut decoded_pcm = Vec::new();
             let mut ctrl_dec = FrameDecoder::new();
             let mut ctrl_buf = [0u8; 4096];
             let mut got_cursor = false;
+            let mut got_gp_status = false;
             let mut got_rumble = false;
             let mut audio_frames = 0usize;
             let deadline = Instant::now() + Duration::from_secs(4);
@@ -1738,22 +1732,42 @@ mod tests {
                             }
                         }
                     }
-                    Ok(Ok(Some(n))) = tokio::time::timeout(Duration::from_millis(50), recv.read(&mut ctrl_buf)) => {
+                    Ok(Some(n)) = recv.read(&mut ctrl_buf) => {
                         ctrl_dec.push(&ctrl_buf[..n]);
                         while let Ok(Some(hm)) = ctrl_dec.next::<HostMsg>() {
                             match hm {
                                 HostMsg::CursorShape { .. } => got_cursor = true,
+                                HostMsg::GamepadStatus { pad_id: 0, connected: true, .. } => {
+                                    if !got_gp_status {
+                                        got_gp_status = true;
+                                        let mut gp_bytes = Vec::new();
+                                        GamepadStateDatagram {
+                                            pad_id: 0,
+                                            seq: 1,
+                                            buttons: buttons::A | buttons::START,
+                                            left_trigger: 128,
+                                            right_trigger: 255,
+                                            thumb_lx: 12000,
+                                            thumb_ly: -8000,
+                                            thumb_rx: 0,
+                                            thumb_ry: 0,
+                                        }
+                                        .encode(&mut gp_bytes);
+                                        let _ = conn.send_datagram(Bytes::from(gp_bytes));
+                                    }
+                                }
                                 HostMsg::GamepadRumble { large_motor: 180, small_motor: 90, .. } => got_rumble = true,
                                 _ => {}
                             }
                         }
                     }
-                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                    _ = tokio::time::sleep(Duration::from_millis(20)) => {}
                 }
             }
 
             assert!(audio_frames >= 2, "expected >=2 Opus audio frames, got {audio_frames}");
             assert!(got_cursor, "expected CursorShape forwarding");
+            assert!(got_gp_status, "expected GamepadStatus connected");
             assert!(got_rumble, "expected GamepadRumble feedback");
             let reports = mock_gp.reports_for(0);
             assert!(!reports.is_empty());
