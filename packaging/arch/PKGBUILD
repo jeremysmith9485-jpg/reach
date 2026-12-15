@@ -1,0 +1,30 @@
+# Maintainer: Jeremy Smith <jeremy.smith9485@gmail.com>
+pkgname=reach-bin
+pkgver=0.10.3
+pkgrel=1
+pkgdesc="Low-latency remote desktop client and host for Windows, Linux/Wayland/Hyprland, and Android"
+arch=('x86_64')
+url="https://github.com/jeremysmith9485-jpg/reach"
+license=('MIT' 'Apache-2.0')
+depends=('glibc' 'gcc-libs' 'libxkbcommon' 'wayland' 'libegl' 'libgl')
+optdepends=(
+  'hyprland: Headless virtual display auto-creation & live resize when hosting on Wayland'
+  'vulkan-icd-loader: Vulkan hardware-accelerated NV12/P010 swapchain presenter'
+  'libva: VA-API hardware video encoding when hosting on AMD/Intel'
+  'nvidia-utils: NVDEC decode & NVENC encode when hosting on NVIDIA'
+  'ffmpeg: Hardware video encoding pipelines on Linux host'
+  'pipewire: Desktop audio streaming when hosting'
+)
+provides=('reach')
+conflicts=('reach')
+options=('!strip')
+source=("Reach-Linux-x86_64-${pkgver}.tar.gz::https://github.com/jeremysmith9485-jpg/reach/releases/download/v${pkgver}/Reach-Linux-x86_64.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+  install -Dm755 "${srcdir}/reach" "${pkgdir}/usr/bin/reach"
+  install -Dm644 "${srcdir}/reach.desktop" "${pkgdir}/usr/share/applications/reach.desktop"
+  install -Dm644 "${srcdir}/reach.appdata.xml" "${pkgdir}/usr/share/metainfo/reach.appdata.xml"
+  install -Dm644 "${srcdir}/reach.png" "${pkgdir}/usr/share/pixmaps/reach.png"
+  install -Dm644 "${srcdir}/README.md" "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+}

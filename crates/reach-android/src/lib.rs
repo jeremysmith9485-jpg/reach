@@ -2667,6 +2667,39 @@ pub fn list_inbox_files() -> Vec<String> {
     .unwrap_or_default()
 }
 
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct UpdateCheckInfo {
+    pub current_version: String,
+    pub latest_version: String,
+    pub update_available: bool,
+    pub release_url: String,
+    pub apk_download_url: String,
+    pub notes: String,
+}
+
+#[uniffi::export]
+pub fn get_update_api_url() -> String {
+    reach_net::update::LATEST_RELEASE_API_URL.to_string()
+}
+
+#[uniffi::export]
+pub fn parse_github_update_json(json_body: String) -> Result<UpdateCheckInfo, ReachCoreError> {
+    let info =
+        reach_net::update::parse_github_release_json(env!("CARGO_PKG_VERSION"), &json_body)?;
+    let apk_download_url =
+        reach_net::update::select_asset_for_platform(&info, reach_net::update::PlatformKind::Android)
+            .map(|a| a.download_url.clone())
+            .unwrap_or_default();
+    Ok(UpdateCheckInfo {
+        current_version: info.current_version,
+        latest_version: info.latest_version,
+        update_available: info.update_available,
+        release_url: info.release_url,
+        apk_download_url,
+        notes: info.notes,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

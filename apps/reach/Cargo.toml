@@ -26,6 +26,7 @@ reach-log = { path = "../../crates/reach-log" }
 reach-media = { path = "../../crates/reach-media" }
 reach-net = { path = "../../crates/reach-net" }
 reach-proto = { path = "../../crates/reach-proto" }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 rfd = "0.15"
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }

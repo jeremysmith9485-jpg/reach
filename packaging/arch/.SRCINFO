@@ -1,0 +1,27 @@
+pkgbase = reach-bin
+	pkgdesc = Low-latency remote desktop client and host for Windows, Linux/Wayland/Hyprland, and Android
+	pkgver = 0.10.3
+	pkgrel = 1
+	url = https://github.com/jeremysmith9485-jpg/reach
+	arch = x86_64
+	license = MIT
+	license = Apache-2.0
+	depends = glibc
+	depends = gcc-libs
+	depends = libxkbcommon
+	depends = wayland
+	depends = libegl
+	depends = libgl
+	optdepends = hyprland: Headless virtual display auto-creation & live resize when hosting on Wayland
+	optdepends = vulkan-icd-loader: Vulkan hardware-accelerated NV12/P010 swapchain presenter
+	optdepends = libva: VA-API hardware video encoding when hosting on AMD/Intel
+	optdepends = nvidia-utils: NVDEC decode & NVENC encode when hosting on NVIDIA
+	optdepends = ffmpeg: Hardware video encoding pipelines on Linux host
+	optdepends = pipewire: Desktop audio streaming when hosting
+	provides = reach
+	conflicts = reach
+	options = !strip
+	source = Reach-Linux-x86_64-0.10.3.tar.gz::https://github.com/jeremysmith9485-jpg/reach/releases/download/v0.10.3/Reach-Linux-x86_64.tar.gz
+	sha256sums = SKIP
+
+pkgname = reach-bin

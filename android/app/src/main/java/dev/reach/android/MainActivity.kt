@@ -39,6 +39,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
@@ -66,6 +67,7 @@ import uniffi.reach_android.CoreInfo
 import uniffi.reach_android.DiscoveredHostInfo
 import uniffi.reach_android.HostProbeInfo
 import uniffi.reach_android.SavedHostInfo
+import uniffi.reach_android.UpdateCheckInfo
 import uniffi.reach_android.buildDiagnosticReport
 import uniffi.reach_android.computeAndroidDisplayTarget
 import uniffi.reach_android.discoverLanHosts
@@ -193,6 +195,9 @@ fun ReachAndroidApp(
     var pairDialogCode by remember { mutableStateOf<String?>(null) }
     var editingHost by remember { mutableStateOf<SavedHostInfo?>(null) }
     var activeSession by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var updateInfo by remember { mutableStateOf<UpdateCheckInfo?>(null) }
+    var updateBannerDismissed by remember { mutableStateOf(false) }
+    var updateCheckStatus by remember { mutableStateOf("") }
 
     var previewW by remember { mutableIntStateOf(0) }
     var previewH by remember { mutableIntStateOf(0) }
@@ -226,6 +231,18 @@ fun ReachAndroidApp(
             logLines = recentLogLines(25u)
             statusBanner = "Online (${info.shortId}) • ${hosts.size} saved host(s)"
         }
+        UpdateChecker.checkLatest()
+            .onSuccess { upd ->
+                updateInfo = upd
+                updateCheckStatus = if (upd.updateAvailable) {
+                    "Update available: v${upd.latestVersion} (installed v${upd.currentVersion})"
+                } else {
+                    "Up to date (v${upd.currentVersion})"
+                }
+            }
+            .onFailure {
+                updateCheckStatus = "Offline / skipped update check"
+            }
     }
 
     LaunchedEffect(pendingSharedUris, pendingSharedText, activeSession) {
@@ -443,12 +460,64 @@ fun ReachAndroidApp(
             }
         },
     ) { padding ->
-        Box(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding),
         ) {
-            when (selectedTab) {
+            val availUpd = updateInfo
+            if (!updateBannerDismissed && availUpd != null && availUpd.updateAvailable) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "Reach v${availUpd.latestVersion} available",
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFF4CD97B),
+                                fontSize = 13.sp,
+                            )
+                            Text(
+                                "Installed: v${availUpd.currentVersion}",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Button(
+                                onClick = {
+                                    val url = availUpd.apkDownloadUrl.ifEmpty { availUpd.releaseUrl }
+                                    runCatching {
+                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                                    }
+                                },
+                            ) {
+                                Text("Download APK", fontSize = 11.sp)
+                            }
+                            TextButton(onClick = { updateBannerDismissed = true }) {
+                                Text("Dismiss", fontSize = 11.sp)
+                            }
+                        }
+                    }
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+            ) {
+                when (selectedTab) {
                 LauncherTab.Hosts -> HostsTab(
                     savedHosts = savedHosts,
                     lanScanning = lanScanning,
@@ -548,8 +617,28 @@ fun ReachAndroidApp(
                 LauncherTab.Diagnostics -> DiagnosticsTab(
                     deviceProbe = deviceProbe,
                     logLines = logLines,
+                    updateStatus = updateCheckStatus,
+                    onCheckUpdates = {
+                        scope.launch {
+                            updateCheckStatus = "Checking for updates..."
+                            UpdateChecker.checkLatest()
+                                .onSuccess { upd ->
+                                    updateInfo = upd
+                                    updateBannerDismissed = false
+                                    updateCheckStatus = if (upd.updateAvailable) {
+                                        "Update available: v${upd.latestVersion}"
+                                    } else {
+                                        "Up to date (v${upd.currentVersion})"
+                                    }
+                                }
+                                .onFailure { err ->
+                                    updateCheckStatus = "Update check failed: ${err.message}"
+                                }
+                        }
+                    },
                     onRefreshLogs = { refreshStateFromRust() },
                 )
+            }
             }
         }
     }
@@ -807,6 +896,8 @@ private fun SettingsTab(
 private fun DiagnosticsTab(
     deviceProbe: AndroidDeviceProbe?,
     logLines: List<String>,
+    updateStatus: String,
+    onCheckUpdates: () -> Unit,
     onRefreshLogs: () -> Unit,
 ) {
     Column(
@@ -816,6 +907,23 @@ private fun DiagnosticsTab(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        SectionCard("App Updates") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = updateStatus.ifEmpty { "Ready" },
+                    fontSize = 12.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                OutlinedButton(onClick = onCheckUpdates) {
+                    Text("Check Updates")
+                }
+            }
+        }
+
         SectionCard("Hardware Video Decoders (MediaCodec)") {
             if (deviceProbe == null) {
                 Text("Probing MediaCodec...")

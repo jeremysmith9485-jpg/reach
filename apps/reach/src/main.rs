@@ -9,6 +9,7 @@ mod net_cfg;
 mod pairing;
 mod state;
 mod ui;
+mod update;
 #[cfg(windows)]
 mod win;
 

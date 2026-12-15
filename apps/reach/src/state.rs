@@ -231,6 +231,9 @@ pub struct SharedState {
 
     pub busy_task: Option<String>,
     pub last_diag_summary: String,
+    pub update_checking: bool,
+    pub update_info: Option<reach_net::update::UpdateInfo>,
+    pub update_status: String,
 
     pub monitors: Vec<MonitorEntry>,
     pub vdd_installed: bool,

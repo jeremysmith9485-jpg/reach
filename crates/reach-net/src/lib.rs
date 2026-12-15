@@ -17,3 +17,4 @@ pub mod hosts;
 pub mod relay;
 pub mod ticket;
 pub mod trust;
+pub mod update;

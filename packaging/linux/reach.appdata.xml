@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.reach.client</id>
+  <name>Reach</name>
+  <summary>Low-latency remote desktop client and host across Windows, Linux/Hyprland, and Android</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+  <description>
+    <p>
+      Reach is a 60–144 fps hardware-accelerated remote desktop application built with Iroh QUIC,
+      Reed-Solomon FEC, adaptive bitrate control, live virtual display resizing, HDR10 (P010),
+      relative mouse capture, bidirectional file/clipboard transfer, and controller passthrough.
+    </p>
+  </description>
+  <launchable type="desktop-id">reach.desktop</launchable>
+  <url type="homepage">https://github.com/jeremysmith9485-jpg/reach</url>
+  <url type="bugtracker">https://github.com/jeremysmith9485-jpg/reach/issues</url>
+  <provides>
+    <binary>reach</binary>
+  </provides>
+  <content_rating type="oars-1.1" />
+</component>

@@ -33,6 +33,8 @@ pub struct ReachApp {
     exported_path: Option<PathBuf>,
     show_logs: bool,
     expanded_host_settings: Option<String>,
+    update_checked_on_start: bool,
+    update_banner_dismissed: bool,
     #[cfg(windows)]
     host_ctrl: Option<crate::win::host::HostController>,
     #[cfg(windows)]
@@ -69,6 +71,8 @@ impl ReachApp {
             exported_path: None,
             show_logs: true,
             expanded_host_settings: None,
+            update_checked_on_start: false,
+            update_banner_dismissed: false,
             #[cfg(windows)]
             host_ctrl: None,
             #[cfg(windows)]
@@ -241,6 +245,10 @@ impl eframe::App for ReachApp {
         let ctx = ui.ctx().clone();
         // Keep stats/logs fresh while hosting, streaming, or scanning LAN.
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        if !self.update_checked_on_start {
+            self.update_checked_on_start = true;
+            crate::update::spawn_update_check(self.shared.clone(), ctx.clone());
+        }
 
         #[cfg(windows)]
         {
@@ -308,6 +316,7 @@ impl eframe::App for ReachApp {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 ui.heading("Reach");
+                ui.weak(format!("v{}", env!("CARGO_PKG_VERSION")));
                 ui.separator();
                 let badge_color = if snap.hosting || snap.streaming_client {
                     egui::Color32::from_rgb(70, 200, 110)
@@ -336,8 +345,46 @@ impl eframe::App for ReachApp {
                     if ui.add(export_btn).clicked() {
                         self.export_logs();
                     }
+                    if ui.add_enabled(!snap.update_checking, egui::Button::new("Check Updates")).clicked() {
+                        self.update_banner_dismissed = false;
+                        crate::update::spawn_update_check(self.shared.clone(), ctx.clone());
+                    }
                 });
             });
+
+            if !self.update_banner_dismissed {
+                if let Some(info) = &snap.update_info {
+                    if info.update_available {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(100, 220, 145),
+                                format!(
+                                    "Update available: v{} (you have v{})",
+                                    info.latest_version, info.current_version
+                                ),
+                            );
+                            let dl_url = reach_net::update::select_asset_for_platform(
+                                info,
+                                crate::update::current_platform(),
+                            )
+                            .map(|a| a.download_url.clone())
+                            .unwrap_or_else(|| info.release_url.clone());
+                            if ui.small_button("Download Update").clicked() {
+                                crate::update::open_url_in_browser(&dl_url);
+                            }
+                            if ui.small_button("Release Notes").clicked() {
+                                crate::update::open_url_in_browser(&info.release_url);
+                            }
+                            if ui.small_button("Dismiss").clicked() {
+                                self.update_banner_dismissed = true;
+                            }
+                        });
+                    }
+                }
+            }
+            if !snap.update_status.is_empty() && snap.update_info.as_ref().is_none_or(|i| !i.update_available) {
+                ui.small(&snap.update_status);
+            }
 
             if let Some(note) = &self.clipboard_note {
                 ui.colored_label(egui::Color32::from_rgb(120, 220, 140), note);

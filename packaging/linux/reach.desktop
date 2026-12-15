@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Reach
+Comment=Low-latency remote desktop client and host
+Exec=reach
+Icon=reach
+Categories=Network;RemoteAccess;
+Terminal=false
+StartupWMClass=dev.reach.client

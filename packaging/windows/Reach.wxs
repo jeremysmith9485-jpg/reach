@@ -1,0 +1,75 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="Reach"
+    Manufacturer="Reach Project"
+    Version="$(var.ProductVersion)"
+    UpgradeCode="7E3B4A8B-5D42-4B73-B07A-8A74C16B9D01"
+    Scope="perMachine"
+    InstallerVersion="500">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Reach is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Reach">
+        <Directory Id="DRIVERFOLDER" Name="driver" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="Reach" />
+    </StandardDirectory>
+
+    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
+      <Component Id="ReachExeComponent" Guid="35D873DA-0E5B-4B94-94C9-37C58268F1E3" Bitness="always64">
+        <File Id="ReachExeFile" Source="$(var.StageDir)\Reach.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="ReachReadmeComponent" Guid="7D8CE03A-9865-433B-9D82-A264A0EC3B72">
+        <File Id="ReachReadmeFile" Source="$(var.StageDir)\README.md" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="DriverScriptsComponents" Directory="DRIVERFOLDER">
+      <Component Id="DriverInstallPs1Component" Guid="2E26FA3E-9CF5-4456-97AF-93D01BB3B2C1">
+        <File Id="DriverInstallPs1File" Source="$(var.StageDir)\driver\install.ps1" KeyPath="yes" />
+      </Component>
+      <Component Id="DriverUninstallPs1Component" Guid="40CD5C1B-075A-4B99-AE4B-94B064292114">
+        <File Id="DriverUninstallPs1File" Source="$(var.StageDir)\driver\uninstall.ps1" KeyPath="yes" />
+      </Component>
+      <Component Id="DriverBuildPs1Component" Guid="7E57B963-163F-4E97-A2AE-883A9D9E4A03">
+        <File Id="DriverBuildPs1File" Source="$(var.StageDir)\driver\build.ps1" KeyPath="yes" />
+      </Component>
+      <Component Id="DriverVddSettingsComponent" Guid="6616C48F-9C89-4E3B-BFAB-899419CB74C2">
+        <File Id="DriverVddSettingsFile" Source="$(var.StageDir)\driver\vdd_settings.xml" KeyPath="yes" />
+      </Component>
+      <Component Id="DriverLicenseComponent" Guid="08D4EE44-2DB9-4430-AF97-B9C99ED2C0A4">
+        <File Id="DriverLicenseFile" Source="$(var.StageDir)\driver\LICENSE" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="ShortcutComponents" Directory="ApplicationProgramsFolder">
+      <Component Id="ReachShortcutComponent" Guid="8E4519A4-6A44-4AC2-A251-E432C8C4E9FA">
+        <Shortcut
+          Id="ApplicationStartMenuShortcut"
+          Name="Reach"
+          Description="Reach low-latency remote desktop client &amp; host"
+          Target="[INSTALLFOLDER]Reach.exe"
+          WorkingDirectory="INSTALLFOLDER" />
+        <RemoveFolder Id="CleanApplicationProgramsFolder" On="uninstall" />
+        <RegistryValue
+          Root="HKCU"
+          Key="Software\ReachProject\Reach"
+          Name="installed"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="ProductFeature" Title="Reach" Level="1">
+      <ComponentGroupRef Id="ProductComponents" />
+      <ComponentGroupRef Id="DriverScriptsComponents" />
+      <ComponentGroupRef Id="ShortcutComponents" />
+    </Feature>
+  </Package>
+</Wix>

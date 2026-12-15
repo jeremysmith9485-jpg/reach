@@ -23,7 +23,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config libxkbcommon-dev libwayland-dev libx11-dev \
+            pkg-config libxkbcommon-dev libwayland-dev libx11-dev cmake \
             libegl1-mesa-dev libgl1-mesa-dev libpipewire-0.3-dev nasm curl file python3 desktop-file-utils
 
       - uses: dtolnay/rust-toolchain@stable
@@ -45,7 +45,7 @@ jobs:
 
       - name: Assemble AppDir and build Reach-x86_64.AppImage
         run: |
-          mkdir -p AppDir/usr/bin AppDir/usr/share/applications
+          mkdir -p AppDir/usr/bin AppDir/usr/share/applications AppDir/usr/share/metainfo
           cp target/release/reach AppDir/usr/bin/reach
           chmod +x AppDir/usr/bin/reach
 
@@ -57,17 +57,9 @@ jobs:
           EOF
           chmod +x AppDir/AppRun
 
-          cat > AppDir/reach.desktop <<'EOF'
-          [Desktop Entry]
-          Type=Application
-          Name=Reach
-          Comment=Low-latency remote desktop client
-          Exec=reach
-          Icon=reach
-          Categories=Network;RemoteAccess;
-          Terminal=false
-          EOF
-          cp AppDir/reach.desktop AppDir/usr/share/applications/reach.desktop
+          cp packaging/linux/reach.desktop AppDir/reach.desktop
+          cp packaging/linux/reach.desktop AppDir/usr/share/applications/reach.desktop
+          cp packaging/linux/reach.appdata.xml AppDir/usr/share/metainfo/reach.appdata.xml
 
           python3 - <<'PY'
           import struct, zlib
@@ -94,6 +86,14 @@ jobs:
           PY
           ln -sf reach.png AppDir/.DirIcon
 
+          mkdir -p dist-linux
+          cp target/release/reach dist-linux/reach
+          cp packaging/linux/reach.desktop dist-linux/reach.desktop
+          cp packaging/linux/reach.appdata.xml dist-linux/reach.appdata.xml
+          cp AppDir/reach.png dist-linux/reach.png
+          cp README.md dist-linux/README.md
+          tar -C dist-linux -czf Reach-Linux-x86_64.tar.gz .
+
           curl -fsSL -o appimagetool-x86_64.AppImage \
             https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x appimagetool-x86_64.AppImage
@@ -108,6 +108,11 @@ jobs:
         with:
           name: Reach-x86_64.AppImage
           path: Reach-x86_64.AppImage
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Reach-Linux-x86_64.tar.gz
+          path: Reach-Linux-x86_64.tar.gz
 
   windows:
     name: Windows x86_64 Binary
@@ -128,18 +133,35 @@ jobs:
         run: |
           .\target\release\reach.exe --self-check | Write-Output
 
-      - name: Package Windows zip
+      - name: Package Windows zip & MSI installer
         shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         run: |
-          New-Item -ItemType Directory -Force winpkg | Out-Null
+          $cargoToml = Get-Content -Raw Cargo.toml
+          $ver = [regex]::Match($cargoToml, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
+          dotnet tool install --global wix --version 5.0.2
+          $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
+          & packaging/windows/sign-and-package.ps1 -Version $ver -ReachExePath "target\release\reach.exe" -OutMsiPath "Reach-Windows-x64.msi"
+
+          New-Item -ItemType Directory -Force winpkg\driver | Out-Null
           Copy-Item target\release\reach.exe winpkg\Reach.exe
           Copy-Item README.md winpkg\README.md
+          foreach ($f in @("install.ps1", "uninstall.ps1", "build.ps1", "vdd_settings.xml", "LICENSE")) {
+            Copy-Item "drivers\reach-vdd\$f" "winpkg\driver\$f"
+          }
           Compress-Archive -Path winpkg\* -DestinationPath Reach-Windows-x64.zip
 
       - uses: actions/upload-artifact@v4
         with:
           name: Reach-Windows-x64.zip
           path: Reach-Windows-x64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Reach-Windows-x64.msi
+          path: Reach-Windows-x64.msi
 
   android-apk:
     name: Android arm64 APK
@@ -171,7 +193,16 @@ jobs:
           ./android/build-rust.sh
 
       - name: Build Reach-arm64.apk
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          REACH_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          REACH_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          REACH_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/reach-release.keystore"
+            export REACH_KEYSTORE_PATH="$RUNNER_TEMP/reach-release.keystore"
+          fi
           cd android
           ./gradlew assembleRelease --no-daemon
           cp app/build/outputs/apk/release/app-release.apk ../Reach-arm64.apk
@@ -192,10 +223,18 @@ jobs:
         with:
           merge-multiple: true
 
+      - name: Generate SHA256SUMS.txt
+        run: |
+          sha256sum Reach-x86_64.AppImage Reach-Linux-x86_64.tar.gz Reach-Windows-x64.zip Reach-Windows-x64.msi Reach-arm64.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
       - uses: softprops/action-gh-release@v2
         with:
           files: |
             Reach-x86_64.AppImage
+            Reach-Linux-x86_64.tar.gz
             Reach-Windows-x64.zip
+            Reach-Windows-x64.msi
             Reach-arm64.apk
+            SHA256SUMS.txt
           generate_release_notes: true
