@@ -171,11 +171,19 @@ pub fn run_all_probes(shared: &SharedHandle) {
     let enc_probe = super::encode::probe_linux_encoders();
     reach_log::set_section("Linux Host Encoder (NVENC/VAAPI) Probe", &enc_probe.summary);
 
+    let uinput_probe = super::uinput::probe_uinput();
+    reach_log::set_section("Linux Host Input (uinput) Probe", &uinput_probe.summary);
+
+    let portal_probe = super::cursor::probe_xdg_portal();
+    reach_log::set_section("Linux XDG Portal (GNOME/KDE) Probe", &portal_probe.summary);
+
     let combined = format!(
-        "{hypr_probe_sum}\n\n{cap_sum}\n\n{enc_sum}\n\n{wl}\n\n{vk}\n\n{nv_sum}\n\n{pw_sum}\n\n{gp_sum}",
+        "{hypr_probe_sum}\n\n{cap_sum}\n\n{enc_sum}\n\n{uinput_sum}\n\n{portal_sum}\n\n{wl}\n\n{vk}\n\n{nv_sum}\n\n{pw_sum}\n\n{gp_sum}",
         hypr_probe_sum = hypr_probe.summary,
         cap_sum = cap_probe.summary,
         enc_sum = enc_probe.summary,
+        uinput_sum = uinput_probe.summary,
+        portal_sum = portal_probe.summary,
     );
     if let Ok(mut g) = shared.lock() {
         g.device_id = dev_id;

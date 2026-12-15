@@ -9,6 +9,10 @@
 #include <pipewire/pipewire.h>
 #include <spa/param/audio/format-utils.h>
 
+#ifndef PW_KEY_STREAM_CAPTURE_SINK
+#define PW_KEY_STREAM_CAPTURE_SINK "stream.capture.sink"
+#endif
+
 typedef void (*reach_pw_audio_cb)(void *user_data, float *out, uint32_t frames);
 typedef void (*reach_pw_capture_cb)(void *user_data, const float *in, uint32_t frames);
 
@@ -372,12 +376,16 @@ ReachPwStream *reach_pw_stream_open(
     return s;
 }
 
-ReachPwStream *reach_pw_capture_open(
+static ReachPwStream *open_capture_common(
     uint32_t sample_rate,
     uint32_t channels,
     uint32_t quantum_frames,
     reach_pw_capture_cb cb,
     void *user_data,
+    const char *media_role,
+    const char *node_name,
+    const char *human_name,
+    int capture_sink,
     char *err_buf,
     size_t err_len
 ) {
@@ -397,7 +405,7 @@ ReachPwStream *reach_pw_capture_open(
     s->channels = channels;
     s->quantum_frames = quantum_frames;
 
-    s->loop = g_pw.pw_thread_loop_new("reach-pipewire-mic", NULL);
+    s->loop = g_pw.pw_thread_loop_new(node_name, NULL);
     if (!s->loop) {
         if (err_buf && err_len > 0) {
             snprintf(err_buf, err_len, "pw_thread_loop_new failed");
@@ -414,10 +422,11 @@ ReachPwStream *reach_pw_capture_open(
     struct pw_properties *props = g_pw.pw_properties_new(
         PW_KEY_MEDIA_TYPE, "Audio",
         PW_KEY_MEDIA_CATEGORY, "Capture",
-        PW_KEY_MEDIA_ROLE, "Communication",
+        PW_KEY_MEDIA_ROLE, media_role,
         PW_KEY_APP_NAME, "Reach",
-        PW_KEY_NODE_NAME, "reach-mic",
+        PW_KEY_NODE_NAME, node_name,
         PW_KEY_NODE_LATENCY, latency_prop,
+        PW_KEY_STREAM_CAPTURE_SINK, capture_sink ? "true" : "false",
         (const char *)NULL
     );
     if (!props) {
@@ -432,7 +441,7 @@ ReachPwStream *reach_pw_capture_open(
 
     s->stream = g_pw.pw_stream_new_simple(
         g_pw.pw_thread_loop_get_loop(s->loop),
-        "Reach Microphone",
+        human_name,
         props,
         &g_capture_events,
         s
@@ -512,6 +521,54 @@ ReachPwStream *reach_pw_capture_open(
     }
 
     return s;
+}
+
+ReachPwStream *reach_pw_capture_open(
+    uint32_t sample_rate,
+    uint32_t channels,
+    uint32_t quantum_frames,
+    reach_pw_capture_cb cb,
+    void *user_data,
+    char *err_buf,
+    size_t err_len
+) {
+    return open_capture_common(
+        sample_rate,
+        channels,
+        quantum_frames,
+        cb,
+        user_data,
+        "Communication",
+        "reach-mic",
+        "Reach Microphone",
+        0,
+        err_buf,
+        err_len
+    );
+}
+
+ReachPwStream *reach_pw_monitor_open(
+    uint32_t sample_rate,
+    uint32_t channels,
+    uint32_t quantum_frames,
+    reach_pw_capture_cb cb,
+    void *user_data,
+    char *err_buf,
+    size_t err_len
+) {
+    return open_capture_common(
+        sample_rate,
+        channels,
+        quantum_frames,
+        cb,
+        user_data,
+        "Music",
+        "reach-host-monitor",
+        "Reach Desktop Audio",
+        1,
+        err_buf,
+        err_len
+    );
 }
 
 void reach_pw_stream_close(ReachPwStream *s) {

@@ -11,6 +11,7 @@ use bytes::Bytes;
 use eframe::egui;
 use hdrhistogram::Histogram;
 use iroh::endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream};
+use reach_input::gamepad::{GamepadReport, GamepadSessionRouter};
 use reach_net::abr::{AbrConfig, AbrController, NetImpairment};
 use reach_net::discovery::LanBroadcaster;
 use reach_net::fec::{FrameMeta, Packetizer, PacketizerConfig};
@@ -18,15 +19,20 @@ use reach_net::ticket::ConnectionTicket;
 use reach_net::trust::{now_unix_secs, short_id, PairingSession, PairingTicket, TrustedPeerStore};
 use reach_proto::control::{
     encode_frame, ClientCaps, ClientMsg, Codec, DisplayRequest, FrameDecoder, HostMsg,
+    MouseModePolicy,
 };
-use reach_proto::datagram::VideoFlags;
+use reach_proto::datagram::{
+    self, DatagramKind, GamepadStateDatagram, MouseAbs, MouseRel, VideoFlags,
+};
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 
 use super::capture::{self, WaylandCapturer};
+use super::cursor::LinuxCursorTracker;
 use super::encode::{
     create_linux_encoder, supported_linux_host_codecs, LinuxEncoderConfig,
 };
 use super::hyprland::{monitors_to_entries, HyprlandIpc, HyprlandVirtualDisplay};
+use super::uinput::{create_linux_gamepad_backend, LinuxInputInjector};
 use crate::hyprland_proto::HyprResizePlanner;
 use crate::identity;
 use crate::state::{ActivePairingUi, HostSettings, SharedHandle};
@@ -716,10 +722,31 @@ async fn handle_session(
     });
 
     let epoch = Instant::now();
+    let injector = Arc::new(Mutex::new(LinuxInputInjector::open(HyprlandIpc::discover().ok())));
+    tracing::info!("Linux host input injector: {}", injector.lock().unwrap().backend_label());
+    let gamepad_router = if settings.enable_gamepads {
+        let tx_rumble = msg_tx.clone();
+        let backend = create_linux_gamepad_backend();
+        Some(Arc::new(Mutex::new(GamepadSessionRouter::new(
+            backend,
+            Arc::new(move |fb| {
+                let _ = tx_rumble.send(HostMsg::GamepadRumble {
+                    pad_id: fb.pad_id,
+                    large_motor: fb.large_motor,
+                    small_motor: fb.small_motor,
+                });
+            }),
+        ))))
+    } else {
+        None
+    };
+
     let force_keyframe = Arc::new(AtomicBool::new(true));
     let abr_kf_reqs = Arc::new(AtomicU64::new(0));
     let force_resize_now = Arc::new(AtomicBool::new(false));
     let resize_planner = Arc::new(Mutex::new(HyprResizePlanner::new(Duration::from_millis(250))));
+    let mouse_policy = Arc::new(Mutex::new(MouseModePolicy::Auto));
+    let target_mon_rect: Arc<Mutex<Option<(i32, i32, u32, u32)>>> = Arc::new(Mutex::new(None));
     let client_max_bps = Arc::new(AtomicU64::new(
         (settings.bitrate_mbps as u64 * 1_000_000).max(3_000_000),
     ));
@@ -743,15 +770,46 @@ async fn handle_session(
         None => None,
     };
 
-    // Drain incoming datagrams (mouse/gamepad/mic events; full Linux input injection follows in later phases).
+    // Receive mouse abs/rel & gamepad state datagrams and inject via /dev/uinput (+ Hyprland movecursor).
     let dgram_task = {
         let conn = conn.clone();
+        let injector = injector.clone();
+        let gamepad_dgram = gamepad_router.clone();
+        let mon_rect_dgram = target_mon_rect.clone();
         let sess_stop = sess_stop.clone();
         let master_stop = master_stop.clone();
         tokio::spawn(async move {
             while !sess_stop.load(Ordering::Relaxed) && !master_stop.load(Ordering::Relaxed) {
-                if conn.read_datagram().await.is_err() {
-                    break;
+                let Ok(d) = conn.read_datagram().await else { break };
+                match datagram::kind_of(&d) {
+                    Ok(DatagramKind::MouseAbs) => {
+                        if let Ok(m) = MouseAbs::decode(&d) {
+                            let rect = *mon_rect_dgram.lock().unwrap();
+                            injector.lock().unwrap().inject_abs(m, rect);
+                        }
+                    }
+                    Ok(DatagramKind::MouseRel) => {
+                        if let Ok(m) = MouseRel::decode(&d) {
+                            injector.lock().unwrap().inject_rel(&m);
+                        }
+                    }
+                    Ok(DatagramKind::GamepadState) => {
+                        if let Some(gp) = &gamepad_dgram {
+                            if let Ok(m) = GamepadStateDatagram::decode(&d) {
+                                let report = GamepadReport {
+                                    buttons: m.buttons,
+                                    left_trigger: m.left_trigger,
+                                    right_trigger: m.right_trigger,
+                                    thumb_lx: m.thumb_lx,
+                                    thumb_ly: m.thumb_ly,
+                                    thumb_rx: m.thumb_rx,
+                                    thumb_ry: m.thumb_ry,
+                                };
+                                let _ = gp.lock().unwrap().submit_datagram(m.pad_id, m.seq, report);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         })
@@ -759,9 +817,14 @@ async fn handle_session(
 
     // Control reader task
     let ctrl_task = {
+        let injector = injector.clone();
+        let gamepad_ctrl = gamepad_router.clone();
+        let shared_ctrl = shared.clone();
+        let ctx_ctrl = egui_ctx.clone();
         let force_keyframe = force_keyframe.clone();
         let abr_kf_reqs = abr_kf_reqs.clone();
         let force_resize_now = force_resize_now.clone();
+        let mouse_policy = mouse_policy.clone();
         let resize_planner = resize_planner.clone();
         let msg_tx = msg_tx.clone();
         let sess_stop = sess_stop.clone();
@@ -795,6 +858,72 @@ async fn handle_session(
                         ClientMsg::ForceResize => {
                             force_resize_now.store(true, Ordering::Relaxed);
                         }
+                        ClientMsg::Key { usage, down } => {
+                            injector.lock().unwrap().inject_key(usage, down);
+                        }
+                        ClientMsg::Button { button, down } => {
+                            injector.lock().unwrap().inject_button(button, down);
+                        }
+                        ClientMsg::Scroll { dx, dy } => {
+                            injector.lock().unwrap().inject_scroll(dx, dy);
+                        }
+                        ClientMsg::Text(text) => {
+                            injector.lock().unwrap().inject_text(&text);
+                        }
+                        ClientMsg::ReleaseAll => {
+                            injector.lock().unwrap().release_all();
+                            if let Some(gp) = &gamepad_ctrl {
+                                gp.lock().unwrap().neutralize_all();
+                            }
+                        }
+                        ClientMsg::GamepadConnect { pad_id, name } => {
+                            if let Some(gp) = &gamepad_ctrl {
+                                let mut router = gp.lock().unwrap();
+                                let res = router.connect(pad_id, &name);
+                                let backend = router.backend_name().to_string();
+                                let active = router.active_count();
+                                drop(router);
+                                if let Err(e) = &res {
+                                    tracing::warn!("Linux gamepad #{pad_id} connect failed: {e}");
+                                }
+                                let _ = msg_tx.send(HostMsg::GamepadStatus {
+                                    pad_id,
+                                    connected: res.is_ok(),
+                                    backend,
+                                });
+                                if let Ok(mut g) = shared_ctrl.lock() {
+                                    g.host_gamepad_count = active;
+                                }
+                                request_repaint(ctx_ctrl.as_ref());
+                            } else {
+                                let _ = msg_tx.send(HostMsg::GamepadStatus {
+                                    pad_id,
+                                    connected: false,
+                                    backend: "Disabled on host".into(),
+                                });
+                            }
+                        }
+                        ClientMsg::GamepadDisconnect { pad_id } => {
+                            if let Some(gp) = &gamepad_ctrl {
+                                let mut router = gp.lock().unwrap();
+                                router.disconnect(pad_id);
+                                let backend = router.backend_name().to_string();
+                                let active = router.active_count();
+                                drop(router);
+                                let _ = msg_tx.send(HostMsg::GamepadStatus {
+                                    pad_id,
+                                    connected: false,
+                                    backend,
+                                });
+                                if let Ok(mut g) = shared_ctrl.lock() {
+                                    g.host_gamepad_count = active;
+                                }
+                                request_repaint(ctx_ctrl.as_ref());
+                            }
+                        }
+                        ClientMsg::SetMouseModePolicy(pol) => {
+                            *mouse_policy.lock().unwrap() = pol;
+                        }
                         ClientMsg::RequestKeyframe => {
                             force_keyframe.store(true, Ordering::Relaxed);
                             abr_kf_reqs.fetch_add(1, Ordering::Relaxed);
@@ -805,12 +934,29 @@ async fn handle_session(
                                 host_ts_us: epoch.elapsed().as_micros() as u64,
                             });
                         }
+                        ClientMsg::Goodbye => {
+                            sess_stop.store(true, Ordering::Relaxed);
+                            break;
+                        }
                         _ => {}
                     }
                 }
             }
             sess_stop.store(true, Ordering::Relaxed);
         })
+    };
+
+    let audio_thread = if settings.enable_audio {
+        Some(super::pipewire_audio::spawn_host_monitor_audio_thread(
+            conn.clone(),
+            shared.clone(),
+            epoch,
+            sess_stop.clone(),
+            master_stop.clone(),
+            egui_ctx.clone(),
+        ))
+    } else {
+        None
     };
 
     let enc_thread = {
@@ -821,6 +967,9 @@ async fn handle_session(
         let master_stop = master_stop.clone();
         let msg_tx = msg_tx.clone();
         let ctx = egui_ctx.clone();
+        let mouse_policy = mouse_policy.clone();
+        let target_mon_rect = target_mon_rect.clone();
+        let capture_cursor = !caps.cursor_forwarding;
         std::thread::Builder::new()
             .name("reach-linux-host-enc".into())
             .spawn(move || {
@@ -838,6 +987,9 @@ async fn handle_session(
                     abr_kf_reqs,
                     force_resize_now,
                     resize_planner,
+                    mouse_policy,
+                    target_mon_rect,
+                    capture_cursor,
                     client_max_bps,
                     client_live_resize,
                     ctx,
@@ -859,8 +1011,15 @@ async fn handle_session(
     }
 
     sess_stop.store(true, Ordering::Relaxed);
+    injector.lock().unwrap().release_all();
+    if let Some(gp) = gamepad_router {
+        gp.lock().unwrap().disconnect_all();
+    }
     let _ = tokio::task::spawn_blocking(move || {
         let _ = enc_thread.join();
+        if let Some(a) = audio_thread {
+            let _ = a.join();
+        }
     })
     .await;
     dgram_task.abort();
@@ -875,9 +1034,24 @@ async fn handle_session(
         g.host_resize_frozen = false;
         g.host_fullscreen_app = None;
         g.hyprland_virtual_output = None;
+        g.host_audio_stats.clear();
+        g.host_gamepad_count = 0;
         g.host_path = Default::default();
     }
     Ok(())
+}
+
+fn monitor_rect_for_output(output_name: Option<&str>) -> Option<(i32, i32, u32, u32)> {
+    let ipc = HyprlandIpc::discover().ok()?;
+    let mons = ipc.list_monitors().ok()?;
+    let m = if let Some(name) = output_name.filter(|s| !s.is_empty()) {
+        mons.iter().find(|m| m.name == name)
+    } else {
+        mons.first()
+    }?;
+    let lw = ((m.width as f64 / m.scale.max(0.5)).round() as u32).max(1);
+    let lh = ((m.height as f64 / m.scale.max(0.5)).round() as u32).max(1);
+    Some((m.x, m.y, lw, lh))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -895,6 +1069,9 @@ fn capture_encode_loop(
     abr_kf_reqs: Arc<AtomicU64>,
     force_resize_now: Arc<AtomicBool>,
     resize_planner: Arc<Mutex<HyprResizePlanner>>,
+    mouse_policy: Arc<Mutex<MouseModePolicy>>,
+    target_mon_rect: Arc<Mutex<Option<(i32, i32, u32, u32)>>>,
+    capture_cursor: bool,
     client_max_bps: Arc<AtomicU64>,
     client_live_resize: Arc<AtomicBool>,
     egui_ctx: Option<egui::Context>,
@@ -932,8 +1109,9 @@ fn capture_encode_loop(
         .map(|v| v.output_name().to_string())
         .or_else(|| (!settings.target_device.is_empty()).then(|| settings.target_device.clone()));
 
-    let mut capturer = WaylandCapturer::open(target_output.as_deref(), true, true)
+    let mut capturer = WaylandCapturer::open(target_output.as_deref(), capture_cursor, true)
         .context("open Wayland zwlr_screencopy_manager_v1 capturer")?;
+    *target_mon_rect.lock().unwrap() = monitor_rect_for_output(Some(capturer.output_name()));
     let first_frame = capturer.capture_frame()?;
 
     let mut cur_w = (first_frame.width & !1).max(64);
@@ -976,10 +1154,22 @@ fn capture_encode_loop(
     let mut sent_bytes = 0u64;
     let mut last_report = Instant::now();
     let mut last_fs_poll = Instant::now() - Duration::from_secs(1);
+    let mut last_cursor_poll = Instant::now() - Duration::from_secs(1);
+    let mut cursor_tracker = LinuxCursorTracker::new();
+    let mut cursor_msgs = Vec::with_capacity(4);
     let mut resize_frozen = false;
 
     while !sess_stop.load(Ordering::Relaxed) && !master_stop.load(Ordering::Relaxed) {
         let loop_start = Instant::now();
+        if last_cursor_poll.elapsed() >= Duration::from_millis(50) {
+            last_cursor_poll = Instant::now();
+            let pol = *mouse_policy.lock().unwrap();
+            cursor_msgs.clear();
+            cursor_tracker.poll(pol, resize_frozen, &mut cursor_msgs);
+            for msg in cursor_msgs.drain(..) {
+                let _ = msg_tx.send(msg);
+            }
+        }
         let cur_cap_bps = client_max_bps.load(Ordering::Relaxed).max(3_000_000);
         if cur_cap_bps != last_cap_bps {
             last_cap_bps = cur_cap_bps;
@@ -1010,6 +1200,8 @@ fn capture_encode_loop(
                 };
                 if let Some(req) = due {
                     let _ = vdd.apply_display_request(req);
+                    *target_mon_rect.lock().unwrap() =
+                        monitor_rect_for_output(Some(capturer.output_name()));
                 }
             }
         }
@@ -1324,5 +1516,281 @@ mod tests {
             let _ = send.write_all(&wire).await;
             let _ = host_task.await;
         });
+    }
+
+    #[test]
+    fn linux_host_quic_audio_and_input_e2e_roundtrip() {
+        use reach_input::gamepad::{buttons, MockGamepadBackend, RumbleFeedback};
+        use reach_media::audio::{AudioOpusDecoder, AudioOpusEncoder, CHANNELS, FRAME_SAMPLES};
+        use reach_proto::datagram::{AudioHeader, DatagramKind};
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+
+        rt.block_on(async {
+            let host_ep = Endpoint::builder(presets::N0)
+                .relay_mode(RelayMode::Disabled)
+                .alpns(vec![reach_proto::ALPN.to_vec()])
+                .transport_config(transport_config())
+                .bind()
+                .await
+                .expect("bind host endpoint");
+
+            let client_ep = Endpoint::builder(presets::N0)
+                .relay_mode(RelayMode::Disabled)
+                .alpns(vec![reach_proto::ALPN.to_vec()])
+                .transport_config(transport_config())
+                .bind()
+                .await
+                .expect("bind client endpoint");
+
+            let host_addr = host_ep.addr();
+            let mock_gp = Arc::new(MockGamepadBackend::new());
+            let mock_gp_host = Arc::clone(&mock_gp);
+
+            let host_task = tokio::spawn(async move {
+                let inc = host_ep.accept().await.expect("incoming");
+                let conn = inc.accept().unwrap().await.expect("accept conn");
+                let (mut send, mut recv, mut dec, first) = classify_first_msg(&conn).await.unwrap();
+                assert!(matches!(first, ClientMsg::Hello { .. }));
+
+                let (tx, mut rx) = mpsc::unbounded_channel::<HostMsg>();
+                let _ = tx.send(HostMsg::Welcome {
+                    version: reach_proto::PROTOCOL_VERSION,
+                    host_name: "linux-audio-input-test".into(),
+                });
+
+                let mut cursor = LinuxCursorTracker::new();
+                let mut cmsgs = Vec::new();
+                cursor.poll(MouseModePolicy::Auto, false, &mut cmsgs);
+                for m in cmsgs {
+                    let _ = tx.send(m);
+                }
+
+                let router = GamepadSessionRouter::new(
+                    Box::new(MockGamepadBackendWrapper(Arc::clone(&mock_gp_host))),
+                    Arc::new({
+                        let tx_r = tx.clone();
+                        move |fb| {
+                            let _ = tx_r.send(HostMsg::GamepadRumble {
+                                pad_id: fb.pad_id,
+                                large_motor: fb.large_motor,
+                                small_motor: fb.small_motor,
+                            });
+                        }
+                    }),
+                );
+
+                // Stream 4 Opus 5ms audio datagrams to client.
+                let mut aenc = AudioOpusEncoder::new(96_000).unwrap();
+                let mut pcm = vec![0.15f32; FRAME_SAMPLES * CHANNELS];
+                for s in 0..pcm.len() {
+                    pcm[s] = ((s as f32) * 0.03).sin() * 0.15;
+                }
+                let mut dgram = Vec::new();
+                for seq in 0..4u32 {
+                    aenc.push_and_encode(&pcm, |pkt| {
+                        dgram.clear();
+                        AudioHeader {
+                            seq,
+                            capture_ts_us: (seq as u64) * 5_000,
+                        }
+                        .encode(pkt, &mut dgram);
+                        let _ = conn.send_datagram(Bytes::copy_from_slice(&dgram));
+                    })
+                    .unwrap();
+                }
+
+                let mut saw_key = false;
+                let mut saw_gp_connect = false;
+                let mut saw_gp_report = false;
+                let deadline = Instant::now() + Duration::from_secs(4);
+                let mut ctrl_buf = [0u8; 2048];
+                while Instant::now() < deadline && (!saw_key || !saw_gp_connect || !saw_gp_report) {
+                    while let Ok(hm) = rx.try_recv() {
+                        let mut w = Vec::new();
+                        encode_frame(&hm, &mut w).unwrap();
+                        let _ = send.write_all(&w).await;
+                    }
+                    tokio::select! {
+                        Ok(d) = conn.read_datagram() => {
+                            if let Ok(DatagramKind::GamepadState) = datagram::kind_of(&d) {
+                                if let Ok(gs) = GamepadStateDatagram::decode(&d) {
+                                    let _ = router.submit_datagram(gs.pad_id, gs.seq, GamepadReport {
+                                        buttons: gs.buttons,
+                                        left_trigger: gs.left_trigger,
+                                        right_trigger: gs.right_trigger,
+                                        thumb_lx: gs.thumb_lx,
+                                        thumb_ly: gs.thumb_ly,
+                                        thumb_rx: gs.thumb_rx,
+                                        thumb_ry: gs.thumb_ry,
+                                    });
+                                    saw_gp_report = true;
+                                }
+                            }
+                        }
+                        Ok(Ok(Some(n))) = tokio::time::timeout(Duration::from_millis(50), recv.read(&mut ctrl_buf)) => {
+                            dec.push(&ctrl_buf[..n]);
+                            while let Ok(Some(cm)) = dec.next::<ClientMsg>() {
+                                match cm {
+                                    ClientMsg::Key { .. } => saw_key = true,
+                                    ClientMsg::GamepadConnect { pad_id, name } => {
+                                        let ok = router.connect(pad_id, &name).is_ok();
+                                        let _ = tx.send(HostMsg::GamepadStatus {
+                                            pad_id,
+                                            connected: ok,
+                                            backend: "MockGamepad".into(),
+                                        });
+                                        saw_gp_connect = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                    }
+                }
+
+                assert!(mock_gp_host.emit_rumble(RumbleFeedback {
+                    pad_id: 0,
+                    large_motor: 180,
+                    small_motor: 90,
+                }));
+                while let Ok(hm) = rx.try_recv() {
+                    let mut w = Vec::new();
+                    encode_frame(&hm, &mut w).unwrap();
+                    let _ = send.write_all(&w).await;
+                }
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                assert!(saw_key && saw_gp_connect && saw_gp_report);
+            });
+
+            let conn = client_ep.connect(host_addr, reach_proto::ALPN).await.unwrap();
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            let mut wire = Vec::new();
+            encode_frame(
+                &ClientMsg::Hello {
+                    version: reach_proto::PROTOCOL_VERSION,
+                    caps: ClientCaps {
+                        codecs: vec![Codec::H264],
+                        max_width: 1280,
+                        max_height: 720,
+                        cursor_forwarding: true,
+                        relative_mouse: true,
+                    },
+                    display: DisplayRequest {
+                        width: 1280,
+                        height: 720,
+                        scale_permille: 1000,
+                        refresh_mhz: 60_000,
+                    },
+                },
+                &mut wire,
+            )
+            .unwrap();
+            encode_frame(&ClientMsg::Key { usage: 0x1A, down: true }, &mut wire).unwrap();
+            encode_frame(
+                &ClientMsg::GamepadConnect {
+                    pad_id: 0,
+                    name: "TestPad".into(),
+                },
+                &mut wire,
+            )
+            .unwrap();
+            send.write_all(&wire).await.unwrap();
+
+            let mut gp_bytes = Vec::new();
+            GamepadStateDatagram {
+                pad_id: 0,
+                seq: 1,
+                buttons: buttons::A | buttons::START,
+                left_trigger: 128,
+                right_trigger: 255,
+                thumb_lx: 12000,
+                thumb_ly: -8000,
+                thumb_rx: 0,
+                thumb_ry: 0,
+            }
+            .encode(&mut gp_bytes);
+            let _ = conn.send_datagram(Bytes::from(gp_bytes));
+
+            let mut adec = AudioOpusDecoder::new().unwrap();
+            let mut decoded_pcm = Vec::new();
+            let mut ctrl_dec = FrameDecoder::new();
+            let mut ctrl_buf = [0u8; 4096];
+            let mut got_cursor = false;
+            let mut got_rumble = false;
+            let mut audio_frames = 0usize;
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < deadline && (!got_cursor || !got_rumble || audio_frames < 2) {
+                tokio::select! {
+                    Ok(d) = conn.read_datagram() => {
+                        if let Ok(DatagramKind::Audio) = datagram::kind_of(&d) {
+                            if let Ok((hdr, opus)) = AudioHeader::decode(&d) {
+                                decoded_pcm.clear();
+                                if let Ok(n) = adec.decode_packet(hdr.seq, opus, &mut decoded_pcm) {
+                                    if n == FRAME_SAMPLES {
+                                        audio_frames += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(Ok(Some(n))) = tokio::time::timeout(Duration::from_millis(50), recv.read(&mut ctrl_buf)) => {
+                        ctrl_dec.push(&ctrl_buf[..n]);
+                        while let Ok(Some(hm)) = ctrl_dec.next::<HostMsg>() {
+                            match hm {
+                                HostMsg::CursorShape { .. } => got_cursor = true,
+                                HostMsg::GamepadRumble { large_motor: 180, small_motor: 90, .. } => got_rumble = true,
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
+            }
+
+            assert!(audio_frames >= 2, "expected >=2 Opus audio frames, got {audio_frames}");
+            assert!(got_cursor, "expected CursorShape forwarding");
+            assert!(got_rumble, "expected GamepadRumble feedback");
+            let reports = mock_gp.reports_for(0);
+            assert!(!reports.is_empty());
+            assert_eq!(reports[0].right_trigger, 255);
+            let _ = host_task.await;
+        });
+    }
+
+    struct MockGamepadBackendWrapper(Arc<reach_input::gamepad::MockGamepadBackend>);
+
+    impl reach_input::gamepad::VirtualGamepadBackend for MockGamepadBackendWrapper {
+        fn backend_name(&self) -> &str {
+            self.0.backend_name()
+        }
+        fn is_available(&self) -> bool {
+            self.0.is_available()
+        }
+        fn connect_pad(
+            &self,
+            pad_id: u8,
+            name: &str,
+            on_rumble: reach_input::gamepad::RumbleCallback,
+        ) -> Result<(), String> {
+            self.0.connect_pad(pad_id, name, on_rumble)
+        }
+        fn disconnect_pad(&self, pad_id: u8) {
+            self.0.disconnect_pad(pad_id);
+        }
+        fn submit_report(
+            &self,
+            pad_id: u8,
+            report: reach_input::gamepad::GamepadReport,
+        ) -> Result<(), String> {
+            self.0.submit_report(pad_id, report)
+        }
+        fn disconnect_all(&self) {
+            self.0.disconnect_all();
+        }
     }
 }

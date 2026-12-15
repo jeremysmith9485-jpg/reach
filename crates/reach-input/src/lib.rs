@@ -133,6 +133,11 @@ pub fn evdev_to_hid(evdev_code: u32) -> Option<u16> {
     KEY_MAP.iter().find(|&&(ev, _, _, _)| ev == evdev_code).map(|&(_, hid, _, _)| hid)
 }
 
+/// Convert a USB HID Keyboard/Keypad Page (0x07) usage back to a Linux `evdev` keycode.
+pub fn hid_to_evdev(hid_usage: u16) -> Option<u32> {
+    KEY_MAP.iter().find(|&&(_, hid, _, _)| hid == hid_usage).map(|&(ev, _, _, _)| ev)
+}
+
 /// Convert a USB HID usage (0x07) to Windows PS/2 Set 1 `(scancode, is_extended)`.
 pub fn hid_to_win_scancode(hid_usage: u16) -> Option<(u16, bool)> {
     KEY_MAP.iter().find(|&&(_, hid, _, _)| hid == hid_usage).map(|&(_, _, sc, ext)| (sc, ext))
@@ -209,5 +214,17 @@ mod tests {
                 assert_ne!(hid1, hid2, "duplicate hid 0x{hid1:02X}");
             }
         }
+    }
+
+    #[test]
+    fn hid_to_evdev_roundtrips_all_entries() {
+        for &(ev, hid, _, _) in KEY_MAP {
+            assert_eq!(
+                hid_to_evdev(hid),
+                Some(ev),
+                "hid_to_evdev roundtrip failed for hid=0x{hid:02X}"
+            );
+        }
+        assert_eq!(hid_to_evdev(0xFFFF), None);
     }
 }

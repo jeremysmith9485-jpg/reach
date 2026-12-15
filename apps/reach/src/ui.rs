@@ -450,6 +450,12 @@ impl ReachApp {
                 if !snap.host_stats_line.is_empty() {
                     ui.monospace(&snap.host_stats_line);
                 }
+                if !snap.host_audio_stats.is_empty() {
+                    ui.weak(format!("Audio: {}", snap.host_audio_stats));
+                }
+                if snap.host_gamepad_count > 0 {
+                    ui.weak(format!("Virtual Gamepads Active: {}", snap.host_gamepad_count));
+                }
 
                 if let Some(ticket) = &snap.host_ticket {
                     ui.horizontal_wrapped(|ui| {
@@ -539,6 +545,8 @@ impl ReachApp {
                     ui.add(egui::Slider::new(&mut s.bitrate_mbps, 5..=80).text("Max Bitrate (Mbps)"));
                     ui.horizontal_wrapped(|ui| {
                         ui.checkbox(&mut s.adaptive_bitrate, "Adaptive Bitrate & FEC");
+                        ui.checkbox(&mut s.enable_audio, "Stream Desktop Audio (PipeWire Monitor)");
+                        ui.checkbox(&mut s.enable_gamepads, "Virtual Gamepads (uinput)");
                         ui.checkbox(&mut s.live_resize_virtual, "Live Client-Driven Resize");
                         ui.checkbox(&mut s.freeze_on_fullscreen, "Freeze Resize in Fullscreen");
                     });

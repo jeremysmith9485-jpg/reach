@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use reach_media::audio::{
-    AudioJitterBuffer, AudioOpusDecoder, MicOpusEncoder, CHANNELS, FRAME_SAMPLES,
-    MIC_BITRATE_BPS, MIC_CHANNELS, MIC_FRAME_SAMPLES, MIC_SAMPLE_RATE, SAMPLE_RATE,
+    peak_dbfs, AudioJitterBuffer, AudioOpusDecoder, AudioOpusEncoder, MicOpusEncoder, CHANNELS,
+    FRAME_SAMPLES, MIC_BITRATE_BPS, MIC_CHANNELS, MIC_FRAME_SAMPLES, MIC_SAMPLE_RATE, SAMPLE_RATE,
 };
-use reach_proto::datagram::MicAudioHeader;
+use reach_proto::datagram::{AudioHeader, MicAudioHeader};
 
 #[repr(C)]
 struct ReachPwStream {
@@ -35,6 +35,15 @@ unsafe extern "C" {
         err_len: usize,
     ) -> *mut ReachPwStream;
     fn reach_pw_capture_open(
+        sample_rate: u32,
+        channels: u32,
+        quantum_frames: u32,
+        cb: PwCaptureCb,
+        user_data: *mut c_void,
+        err_buf: *mut c_char,
+        err_len: usize,
+    ) -> *mut ReachPwStream;
+    fn reach_pw_monitor_open(
         sample_rate: u32,
         channels: u32,
         quantum_frames: u32,
@@ -260,30 +269,70 @@ mod tests {
         out.push_opus(0, &[]);
         drop(out);
     }
+
+    #[test]
+    fn stereo_monitor_ring_and_opus_roundtrip() {
+        let ring = CapturePcmRing::<16_384>::new();
+        let mut pcm = Vec::with_capacity(FRAME_SAMPLES * CHANNELS);
+        for i in 0..FRAME_SAMPLES {
+            let s = ((i as f32) * 0.05).sin() * 0.2;
+            pcm.push(s);
+            pcm.push(-s);
+        }
+        ring.push(&pcm);
+
+        let mut drained = Vec::new();
+        ring.drain_into(&mut drained);
+        assert_eq!(drained.len(), FRAME_SAMPLES * CHANNELS);
+
+        let mut enc = AudioOpusEncoder::new(96_000).expect("AudioOpusEncoder::new");
+        let mut dec = AudioOpusDecoder::new().expect("AudioOpusDecoder::new");
+        let mut wire = Vec::new();
+        let mut decoded = Vec::new();
+
+        let n_pkts = enc
+            .push_and_encode(&drained, |opus| {
+                wire.clear();
+                AudioHeader {
+                    seq: 0,
+                    capture_ts_us: 1234,
+                }
+                .encode(opus, &mut wire);
+            })
+            .expect("push_and_encode");
+        assert_eq!(n_pkts, 1);
+
+        let (hdr, payload) = AudioHeader::decode(&wire).expect("AudioHeader::decode");
+        assert_eq!(hdr.seq, 0);
+        let frames = dec
+            .decode_packet(hdr.seq, payload, &mut decoded)
+            .expect("decode_packet");
+        assert_eq!(frames, FRAME_SAMPLES);
+        assert_eq!(decoded.len(), FRAME_SAMPLES * CHANNELS);
+    }
 }
 
-const MIC_RING_CAP: usize = 8_192;
-const MIC_RING_MASK: usize = MIC_RING_CAP - 1;
+type MicPcmRing = CapturePcmRing<8_192>;
+type StereoPcmRing = CapturePcmRing<16_384>;
 
-struct MicPcmRing {
-    buf: Box<[UnsafeCell<f32>; MIC_RING_CAP]>,
+struct CapturePcmRing<const CAP: usize> {
+    buf: Box<[UnsafeCell<f32>; CAP]>,
     read_pos: AtomicUsize,
     write_pos: AtomicUsize,
 }
 
-unsafe impl Send for MicPcmRing {}
-unsafe impl Sync for MicPcmRing {}
+unsafe impl<const CAP: usize> Send for CapturePcmRing<CAP> {}
+unsafe impl<const CAP: usize> Sync for CapturePcmRing<CAP> {}
 
-impl MicPcmRing {
+impl<const CAP: usize> CapturePcmRing<CAP> {
     fn new() -> Self {
-        let mut v = Vec::with_capacity(MIC_RING_CAP);
-        for _ in 0..MIC_RING_CAP {
+        let mut v = Vec::with_capacity(CAP);
+        for _ in 0..CAP {
             v.push(UnsafeCell::new(0.0f32));
         }
         let boxed = v.into_boxed_slice();
-        let buf: Box<[UnsafeCell<f32>; MIC_RING_CAP]> = unsafe {
-            Box::from_raw(Box::into_raw(boxed) as *mut [UnsafeCell<f32>; MIC_RING_CAP])
-        };
+        let buf: Box<[UnsafeCell<f32>; CAP]> =
+            unsafe { Box::from_raw(Box::into_raw(boxed) as *mut [UnsafeCell<f32>; CAP]) };
         Self {
             buf,
             read_pos: AtomicUsize::new(0),
@@ -295,14 +344,15 @@ impl MicPcmRing {
         if samples.is_empty() {
             return;
         }
+        let mask = CAP - 1;
         let mut w = self.write_pos.load(Ordering::Relaxed);
         let r = self.read_pos.load(Ordering::Acquire);
         let used = w.wrapping_sub(r);
-        let free = MIC_RING_CAP.saturating_sub(used + 1);
+        let free = CAP.saturating_sub(used + 1);
         let count = samples.len().min(free);
         for &s in &samples[..count] {
             unsafe {
-                *self.buf[w & MIC_RING_MASK].get() = s;
+                *self.buf[w & mask].get() = s;
             }
             w = w.wrapping_add(1);
         }
@@ -311,6 +361,7 @@ impl MicPcmRing {
 
     fn drain_into(&self, out: &mut Vec<f32>) {
         out.clear();
+        let mask = CAP - 1;
         let w = self.write_pos.load(Ordering::Acquire);
         let mut r = self.read_pos.load(Ordering::Relaxed);
         let avail = w.wrapping_sub(r);
@@ -319,7 +370,7 @@ impl MicPcmRing {
         }
         out.reserve(avail);
         for _ in 0..avail {
-            let s = unsafe { *self.buf[r & MIC_RING_MASK].get() };
+            let s = unsafe { *self.buf[r & mask].get() };
             out.push(s);
             r = r.wrapping_add(1);
         }
@@ -330,6 +381,151 @@ impl MicPcmRing {
         let w = self.write_pos.load(Ordering::Acquire);
         self.read_pos.store(w, Ordering::Release);
     }
+}
+
+unsafe extern "C" fn pw_monitor_cb(user_data: *mut c_void, input: *const f32, frames: u32) {
+    if user_data.is_null()
+        || input.is_null()
+        || frames == 0
+        || (input as usize) % std::mem::align_of::<f32>() != 0
+    {
+        return;
+    }
+    unsafe {
+        let ring = &*(user_data as *const StereoPcmRing);
+        let slice = std::slice::from_raw_parts(input, (frames as usize) * CHANNELS);
+        ring.push(slice);
+    }
+}
+
+struct ActiveMonitorStream {
+    stream: NonNull<ReachPwStream>,
+    ring_ptr: *const StereoPcmRing,
+}
+
+impl ActiveMonitorStream {
+    fn open(ring: &Arc<StereoPcmRing>) -> Result<Self, String> {
+        let mut err = [0i8; 256];
+        let ring_ptr = Arc::into_raw(Arc::clone(ring));
+        let raw = unsafe {
+            reach_pw_monitor_open(
+                SAMPLE_RATE,
+                CHANNELS as u32,
+                FRAME_SAMPLES as u32,
+                pw_monitor_cb,
+                ring_ptr as *mut c_void,
+                err.as_mut_ptr().cast::<c_char>(),
+                err.len(),
+            )
+        };
+        if let Some(stream) = NonNull::new(raw) {
+            Ok(Self { stream, ring_ptr })
+        } else {
+            unsafe { drop(Arc::from_raw(ring_ptr)) };
+            let msg = unsafe { CStr::from_ptr(err.as_ptr().cast::<c_char>()) }
+                .to_string_lossy()
+                .into_owned();
+            Err(msg)
+        }
+    }
+}
+
+impl Drop for ActiveMonitorStream {
+    fn drop(&mut self) {
+        unsafe {
+            reach_pw_stream_close(self.stream.as_ptr());
+            drop(Arc::from_raw(self.ring_ptr));
+        }
+    }
+}
+
+/// Spawn a Linux host PipeWire sink-monitor -> 5 ms stereo Opus QUIC audio sender.
+/// Degrades cleanly (updates `host_audio_stats` and exits) when PipeWire is unavailable.
+pub fn spawn_host_monitor_audio_thread(
+    conn: iroh::endpoint::Connection,
+    shared: crate::state::SharedHandle,
+    epoch: Instant,
+    sess_stop: Arc<AtomicBool>,
+    master_stop: Arc<AtomicBool>,
+    egui_ctx: Option<eframe::egui::Context>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("reach-linux-host-audio".into())
+        .spawn(move || {
+            let ring = Arc::new(StereoPcmRing::new());
+            let _stream = match ActiveMonitorStream::open(&ring) {
+                Ok(s) => s,
+                Err(e) => {
+                    let msg = format!("PipeWire monitor unavailable ({e})");
+                    tracing::warn!("{msg}");
+                    reach_log::set_section("Live Linux Host Audio", &msg);
+                    if let Ok(mut g) = shared.lock() {
+                        g.host_audio_stats = msg;
+                    }
+                    if let Some(c) = egui_ctx.as_ref() {
+                        c.request_repaint();
+                    }
+                    return;
+                }
+            };
+            let mut encoder = match AudioOpusEncoder::new(96_000) {
+                Ok(e) => e,
+                Err(e) => {
+                    tracing::warn!("AudioOpusEncoder init failed: {e:#}");
+                    return;
+                }
+            };
+
+            let mut pcm = Vec::with_capacity(FRAME_SAMPLES * CHANNELS * 8);
+            let mut dgram = Vec::with_capacity(512);
+            let mut seq = 0u32;
+            let mut pkts_1s = 0u64;
+            let mut bytes_1s = 0u64;
+            let mut peak = -120.0f32;
+            let mut last_rep = Instant::now();
+
+            tracing::info!("Linux PipeWire monitor loopback -> Opus 5ms 48kHz stereo active");
+
+            while !sess_stop.load(Ordering::Relaxed) && !master_stop.load(Ordering::Relaxed) {
+                ring.drain_into(&mut pcm);
+                if !pcm.is_empty() {
+                    peak = peak.max(peak_dbfs(&pcm));
+                    let _ = encoder.push_and_encode(&pcm, |opus_pkt| {
+                        dgram.clear();
+                        AudioHeader {
+                            seq,
+                            capture_ts_us: epoch.elapsed().as_micros() as u64,
+                        }
+                        .encode(opus_pkt, &mut dgram);
+                        let _ = conn.send_datagram(Bytes::copy_from_slice(&dgram));
+                        seq = seq.wrapping_add(1);
+                        pkts_1s += 1;
+                        bytes_1s += dgram.len() as u64;
+                    });
+                } else {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+
+                if last_rep.elapsed() >= Duration::from_secs(1) {
+                    let kbps = bytes_1s as f64 * 8.0 / 1e3 / last_rep.elapsed().as_secs_f64();
+                    let line = format!(
+                        "PipeWire Opus 5ms 48kHz stereo | {pkts_1s} pkt/s | {kbps:.0} kbps | peak {peak:.1} dBFS"
+                    );
+                    reach_log::set_section("Live Linux Host Audio", &line);
+                    if let Ok(mut g) = shared.lock() {
+                        g.host_audio_stats = line;
+                    }
+                    if let Some(c) = egui_ctx.as_ref() {
+                        c.request_repaint();
+                    }
+                    pkts_1s = 0;
+                    bytes_1s = 0;
+                    peak = -120.0;
+                    last_rep = Instant::now();
+                }
+            }
+        })
+        .expect("spawn reach-linux-host-audio")
 }
 
 unsafe extern "C" fn pw_capture_cb(user_data: *mut c_void, input: *const f32, frames: u32) {
