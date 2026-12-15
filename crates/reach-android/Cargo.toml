@@ -21,6 +21,7 @@ bindgen = ["uniffi/cli"]
 
 [dependencies]
 anyhow = "1"
+bytes = "1"
 iroh = "1.7"
 opus-pure = "0.2.6"
 reach-files = { path = "../reach-files" }

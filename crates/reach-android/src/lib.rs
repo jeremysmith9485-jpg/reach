@@ -7,6 +7,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 mod aaudio;
+mod host;
 mod input;
 mod sps_rewrite;
 
@@ -118,6 +119,49 @@ pub struct AndroidDisplayTarget {
     pub height: u32,
     pub scale_permille: u32,
     pub refresh_mhz: u32,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct AndroidHostSnapshot {
+    pub hosting: bool,
+    pub status_message: String,
+    pub ticket_code: String,
+    pub active_peer_id: String,
+    pub active_peer_name: String,
+    pub pairing_open: bool,
+    pub pairing_pin: String,
+    pub pairing_code: String,
+    pub pairing_expires_at_unix: u64,
+    pub qr_size: u32,
+    pub qr_modules: Vec<bool>,
+    pub path_badge: String,
+    pub path_label: String,
+    pub rtt_ms: f64,
+    pub stream_codec: String,
+    pub stream_width: u32,
+    pub stream_height: u32,
+    pub fps: u32,
+    pub mbps: f64,
+    pub target_bitrate_mbps: f64,
+    pub stats_line: String,
+    pub last_error: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct AndroidTrustedPeerInfo {
+    pub endpoint_id: String,
+    pub short_id: String,
+    pub name: String,
+    pub paired_at_unix: u64,
+    pub last_seen_unix: u64,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct HostEncoderControl {
+    pub has_client: bool,
+    pub negotiated_codec: String,
+    pub target_bitrate_bps: u64,
+    pub force_keyframe: bool,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -2310,6 +2354,87 @@ fn summarize_conn_path(conn: &iroh::endpoint::Connection) -> (String, String, f6
         }
         _ => ("UNKNOWN".into(), format!("Unknown ({rtt_ms:.1}ms)"), rtt_ms),
     }
+}
+
+#[uniffi::export]
+pub fn compute_android_host_encode_size(
+    phys_w: u32,
+    phys_h: u32,
+    max_long_edge: u32,
+) -> AndroidDisplayTarget {
+    let (width, height) = host::compute_host_encode_size(phys_w, phys_h, max_long_edge);
+    AndroidDisplayTarget {
+        width,
+        height,
+        scale_permille: 1000,
+        refresh_mhz: 60_000,
+    }
+}
+
+#[uniffi::export]
+pub fn start_android_host(
+    supported_codecs: Vec<String>,
+    initial_width: u32,
+    initial_height: u32,
+    max_bitrate_mbps: u32,
+) -> Result<AndroidHostSnapshot, ReachCoreError> {
+    host::start_host(supported_codecs, initial_width, initial_height, max_bitrate_mbps)
+}
+
+#[uniffi::export]
+pub fn stop_android_host() {
+    host::stop_host();
+}
+
+#[uniffi::export]
+pub fn get_android_host_snapshot() -> AndroidHostSnapshot {
+    host::get_snapshot()
+}
+
+#[uniffi::export]
+pub fn start_android_host_pairing() -> Result<AndroidHostSnapshot, ReachCoreError> {
+    host::start_pairing()
+}
+
+#[uniffi::export]
+pub fn cancel_android_host_pairing() {
+    host::cancel_pairing();
+}
+
+#[uniffi::export]
+pub fn list_android_trusted_peers() -> Vec<AndroidTrustedPeerInfo> {
+    host::list_trusted_peers()
+}
+
+#[uniffi::export]
+pub fn revoke_android_trusted_peer(
+    endpoint_id: String,
+) -> Result<Vec<AndroidTrustedPeerInfo>, ReachCoreError> {
+    host::revoke_trusted_peer(endpoint_id)
+}
+
+#[uniffi::export]
+pub fn update_android_host_stream_geometry(
+    codec: String,
+    width: u32,
+    height: u32,
+    refresh_mhz: u32,
+) {
+    host::update_stream_geometry(codec, width, height, refresh_mhz);
+}
+
+#[uniffi::export]
+pub fn poll_android_host_encoder_control() -> HostEncoderControl {
+    host::poll_encoder_control()
+}
+
+#[uniffi::export]
+pub fn submit_android_host_video_frame(
+    data: Vec<u8>,
+    capture_ts_us: u64,
+    is_keyframe: bool,
+) -> bool {
+    host::submit_video_frame(data, capture_ts_us, is_keyframe)
 }
 
 #[cfg(test)]

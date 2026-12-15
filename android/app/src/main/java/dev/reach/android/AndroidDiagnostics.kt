@@ -20,15 +20,22 @@ data class AndroidDeviceProbe(
     val displaySummary: String,
     val gamepadSummary: String,
     val decoders: List<DecoderProbeEntry>,
+    val encoders: List<DecoderProbeEntry>,
 ) {
     fun formatDiagnosticSection(): String = buildString {
         appendLine("Device: $deviceTitle")
         appendLine("Android: $osSummary | ABIs: ${Build.SUPPORTED_ABIS.joinToString()}")
         appendLine("Display: $displaySummary")
         appendLine(gamepadSummary)
+        appendLine("Decoders:")
         decoders.forEach { d ->
             val hw = if (d.decoders.isEmpty()) "none (SW only)" else d.decoders.joinToString(", ")
-            appendLine("${d.mimeLabel}: $hw | low_latency=${d.lowLatencySupported} | ${d.maxSummary}")
+            appendLine("  ${d.mimeLabel}: $hw | low_latency=${d.lowLatencySupported} | ${d.maxSummary}")
+        }
+        appendLine("Encoders:")
+        encoders.forEach { e ->
+            val hw = if (e.decoders.isEmpty()) "none (SW only)" else e.decoders.joinToString(", ")
+            appendLine("  ${e.mimeLabel}: $hw | low_latency=${e.lowLatencySupported} | ${e.maxSummary}")
         }
     }
 }
@@ -51,14 +58,16 @@ object AndroidDiagnostics {
             "HEVC (video/hevc)" to "video/hevc",
             "H.264 (video/avc)" to "video/avc",
         )
-        val entries = targets.map { (label, mime) -> probeMime(codecs, label, mime) }
+        val decEntries = targets.map { (label, mime) -> probeMime(codecs, label, mime, wantEncoder = false) }
+        val encEntries = targets.map { (label, mime) -> probeMime(codecs, label, mime, wantEncoder = true) }
 
         return AndroidDeviceProbe(
             deviceTitle = deviceTitle,
             osSummary = osSummary,
             displaySummary = displaySummary,
             gamepadSummary = gamepadSummary,
-            decoders = entries,
+            decoders = decEntries,
+            encoders = encEntries,
         )
     }
 
@@ -83,6 +92,7 @@ object AndroidDiagnostics {
         codecs: Array<MediaCodecInfo>,
         label: String,
         mime: String,
+        wantEncoder: Boolean,
     ): DecoderProbeEntry {
         val hwDecoders = mutableListOf<String>()
         var lowLatency = false
@@ -90,7 +100,7 @@ object AndroidDiagnostics {
         var bestDesc = "n/a"
 
         for (info in codecs) {
-            if (info.isEncoder) continue
+            if (info.isEncoder != wantEncoder) continue
             if (!info.supportedTypes.any { it.equals(mime, ignoreCase = true) }) continue
             if (info.isSoftwareOnly) continue
 

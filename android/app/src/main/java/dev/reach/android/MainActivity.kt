@@ -23,6 +23,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Button
@@ -155,6 +156,7 @@ class MainActivity : ComponentActivity() {
 
 private enum class LauncherTab {
     Hosts,
+    Host,
     Settings,
     Diagnostics,
 }
@@ -384,6 +386,12 @@ fun ReachAndroidApp(
                     label = { Text("Hosts") },
                 )
                 NavigationBarItem(
+                    selected = selectedTab == LauncherTab.Host,
+                    onClick = { selectedTab = LauncherTab.Host },
+                    icon = { Icon(Icons.Default.Cast, contentDescription = "Host") },
+                    label = { Text("Host") },
+                )
+                NavigationBarItem(
                     selected = selectedTab == LauncherTab.Settings,
                     onClick = { selectedTab = LauncherTab.Settings },
                     icon = { Icon(Icons.Default.Settings, contentDescription = "Settings") },
@@ -464,6 +472,10 @@ fun ReachAndroidApp(
                             refreshStateFromRust()
                         }
                     },
+                )
+
+                LauncherTab.Host -> HostTab(
+                    onStatusMessage = { msg -> statusBanner = msg },
                 )
 
                 LauncherTab.Settings -> SettingsTab(
@@ -780,6 +792,23 @@ private fun DiagnosticsTab(
                         fontFamily = FontFamily.Monospace,
                         modifier = Modifier.padding(vertical = 2.dp),
                     )
+                }
+                if (deviceProbe.encoders.isNotEmpty()) {
+                    Text(
+                        "Hardware Encoders:",
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(top = 6.dp, bottom = 2.dp),
+                    )
+                    deviceProbe.encoders.forEach { enc ->
+                        val encList = if (enc.decoders.isEmpty()) "none (SW)" else enc.decoders.joinToString(", ")
+                        Text(
+                            "${enc.mimeLabel}: $encList\n  low_latency=${enc.lowLatencySupported} • ${enc.maxSummary}",
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.padding(vertical = 2.dp),
+                        )
+                    }
                 }
             }
         }
