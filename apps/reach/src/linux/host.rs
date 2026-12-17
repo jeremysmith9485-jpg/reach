@@ -1773,10 +1773,19 @@ mod tests {
             let mut decoded_ok = 0usize;
             let deadline = Instant::now() + Duration::from_secs(5);
             while Instant::now() < deadline && decoded_ok < 5 {
-                let Ok(Ok(d)) =
-                    tokio::time::timeout(Duration::from_millis(200), conn.read_datagram()).await
-                else {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
                     break;
+                }
+                let d = match tokio::time::timeout(
+                    rem.min(Duration::from_millis(500)),
+                    conn.read_datagram(),
+                )
+                .await
+                {
+                    Ok(Ok(d)) => d,
+                    Ok(Err(_)) => break,
+                    Err(_) => continue,
                 };
                 if let Some(cf) = reasm.push(&d) {
                     if let Some(bgra) = vid_dec.decode(&cf.data, cf.capture_ts_us).unwrap() {
