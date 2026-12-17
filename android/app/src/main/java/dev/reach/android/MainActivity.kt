@@ -1063,6 +1063,9 @@ private fun SettingsTab(
     var autoHideToolbar by remember {
         mutableStateOf(ReachThemePrefs.loadAutoHideToolbar(context))
     }
+    var cursorMode by remember {
+        mutableStateOf(ReachThemePrefs.loadCursorMode(context))
+    }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1106,6 +1109,31 @@ private fun SettingsTab(
             subtitle = "Defaults applied automatically when you launch a remote stream",
             icon = Icons.Rounded.TouchApp,
         ) {
+            Text("Trackpad Cursor Mode", style = MaterialTheme.typography.titleSmall)
+            Spacer(Modifier.height(6.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                TrackpadCursorMode.entries.forEach { mode ->
+                    FilterChip(
+                        selected = cursorMode == mode,
+                        onClick = {
+                            cursorMode = mode
+                            ReachThemePrefs.saveCursorMode(context, mode)
+                        },
+                        label = { Text(mode.label) },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    )
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+            Text(
+                cursorMode.subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(10.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,

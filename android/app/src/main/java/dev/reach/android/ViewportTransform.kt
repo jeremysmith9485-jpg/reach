@@ -56,6 +56,7 @@ object ViewportGeometry {
         streamW: Int,
         streamH: Int,
         transform: ViewportTransform,
+        allowOverscroll: Boolean = false,
     ): VideoRect {
         val vw = viewW.coerceAtLeast(1f)
         val vh = viewH.coerceAtLeast(1f)
@@ -79,10 +80,10 @@ object ViewportGeometry {
         val clampedZoom = transform.zoom.coerceIn(ViewportTransform.MIN_ZOOM, ViewportTransform.MAX_ZOOM)
         val scaledW = baseW * clampedZoom
         val scaledH = baseH * clampedZoom
-        val maxPanX = max(0f, (scaledW - vw) * 0.5f)
-        val maxPanY = max(0f, (scaledH - vh) * 0.5f)
-        val panX = if (clampedZoom <= 1.001f) 0f else transform.panX.coerceIn(-maxPanX, maxPanX)
-        val panY = if (clampedZoom <= 1.001f) 0f else transform.panY.coerceIn(-maxPanY, maxPanY)
+        val maxPanX = if (allowOverscroll) scaledW * 0.5f else max(0f, (scaledW - vw) * 0.5f)
+        val maxPanY = if (allowOverscroll) scaledH * 0.5f else max(0f, (scaledH - vh) * 0.5f)
+        val panX = if (!allowOverscroll && clampedZoom <= 1.001f) 0f else transform.panX.coerceIn(-maxPanX, maxPanX)
+        val panY = if (!allowOverscroll && clampedZoom <= 1.001f) 0f else transform.panY.coerceIn(-maxPanY, maxPanY)
         val left = vw * 0.5f + panX - scaledW * 0.5f
         val top = vh * 0.5f + panY - scaledH * 0.5f
 
@@ -106,13 +107,53 @@ object ViewportGeometry {
         viewH: Float,
         streamW: Int,
         streamH: Int,
+        allowOverscroll: Boolean = false,
     ): ViewportTransform {
         val z = current.zoom.coerceIn(ViewportTransform.MIN_ZOOM, ViewportTransform.MAX_ZOOM)
-        if (z <= 1.001f) {
+        if (!allowOverscroll && z <= 1.001f) {
             return ViewportTransform(ViewportTransform.MIN_ZOOM, 0f, 0f)
         }
-        val rect = computeVideoRect(viewW, viewH, streamW, streamH, current.copy(zoom = z))
+        val rect = computeVideoRect(viewW, viewH, streamW, streamH, current.copy(zoom = z), allowOverscroll)
         return ViewportTransform(z, rect.clampedPanX, rect.clampedPanY)
+    }
+
+    fun centerOnCursor(
+        zoom: Float,
+        viewW: Float,
+        viewH: Float,
+        streamW: Int,
+        streamH: Int,
+        cursorX: Float,
+        cursorY: Float,
+    ): ViewportTransform {
+        val clampedZoom = zoom.coerceIn(ViewportTransform.MIN_ZOOM, ViewportTransform.MAX_ZOOM)
+        val rect = computeVideoRect(
+            viewW = viewW,
+            viewH = viewH,
+            streamW = streamW,
+            streamH = streamH,
+            transform = ViewportTransform(clampedZoom, 0f, 0f),
+            allowOverscroll = true,
+        )
+        val panX = (0.5f - cursorX.coerceIn(0f, 1f)) * rect.width
+        val panY = (0.5f - cursorY.coerceIn(0f, 1f)) * rect.height
+        return ViewportTransform(clampedZoom, panX, panY)
+    }
+
+    fun normalizedToViewCoords(
+        nx: Float,
+        ny: Float,
+        viewW: Float,
+        viewH: Float,
+        streamW: Int,
+        streamH: Int,
+        transform: ViewportTransform,
+        allowOverscroll: Boolean = false,
+    ): Pair<Float, Float> {
+        val rect = computeVideoRect(viewW, viewH, streamW, streamH, transform, allowOverscroll)
+        val sx = rect.left + nx.coerceIn(0f, 1f) * rect.width
+        val sy = rect.top + ny.coerceIn(0f, 1f) * rect.height
+        return sx to sy
     }
 
     fun applyPinchAndPan(
@@ -126,11 +167,12 @@ object ViewportGeometry {
         newFocalX: Float,
         newFocalY: Float,
         scaleFactor: Float,
+        allowOverscroll: Boolean = false,
     ): ViewportTransform {
         val safeScale = scaleFactor.coerceIn(0.5f, 2.0f)
         val oldZoom = current.zoom.coerceIn(ViewportTransform.MIN_ZOOM, ViewportTransform.MAX_ZOOM)
         val newZoom = (oldZoom * safeScale).coerceIn(ViewportTransform.MIN_ZOOM, ViewportTransform.MAX_ZOOM)
-        if (newZoom <= 1.001f) {
+        if (!allowOverscroll && newZoom <= 1.001f) {
             return ViewportTransform(ViewportTransform.MIN_ZOOM, 0f, 0f)
         }
 
@@ -146,6 +188,7 @@ object ViewportGeometry {
             streamW = streamW,
             streamH = streamH,
             transform = ViewportTransform(newZoom, rawPanX, rawPanY),
+            allowOverscroll = allowOverscroll,
         )
         return ViewportTransform(newZoom, rect.clampedPanX, rect.clampedPanY)
     }
@@ -158,14 +201,16 @@ object ViewportGeometry {
         streamH: Int,
         dx: Float,
         dy: Float,
+        allowOverscroll: Boolean = false,
     ): ViewportTransform {
-        if (!current.isZoomed) return ViewportTransform()
+        if (!allowOverscroll && !current.isZoomed) return ViewportTransform()
         return clamp(
             current = current.copy(panX = current.panX + dx, panY = current.panY + dy),
             viewW = viewW,
             viewH = viewH,
             streamW = streamW,
             streamH = streamH,
+            allowOverscroll = allowOverscroll,
         )
     }
 
@@ -176,6 +221,7 @@ object ViewportGeometry {
         streamW: Int,
         streamH: Int,
         factor: Float,
+        allowOverscroll: Boolean = false,
     ): ViewportTransform {
         val cx = viewW * 0.5f
         val cy = viewH * 0.5f
@@ -190,6 +236,7 @@ object ViewportGeometry {
             newFocalX = cx,
             newFocalY = cy,
             scaleFactor = factor,
+            allowOverscroll = allowOverscroll,
         )
     }
 
@@ -229,9 +276,13 @@ object ViewportGeometry {
         return panBy(current, viewW, viewH, streamW, streamH, shiftX, shiftY)
     }
 
-    fun snapIfNearReset(current: ViewportTransform): ViewportTransform {
+    fun snapIfNearReset(current: ViewportTransform, allowOverscroll: Boolean = false): ViewportTransform {
         return if (current.zoom <= ViewportTransform.ZOOM_SNAP_RESET_THRESHOLD) {
-            ViewportTransform(ViewportTransform.MIN_ZOOM, 0f, 0f)
+            if (allowOverscroll) {
+                current.copy(zoom = ViewportTransform.MIN_ZOOM)
+            } else {
+                ViewportTransform(ViewportTransform.MIN_ZOOM, 0f, 0f)
+            }
         } else {
             current
         }
@@ -245,8 +296,9 @@ object ViewportGeometry {
         streamW: Int,
         streamH: Int,
         transform: ViewportTransform,
+        allowOverscroll: Boolean = false,
     ): Pair<Float, Float> {
-        val rect = computeVideoRect(viewW, viewH, streamW, streamH, transform)
+        val rect = computeVideoRect(viewW, viewH, streamW, streamH, transform, allowOverscroll)
         val nx = ((px - rect.left) / rect.width.coerceAtLeast(1f)).coerceIn(0f, 1f)
         val ny = ((py - rect.top) / rect.height.coerceAtLeast(1f)).coerceIn(0f, 1f)
         return nx to ny
@@ -276,6 +328,17 @@ class ViewportTransformController {
         private set
     var streamH: Int = 0
         private set
+    var allowOverscroll: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                if (viewW > 0 && viewH > 0) {
+                    transform = ViewportGeometry.clamp(transform, viewW.toFloat(), viewH.toFloat(), streamW, streamH, field)
+                    applyMatrixToTextureView()
+                }
+            }
+        }
+    var onTransformChanged: (() -> Unit)? = null
 
     private var textureView: TextureView? = null
     private val matrix = Matrix()
@@ -291,7 +354,7 @@ class ViewportTransformController {
         if (viewW == w && viewH == h) return
         viewW = w
         viewH = h
-        transform = ViewportGeometry.clamp(transform, w.toFloat(), h.toFloat(), streamW, streamH)
+        transform = ViewportGeometry.clamp(transform, w.toFloat(), h.toFloat(), streamW, streamH, allowOverscroll)
         applyMatrixToTextureView()
     }
 
@@ -300,14 +363,14 @@ class ViewportTransformController {
         streamW = w
         streamH = h
         if (viewW > 0 && viewH > 0) {
-            transform = ViewportGeometry.clamp(transform, viewW.toFloat(), viewH.toFloat(), streamW, streamH)
+            transform = ViewportGeometry.clamp(transform, viewW.toFloat(), viewH.toFloat(), streamW, streamH, allowOverscroll)
         }
         applyMatrixToTextureView()
     }
 
     fun applyTransform(next: ViewportTransform) {
         val clamped = if (viewW > 0 && viewH > 0) {
-            ViewportGeometry.clamp(next, viewW.toFloat(), viewH.toFloat(), streamW, streamH)
+            ViewportGeometry.clamp(next, viewW.toFloat(), viewH.toFloat(), streamW, streamH, allowOverscroll)
         } else {
             next
         }
@@ -319,10 +382,34 @@ class ViewportTransformController {
         applyTransform(ViewportTransform())
     }
 
+    fun resetKeepingCenter(cursorX: Float, cursorY: Float) {
+        val vw = viewW.toFloat().coerceAtLeast(1f)
+        val vh = viewH.toFloat().coerceAtLeast(1f)
+        if (allowOverscroll) {
+            applyTransform(ViewportGeometry.centerOnCursor(ViewportTransform.MIN_ZOOM, vw, vh, streamW, streamH, cursorX, cursorY))
+        } else {
+            applyTransform(ViewportTransform())
+        }
+    }
+
+    fun centerOnCursor(cursorX: Float, cursorY: Float) {
+        val vw = viewW.toFloat().coerceAtLeast(1f)
+        val vh = viewH.toFloat().coerceAtLeast(1f)
+        applyTransform(ViewportGeometry.centerOnCursor(transform.zoom, vw, vh, streamW, streamH, cursorX, cursorY))
+    }
+
+    fun zoomCenteredOnCursor(scaleFactor: Float, cursorX: Float, cursorY: Float) {
+        val safeScale = scaleFactor.coerceIn(0.5f, 2.0f)
+        val nextZoom = (transform.zoom * safeScale).coerceIn(ViewportTransform.MIN_ZOOM, ViewportTransform.MAX_ZOOM)
+        val vw = viewW.toFloat().coerceAtLeast(1f)
+        val vh = viewH.toFloat().coerceAtLeast(1f)
+        applyTransform(ViewportGeometry.centerOnCursor(nextZoom, vw, vh, streamW, streamH, cursorX, cursorY))
+    }
+
     fun zoomBy(factor: Float) {
         val vw = viewW.toFloat().coerceAtLeast(1f)
         val vh = viewH.toFloat().coerceAtLeast(1f)
-        applyTransform(ViewportGeometry.zoomAroundCenter(transform, vw, vh, streamW, streamH, factor))
+        applyTransform(ViewportGeometry.zoomAroundCenter(transform, vw, vh, streamW, streamH, factor, allowOverscroll))
     }
 
     fun applyPinch(
@@ -346,6 +433,7 @@ class ViewportTransformController {
                 newFocalX = newFocalX,
                 newFocalY = newFocalY,
                 scaleFactor = scaleFactor,
+                allowOverscroll = allowOverscroll,
             ),
         )
     }
@@ -353,7 +441,7 @@ class ViewportTransformController {
     fun panBy(dx: Float, dy: Float) {
         val vw = viewW.toFloat().coerceAtLeast(1f)
         val vh = viewH.toFloat().coerceAtLeast(1f)
-        applyTransform(ViewportGeometry.panBy(transform, vw, vh, streamW, streamH, dx, dy))
+        applyTransform(ViewportGeometry.panBy(transform, vw, vh, streamW, streamH, dx, dy, allowOverscroll))
     }
 
     fun ensureCursorVisible(cursorX: Float, cursorY: Float, marginPx: Float) {
@@ -374,8 +462,24 @@ class ViewportTransformController {
         }
     }
 
-    fun snapIfNearReset() {
-        val snapped = ViewportGeometry.snapIfNearReset(transform)
+    fun snapIfNearReset(centeredCursor: Pair<Float, Float>? = null) {
+        val snapped = if (allowOverscroll && centeredCursor != null &&
+            transform.zoom <= ViewportTransform.ZOOM_SNAP_RESET_THRESHOLD
+        ) {
+            val vw = viewW.toFloat().coerceAtLeast(1f)
+            val vh = viewH.toFloat().coerceAtLeast(1f)
+            ViewportGeometry.centerOnCursor(
+                zoom = ViewportTransform.MIN_ZOOM,
+                viewW = vw,
+                viewH = vh,
+                streamW = streamW,
+                streamH = streamH,
+                cursorX = centeredCursor.first,
+                cursorY = centeredCursor.second,
+            )
+        } else {
+            ViewportGeometry.snapIfNearReset(transform, allowOverscroll)
+        }
         if (snapped != transform) {
             applyTransform(snapped)
         }
@@ -386,9 +490,10 @@ class ViewportTransformController {
         val vw = (if (viewW > 0) viewW else tv.width).toFloat()
         val vh = (if (viewH > 0) viewH else tv.height).toFloat()
         if (vw <= 0f || vh <= 0f) return
-        val rect = ViewportGeometry.computeVideoRect(vw, vh, streamW, streamH, transform)
+        val rect = ViewportGeometry.computeVideoRect(vw, vh, streamW, streamH, transform, allowOverscroll)
         ViewportGeometry.applyToMatrix(rect, vw, vh, matrix)
         tv.setTransform(matrix)
         tv.invalidate()
+        onTransformChanged?.invoke()
     }
 }

@@ -1,6 +1,12 @@
 package dev.reach.android
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -21,6 +27,7 @@ import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.roundToInt
+import uniffi.reach_android.CursorUpdateEvent
 import uniffi.reach_android.sendAndroidKey
 import uniffi.reach_android.sendAsciiKeyTap
 import uniffi.reach_android.sendKeyHid
@@ -45,6 +52,26 @@ enum class TouchInputMode {
  */
 class ReachInputOverlayView(context: Context) : View(context) {
     var touchMode: TouchInputMode = TouchInputMode.TRACKPAD
+        set(value) {
+            if (field != value) {
+                field = value
+                syncViewportCursorMode()
+            }
+        }
+    var cursorMode: TrackpadCursorMode = TrackpadCursorMode.CENTERED_PAN
+        set(value) {
+            if (field != value) {
+                field = value
+                syncViewportCursorMode()
+            }
+        }
+    var sessionUsesCursorForwarding: Boolean = true
+        set(value) {
+            if (field != value) {
+                field = value
+                invalidate()
+            }
+        }
     var trackpadSensitivity: Float = 1.0f
     var naturalScroll: Boolean = true
     var hostMouseMode: String = "absolute"
@@ -52,6 +79,7 @@ class ReachInputOverlayView(context: Context) : View(context) {
             if (field != value) {
                 field = value
                 syncPointerCapture()
+                syncViewportCursorMode()
             }
         }
     var mousePolicy: String = "auto"
@@ -59,6 +87,7 @@ class ReachInputOverlayView(context: Context) : View(context) {
             if (field != value) {
                 field = value
                 syncPointerCapture()
+                syncViewportCursorMode()
             }
         }
     var streamWidth: Int = 0
@@ -77,13 +106,52 @@ class ReachInputOverlayView(context: Context) : View(context) {
         ZOOM_PAN,
     }
 
+    private data class CachedCursorBitmap(
+        val bitmap: Bitmap,
+        val width: Int,
+        val height: Int,
+        val hotspotX: Int,
+        val hotspotY: Int,
+    )
+
     private val touchSlopPx = ViewConfiguration.get(context).scaledTouchSlop.toFloat().coerceAtLeast(12f)
     private val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    // Trackpad virtual normalized cursor
+    // Trackpad virtual normalized cursor & sprite cache
     private var cursorX = 0.5f
     private var cursorY = 0.5f
+    private val cursorBitmaps = object : LinkedHashMap<ULong, CachedCursorBitmap>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<ULong, CachedCursorBitmap>?): Boolean {
+            if (size > 64) {
+                eldest?.value?.bitmap?.let { if (!it.isRecycled) it.recycle() }
+                return true
+            }
+            return false
+        }
+    }
+    private var activeCursorId: ULong? = null
+    private var hostCursorVisible: Boolean = true
+    private var clickPulseActive: Boolean = false
+    private val clickPulseClearRunnable = Runnable {
+        clickPulseActive = false
+        invalidate()
+    }
+    private val cursorBitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
+    private val cursorStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeJoin = Paint.Join.ROUND
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val cursorFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val cursorRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2f * density
+    }
+    private val fallbackArrowPath = Path()
+    private val cursorDstRect = RectF()
 
     // Shared gesture tracking
     private var activePointerId = MotionEvent.INVALID_POINTER_ID
@@ -138,9 +206,160 @@ class ReachInputOverlayView(context: Context) : View(context) {
     private var relAccumY = 0f
 
     init {
+        setWillNotDraw(false)
         isFocusable = true
         isFocusableInTouchMode = true
         isClickable = true
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        syncViewportCursorMode()
+    }
+
+    fun isCenteredPanActive(): Boolean =
+        touchMode == TouchInputMode.TRACKPAD &&
+            cursorMode == TrackpadCursorMode.CENTERED_PAN &&
+            !isRelativeTarget() &&
+            !hasPointerCapture()
+
+    fun syncViewportCursorMode() {
+        val centered = isCenteredPanActive()
+        transformController?.allowOverscroll = centered
+        if (centered) {
+            transformController?.centerOnCursor(cursorX, cursorY)
+        }
+        invalidate()
+    }
+
+    fun zoomAroundCurrentCursor(factor: Float) {
+        if (isCenteredPanActive()) {
+            transformController?.zoomCenteredOnCursor(factor, cursorX, cursorY)
+        } else {
+            transformController?.zoomBy(factor)
+        }
+        invalidate()
+    }
+
+    fun resetZoomKeepingCenter() {
+        transformController?.resetKeepingCenter(cursorX, cursorY)
+        invalidate()
+    }
+
+    fun applyCursorUpdates(updates: List<CursorUpdateEvent>) {
+        if (updates.isEmpty()) return
+        var dirty = false
+        for (ev in updates) {
+            when (ev.kind) {
+                "shape" -> {
+                    val w = ev.width.toInt()
+                    val h = ev.height.toInt()
+                    if (w > 0 && h > 0 && ev.rgba.size >= w * h * 4) {
+                        val pixels = IntArray(w * h)
+                        val bytes = ev.rgba
+                        for (i in 0 until w * h) {
+                            val o = i * 4
+                            val r = bytes[o].toInt() and 0xFF
+                            val g = bytes[o + 1].toInt() and 0xFF
+                            val b = bytes[o + 2].toInt() and 0xFF
+                            val a = bytes[o + 3].toInt() and 0xFF
+                            pixels[i] = (a shl 24) or (r shl 16) or (g shl 8) or b
+                        }
+                        val bmp = Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
+                        val old = cursorBitmaps.put(
+                            ev.cursorId,
+                            CachedCursorBitmap(
+                                bitmap = bmp,
+                                width = w,
+                                height = h,
+                                hotspotX = ev.hotspotX.toInt(),
+                                hotspotY = ev.hotspotY.toInt(),
+                            ),
+                        )
+                        if (old != null && !old.bitmap.isRecycled) {
+                            old.bitmap.recycle()
+                        }
+                        dirty = true
+                    }
+                }
+                "set" -> {
+                    hostCursorVisible = ev.visible
+                    activeCursorId = if (ev.visible) ev.cursorId else null
+                    dirty = true
+                }
+            }
+        }
+        if (dirty) {
+            invalidate()
+        }
+    }
+
+    private fun triggerClickPulse() {
+        mainHandler.removeCallbacks(clickPulseClearRunnable)
+        clickPulseActive = true
+        invalidate()
+        mainHandler.postDelayed(clickPulseClearRunnable, 130L)
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        if (width <= 0 || height <= 0 || streamWidth <= 0 || streamHeight <= 0) return
+        if (touchMode != TouchInputMode.TRACKPAD) return
+        if (cursorMode == TrackpadCursorMode.HOST_VIDEO && !sessionUsesCursorForwarding) return
+        if (isRelativeTarget() || hasPointerCapture() || !hostCursorVisible) return
+
+        val (sx, sy) = if (isCenteredPanActive()) {
+            (width * 0.5f) to (height * 0.5f)
+        } else {
+            ViewportGeometry.normalizedToViewCoords(
+                nx = cursorX,
+                ny = cursorY,
+                viewW = width.toFloat(),
+                viewH = height.toFloat(),
+                streamW = streamWidth,
+                streamH = streamHeight,
+                transform = transformController?.transform ?: ViewportTransform(),
+                allowOverscroll = false,
+            )
+        }
+
+        if (trackpadDragLocked) {
+            cursorRingPaint.color = Color.argb(215, 52, 211, 153)
+            cursorRingPaint.strokeWidth = 2.2f * density
+            canvas.drawCircle(sx, sy, 13f * density, cursorRingPaint)
+        } else if (clickPulseActive) {
+            cursorRingPaint.color = Color.argb(190, 96, 165, 250)
+            cursorRingPaint.strokeWidth = 2f * density
+            canvas.drawCircle(sx, sy, 11f * density, cursorRingPaint)
+        }
+
+        val cached = activeCursorId?.let { cursorBitmaps[it] }
+        if (cached != null && !cached.bitmap.isRecycled) {
+            val baseMax = max(cached.width, cached.height).coerceAtLeast(16).toFloat()
+            val scale = (density * 0.9f * (32f / baseMax)).coerceIn(0.85f, 2.4f)
+            val left = sx - cached.hotspotX * scale
+            val top = sy - cached.hotspotY * scale
+            cursorDstRect.set(left, top, left + cached.width * scale, top + cached.height * scale)
+            canvas.drawBitmap(cached.bitmap, null, cursorDstRect, cursorBitmapPaint)
+        } else {
+            // Crisp built-in vector arrow with exact hotspot at (sx, sy)
+            val s = density.coerceIn(1f, 3.5f) * 1.15f
+            fallbackArrowPath.reset()
+            fallbackArrowPath.moveTo(sx, sy)
+            fallbackArrowPath.lineTo(sx, sy + 18f * s)
+            fallbackArrowPath.lineTo(sx + 4.8f * s, sy + 13.8f * s)
+            fallbackArrowPath.lineTo(sx + 8.4f * s, sy + 20.8f * s)
+            fallbackArrowPath.lineTo(sx + 11.1f * s, sy + 19.4f * s)
+            fallbackArrowPath.lineTo(sx + 7.5f * s, sy + 12.6f * s)
+            fallbackArrowPath.lineTo(sx + 13.2f * s, sy + 12.4f * s)
+            fallbackArrowPath.close()
+
+            cursorStrokePaint.color = Color.argb(235, 10, 14, 22)
+            cursorStrokePaint.strokeWidth = 2.6f * s
+            canvas.drawPath(fallbackArrowPath, cursorStrokePaint)
+            cursorFillPaint.color = Color.WHITE
+            canvas.drawPath(fallbackArrowPath, cursorFillPaint)
+        }
     }
 
     override fun onCheckIsTextEditor(): Boolean = true
@@ -250,6 +469,7 @@ class ReachInputOverlayView(context: Context) : View(context) {
         relAccumY = 0f
         capturedButtonMask = 0
         onPointerCaptureChangedCallback(hasCapture)
+        syncViewportCursorMode()
     }
 
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
@@ -272,6 +492,7 @@ class ReachInputOverlayView(context: Context) : View(context) {
     }
 
     override fun onDetachedFromWindow() {
+        mainHandler.removeCallbacks(clickPulseClearRunnable)
         cancelDirectLongPress()
         sendReleaseAll()
         gamepadManager?.neutralizeAll()
@@ -279,6 +500,8 @@ class ReachInputOverlayView(context: Context) : View(context) {
         if (hasPointerCapture()) {
             releasePointerCapture()
         }
+        cursorBitmaps.values.forEach { if (!it.bitmap.isRecycled) it.bitmap.recycle() }
+        cursorBitmaps.clear()
         super.onDetachedFromWindow()
     }
 
@@ -468,13 +691,17 @@ class ReachInputOverlayView(context: Context) : View(context) {
         when (twoFingerMode) {
             TwoFingerMode.PINCH_ZOOM -> {
                 val scaleFactor = (curSpan / twoFingerPrevSpan.coerceAtLeast(1f)).coerceIn(0.75f, 1.35f)
-                transformController?.applyPinch(
-                    oldFocalX = twoFingerPrevFocalX,
-                    oldFocalY = twoFingerPrevFocalY,
-                    newFocalX = fx,
-                    newFocalY = fy,
-                    scaleFactor = scaleFactor,
-                )
+                if (isCenteredPanActive()) {
+                    transformController?.zoomCenteredOnCursor(scaleFactor, cursorX, cursorY)
+                } else {
+                    transformController?.applyPinch(
+                        oldFocalX = twoFingerPrevFocalX,
+                        oldFocalY = twoFingerPrevFocalY,
+                        newFocalX = fx,
+                        newFocalY = fy,
+                        scaleFactor = scaleFactor,
+                    )
+                }
                 twoFingerPrevSpan = curSpan
                 twoFingerPrevFocalX = fx
                 twoFingerPrevFocalY = fy
@@ -516,6 +743,7 @@ class ReachInputOverlayView(context: Context) : View(context) {
                 ) {
                     trackpadDragLocked = true
                     sendMouseButton(0u, true)
+                    invalidate()
                 }
                 return true
             }
@@ -561,7 +789,26 @@ class ReachInputOverlayView(context: Context) : View(context) {
                     if (transformController?.transform?.isZoomed == true) {
                         if (threeFingerPanning || twoFingerMaxFocalTravelPx >= 10f * density) {
                             threeFingerPanning = true
-                            transformController?.panBy(dxPx, dyPx)
+                            if (isCenteredPanActive()) {
+                                val tc = transformController
+                                if (tc != null && width > 0 && height > 0) {
+                                    val rect = ViewportGeometry.computeVideoRect(
+                                        width.toFloat(),
+                                        height.toFloat(),
+                                        streamWidth,
+                                        streamHeight,
+                                        tc.transform,
+                                        allowOverscroll = true,
+                                    )
+                                    cursorX = (cursorX - dxPx / rect.width.coerceAtLeast(1f)).coerceIn(0f, 1f)
+                                    cursorY = (cursorY - dyPx / rect.height.coerceAtLeast(1f)).coerceIn(0f, 1f)
+                                    sendMouseAbs(cursorX, cursorY)
+                                    tc.centerOnCursor(cursorX, cursorY)
+                                    invalidate()
+                                }
+                            } else {
+                                transformController?.panBy(dxPx, dyPx)
+                            }
                         }
                     }
                 }
@@ -569,7 +816,7 @@ class ReachInputOverlayView(context: Context) : View(context) {
             }
             MotionEvent.ACTION_POINTER_UP -> {
                 if (event.pointerCount == 2 && twoFingerMode == TwoFingerMode.PINCH_ZOOM) {
-                    transformController?.snapIfNearReset()
+                    transformController?.snapIfNearReset(if (isCenteredPanActive()) cursorX to cursorY else null)
                 }
                 if (event.pointerCount == 2 && maxPointerCount == 2) {
                     if (twoFingerMode == TwoFingerMode.UNDECIDED &&
@@ -579,12 +826,14 @@ class ReachInputOverlayView(context: Context) : View(context) {
                     ) {
                         sendMouseButton(1u, true)
                         sendMouseButton(1u, false)
+                        triggerClickPulse()
                         twoFingerStartMs = 0L // prevent double-firing on 2nd finger lift
                     }
                 } else if (event.pointerCount == 3 && maxPointerCount == 3) {
                     if (!threeFingerPanning && now - gestureStartMs <= 260L && twoFingerMaxFocalTravelPx <= 32f * density) {
                         sendMouseButton(2u, true)
                         sendMouseButton(2u, false)
+                        triggerClickPulse()
                         gestureStartMs = 0L
                     }
                 }
@@ -603,11 +852,12 @@ class ReachInputOverlayView(context: Context) : View(context) {
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 val isCancel = event.actionMasked == MotionEvent.ACTION_CANCEL
                 if (twoFingerMode == TwoFingerMode.PINCH_ZOOM) {
-                    transformController?.snapIfNearReset()
+                    transformController?.snapIfNearReset(if (isCenteredPanActive()) cursorX to cursorY else null)
                 }
                 if (trackpadDragLocked) {
                     trackpadDragLocked = false
                     sendMouseButton(0u, false)
+                    invalidate()
                 } else if (!isCancel &&
                     maxPointerCount == 1 &&
                     now - gestureStartMs <= 220L &&
@@ -615,6 +865,7 @@ class ReachInputOverlayView(context: Context) : View(context) {
                 ) {
                     sendMouseButton(0u, true)
                     sendMouseButton(0u, false)
+                    triggerClickPulse()
                     lastTapUpMs = now
                     lastTapX = event.x
                     lastTapY = event.y
@@ -649,8 +900,14 @@ class ReachInputOverlayView(context: Context) : View(context) {
         cursorX = (cursorX + (dxPx / density * gain) / (refW * zoom)).coerceIn(0f, 1f)
         cursorY = (cursorY + (dyPx / density * gain) / (refH * zoom)).coerceIn(0f, 1f)
         sendMouseAbs(cursorX, cursorY)
-        if (zoom > ViewportTransform.ZOOM_ACTIVE_EPSILON) {
-            transformController?.ensureCursorVisible(cursorX, cursorY, 44f * density)
+        if (isCenteredPanActive()) {
+            transformController?.centerOnCursor(cursorX, cursorY)
+            invalidate()
+        } else {
+            if (zoom > ViewportTransform.ZOOM_ACTIVE_EPSILON) {
+                transformController?.ensureCursorVisible(cursorX, cursorY, 44f * density)
+            }
+            invalidate()
         }
     }
 
@@ -834,6 +1091,7 @@ class ReachInputOverlayView(context: Context) : View(context) {
             streamW = streamWidth,
             streamH = streamHeight,
             transform = transformController?.transform ?: ViewportTransform(),
+            allowOverscroll = transformController?.allowOverscroll ?: false,
         )
     }
 }

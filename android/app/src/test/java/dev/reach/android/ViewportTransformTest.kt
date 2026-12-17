@@ -164,4 +164,54 @@ class ViewportTransformTest {
         assertEquals(1.25f, kept.zoom, 0.001f)
         assertTrue(kept.isZoomed)
     }
+
+    @Test
+    fun centeredPanOverscrollAllowsFullCornerReachAtOneX() {
+        val viewW = 1600f
+        val viewH = 900f
+        val streamW = 1600
+        val streamH = 900
+
+        // Cursor at top-left corner (0, 0) at 1.0x zoom must place (0, 0) at exact view center (800, 450).
+        val topLeftTf = ViewportGeometry.centerOnCursor(1f, viewW, viewH, streamW, streamH, 0f, 0f)
+        val (sx0, sy0) = ViewportGeometry.normalizedToViewCoords(
+            0f, 0f, viewW, viewH, streamW, streamH, topLeftTf, allowOverscroll = true,
+        )
+        assertEquals(viewW * 0.5f, sx0, 0.01f)
+        assertEquals(viewH * 0.5f, sy0, 0.01f)
+
+        // Cursor at bottom-right corner (1, 1) at 1.0x zoom must also sit at exact view center.
+        val botRightTf = ViewportGeometry.centerOnCursor(1f, viewW, viewH, streamW, streamH, 1f, 1f)
+        val (sx1, sy1) = ViewportGeometry.normalizedToViewCoords(
+            1f, 1f, viewW, viewH, streamW, streamH, botRightTf, allowOverscroll = true,
+        )
+        assertEquals(viewW * 0.5f, sx1, 0.01f)
+        assertEquals(viewH * 0.5f, sy1, 0.01f)
+    }
+
+    @Test
+    fun centeredPanZoomKeepsCursorPinnedToScreenCenter() {
+        val viewW = 1280f
+        val viewH = 800f
+        val streamW = 1920
+        val streamH = 1080
+        val cx = 0.23f
+        val cy = 0.81f
+
+        val zoomed = ViewportGeometry.centerOnCursor(2.4f, viewW, viewH, streamW, streamH, cx, cy)
+        val (sx, sy) = ViewportGeometry.normalizedToViewCoords(
+            cx, cy, viewW, viewH, streamW, streamH, zoomed, allowOverscroll = true,
+        )
+        assertEquals(viewW * 0.5f, sx, 0.01f)
+        assertEquals(viewH * 0.5f, sy, 0.01f)
+    }
+
+    @Test
+    fun disablingOverscrollClampsBackToStandardBounds() {
+        val overscrolled = ViewportTransform(zoom = 1f, panX = 500f, panY = -300f)
+        val clamped = ViewportGeometry.clamp(overscrolled, 1600f, 900f, 1600, 900, allowOverscroll = false)
+        assertEquals(1f, clamped.zoom, 0.001f)
+        assertEquals(0f, clamped.panX, 0.001f)
+        assertEquals(0f, clamped.panY, 0.001f)
+    }
 }

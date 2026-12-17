@@ -134,6 +134,7 @@ import uniffi.reach_android.getCaptureSources
 import uniffi.reach_android.getClipboardStatus
 import uniffi.reach_android.getFileTransfers
 import uniffi.reach_android.getSessionSnapshot
+import uniffi.reach_android.pollCursorUpdates
 import uniffi.reach_android.pullRemoteClipboardFiles
 import uniffi.reach_android.refreshCaptureSources
 import uniffi.reach_android.requestDisplayResize
@@ -246,6 +247,12 @@ fun SessionScreen(
     }
     var autoHideToolbar by remember {
         mutableStateOf(ReachThemePrefs.loadAutoHideToolbar(context))
+    }
+    var cursorMode by remember {
+        mutableStateOf(ReachThemePrefs.loadCursorMode(context))
+    }
+    val sessionCursorForwarding = remember(ticketCode) {
+        cursorMode != TrackpadCursorMode.HOST_VIDEO
     }
     var showControlsSheet by remember { mutableStateOf(false) }
     var showHud by remember { mutableStateOf(false) }
@@ -443,6 +450,7 @@ fun SessionScreen(
                         densityDpi = densityDpi.toUInt(),
                         refreshHz = refreshHz,
                         supportedCodecs = supportedCodecs,
+                        cursorForwarding = sessionCursorForwarding,
                     )
                 }
             }
@@ -509,6 +517,16 @@ fun SessionScreen(
             delay(16)
         }
         gamepadManager.cancelAllRumble()
+    }
+
+    LaunchedEffect(ticketCode, snapshot?.state, sessionCursorForwarding) {
+        while (isActive && snapshot?.state == "streaming" && sessionCursorForwarding) {
+            val updates = withContext(Dispatchers.IO) { pollCursorUpdates() }
+            if (updates.isNotEmpty()) {
+                inputViewRef?.applyCursorUpdates(updates)
+            }
+            delay(33)
+        }
     }
 
     // Auto-hide the floating toolbar 4s after launch/interaction while streaming cleanly.
@@ -708,7 +726,7 @@ fun SessionScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         OutlinedButton(
-                            onClick = { transformController.zoomBy(1f / 1.35f) },
+                            onClick = { inputViewRef?.zoomAroundCurrentCursor(1f / 1.35f) ?: transformController.zoomBy(1f / 1.35f) },
                             enabled = curZoom > 1.01f,
                             modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                         ) {
@@ -717,7 +735,7 @@ fun SessionScreen(
                             Text("Out")
                         }
                         OutlinedButton(
-                            onClick = { transformController.reset() },
+                            onClick = { inputViewRef?.resetZoomKeepingCenter() ?: transformController.reset() },
                             enabled = curZoom > 1.01f,
                             modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                         ) {
@@ -726,7 +744,7 @@ fun SessionScreen(
                             Text("1.0×")
                         }
                         Button(
-                            onClick = { transformController.zoomBy(1.35f) },
+                            onClick = { inputViewRef?.zoomAroundCurrentCursor(1.35f) ?: transformController.zoomBy(1.35f) },
                             enabled = curZoom < ViewportTransform.MAX_ZOOM - 0.05f,
                             modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                         ) {
@@ -736,13 +754,46 @@ fun SessionScreen(
                         }
                     }
                     Text(
-                        "Gestures: Pinch in/out to zoom • 2-finger drag scrolls (or pans in Touch mode) • 3-finger drag pans while zoomed in Trackpad.",
+                        if (cursorMode == TrackpadCursorMode.CENTERED_PAN) {
+                            "Centered Pan: Drag slides desktop smoothly under the centered cursor • Pinch zooms on cursor • 2-finger drag scrolls."
+                        } else {
+                            "Gestures: Pinch in/out to zoom • 2-finger drag scrolls (or pans in Touch mode) • 3-finger drag pans while zoomed."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
 
                 HorizontalDivider(color = ext.cardBorder)
+
+                Text("Trackpad Cursor Mode", style = MaterialTheme.typography.titleSmall)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    TrackpadCursorMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = cursorMode == mode,
+                            onClick = {
+                                cursorMode = mode
+                                ReachThemePrefs.saveCursorMode(context, mode)
+                            },
+                            label = { Text(mode.label) },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        )
+                    }
+                }
+                Text(
+                    text = if (!sessionCursorForwarding && cursorMode != TrackpadCursorMode.HOST_VIDEO) {
+                        "${cursorMode.subtitle} • Tip: Reconnect once to hide the cursor inside the host video stream."
+                    } else if (sessionCursorForwarding && cursorMode == TrackpadCursorMode.HOST_VIDEO) {
+                        "Keeping local cursor visible until reconnect so cursor stays visible; reconnect to use host video cursor."
+                    } else {
+                        cursorMode.subtitle
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
 
                 Text("Touch Input Mode", style = MaterialTheme.typography.titleSmall)
                 FlowRow(
@@ -974,19 +1025,27 @@ fun SessionScreen(
                     ReachInputOverlayView(ctx).also { v ->
                         inputViewRef = v
                         v.transformController = transformController
+                        transformController.onTransformChanged = { v.invalidate() }
                         v.gamepadManager = gamepadManager
+                        v.touchMode = touchMode
+                        v.cursorMode = cursorMode
+                        v.sessionUsesCursorForwarding = sessionCursorForwarding
                         v.trackpadSensitivity = trackpadSensitivity
                         v.naturalScroll = naturalScroll
                         v.onPointerCaptureChangedCallback = { cap -> pointerCaptured = cap }
                         v.hasLatchedModifiers = { latchedMods.values.any { it } }
                         v.onConsumeLatchedModifiers = { releaseLatchedModifiers() }
+                        v.syncViewportCursorMode()
                     }
                 },
                 update = { v ->
                     inputViewRef = v
                     v.transformController = transformController
+                    transformController.onTransformChanged = { v.invalidate() }
                     v.gamepadManager = gamepadManager
                     v.touchMode = touchMode
+                    v.cursorMode = cursorMode
+                    v.sessionUsesCursorForwarding = sessionCursorForwarding
                     v.trackpadSensitivity = trackpadSensitivity
                     v.naturalScroll = naturalScroll
                     v.hostMouseMode = snap?.hostMouseMode ?: "absolute"
@@ -997,6 +1056,7 @@ fun SessionScreen(
                     v.onPointerCaptureChangedCallback = { cap -> pointerCaptured = cap }
                     v.hasLatchedModifiers = { latchedMods.values.any { it } }
                     v.onConsumeLatchedModifiers = { releaseLatchedModifiers() }
+                    v.syncViewportCursorMode()
                 },
             )
 
@@ -1249,7 +1309,7 @@ fun SessionScreen(
                     .padding(12.dp),
             ) {
                 Surface(
-                    onClick = { transformController.reset() },
+                    onClick = { inputViewRef?.resetZoomKeepingCenter() ?: transformController.reset() },
                     shape = RoundedCornerShape(999.dp),
                     color = ext.glassSurface,
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)),

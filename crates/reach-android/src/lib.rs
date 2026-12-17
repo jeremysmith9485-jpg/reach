@@ -274,6 +274,18 @@ pub struct GamepadRumbleEvent {
     pub small_motor: u32,
 }
 
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct CursorUpdateEvent {
+    pub kind: String,
+    pub cursor_id: u64,
+    pub visible: bool,
+    pub width: u32,
+    pub height: u32,
+    pub hotspot_x: u32,
+    pub hotspot_y: u32,
+    pub rgba: Vec<u8>,
+}
+
 impl Default for SessionSnapshot {
     fn default() -> Self {
         Self {
@@ -523,6 +535,7 @@ struct ActiveSession {
     conn: Arc<Mutex<Option<iroh::endpoint::Connection>>>,
     input: Arc<Mutex<input::AndroidInputState>>,
     rumble_queue: Arc<Mutex<VecDeque<GamepadRumbleEvent>>>,
+    cursor_updates: Arc<Mutex<VecDeque<CursorUpdateEvent>>>,
     connected_pads: Arc<Mutex<[bool; 4]>>,
 }
 
@@ -1147,6 +1160,7 @@ pub fn start_session(
     density_dpi: u32,
     refresh_hz: f32,
     supported_codecs: Vec<String>,
+    cursor_forwarding: bool,
 ) -> Result<SessionSnapshot, ReachCoreError> {
     stop_session();
 
@@ -1215,6 +1229,7 @@ pub fn start_session(
     let conn_slot = Arc::new(Mutex::new(None));
     let input_state = Arc::new(Mutex::new(input::AndroidInputState::new()));
     let rumble_queue = Arc::new(Mutex::new(VecDeque::with_capacity(32)));
+    let cursor_updates = Arc::new(Mutex::new(VecDeque::with_capacity(32)));
     let connected_pads = Arc::new(Mutex::new([false; 4]));
     let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<ClientMsg>();
     let (mic_tx, mut mic_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
@@ -1246,6 +1261,7 @@ pub fn start_session(
             conn: conn_slot.clone(),
             input: input_state,
             rumble_queue: rumble_queue.clone(),
+            cursor_updates: cursor_updates.clone(),
             connected_pads,
         });
     }
@@ -1258,6 +1274,7 @@ pub fn start_session(
     let vq_bg = video_queue.clone();
     let am_bg = audio_muted.clone();
     let rq_bg = rumble_queue;
+    let cu_bg = cursor_updates;
     let conn_bg = conn_slot;
     rt.spawn(async move {
         if let Err(e) = run_android_session(
@@ -1267,6 +1284,7 @@ pub fn start_session(
             ticket,
             advertised_codecs,
             settings,
+            cursor_forwarding,
             init_display,
             snap_bg.clone(),
             cs_bg,
@@ -1280,6 +1298,7 @@ pub fn start_session(
             vq_bg,
             am_bg,
             rq_bg,
+            cu_bg,
             conn_bg,
         )
         .await
@@ -1305,6 +1324,7 @@ async fn run_android_session(
     ticket: ConnectionTicket,
     codecs: Vec<Codec>,
     settings: PerHostSettings,
+    cursor_forwarding: bool,
     init_display: DisplayRequest,
     snapshot: Arc<Mutex<SessionSnapshot>>,
     capture_sources: Arc<Mutex<CaptureSourcesSnapshot>>,
@@ -1322,6 +1342,7 @@ async fn run_android_session(
     video_queue: Arc<VideoFrameQueue>,
     audio_muted: Arc<AtomicBool>,
     rumble_queue: Arc<Mutex<VecDeque<GamepadRumbleEvent>>>,
+    cursor_updates: Arc<Mutex<VecDeque<CursorUpdateEvent>>>,
     conn_slot: Arc<Mutex<Option<iroh::endpoint::Connection>>>,
 ) -> anyhow::Result<()> {
     let ep = Endpoint::builder(presets::N0)
@@ -1352,7 +1373,7 @@ async fn run_android_session(
                 codecs,
                 max_width: 7680,
                 max_height: 4320,
-                cursor_forwarding: false,
+                cursor_forwarding,
                 relative_mouse: true,
             },
             display: init_display,
@@ -1709,6 +1730,47 @@ async fn run_android_session(
                                     if let Ok(mut g) = snapshot.lock() {
                                         g.mic_active = active;
                                         g.mic_status = if active { device_name } else { message };
+                                    }
+                                }
+                                HostMsg::CursorShape {
+                                    id,
+                                    width,
+                                    height,
+                                    hotspot_x,
+                                    hotspot_y,
+                                    rgba,
+                                } => {
+                                    if let Ok(mut cu) = cursor_updates.lock() {
+                                        if cu.len() >= 64 {
+                                            cu.pop_front();
+                                        }
+                                        cu.push_back(CursorUpdateEvent {
+                                            kind: "shape".into(),
+                                            cursor_id: id,
+                                            visible: true,
+                                            width: width as u32,
+                                            height: height as u32,
+                                            hotspot_x: hotspot_x as u32,
+                                            hotspot_y: hotspot_y as u32,
+                                            rgba,
+                                        });
+                                    }
+                                }
+                                HostMsg::CursorSet { id } => {
+                                    if let Ok(mut cu) = cursor_updates.lock() {
+                                        if cu.len() >= 64 {
+                                            cu.pop_front();
+                                        }
+                                        cu.push_back(CursorUpdateEvent {
+                                            kind: "set".into(),
+                                            cursor_id: id.unwrap_or(0),
+                                            visible: id.is_some(),
+                                            width: 0,
+                                            height: 0,
+                                            hotspot_x: 0,
+                                            hotspot_y: 0,
+                                            rgba: Vec::new(),
+                                        });
                                     }
                                 }
                                 _ => {}
@@ -2068,6 +2130,23 @@ pub fn take_gamepad_rumble() -> Option<GamepadRumbleEvent> {
     }?;
     let mut g = rq.lock().ok()?;
     g.pop_front()
+}
+
+#[uniffi::export]
+pub fn poll_cursor_updates() -> Vec<CursorUpdateEvent> {
+    let cu = {
+        let Ok(slot) = session_slot().lock() else {
+            return Vec::new();
+        };
+        slot.as_ref().map(|a| Arc::clone(&a.cursor_updates))
+    };
+    let Some(cu) = cu else {
+        return Vec::new();
+    };
+    let Ok(mut g) = cu.lock() else {
+        return Vec::new();
+    };
+    g.drain(..).collect()
 }
 
 #[uniffi::export]

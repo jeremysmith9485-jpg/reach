@@ -62,12 +62,24 @@ enum class ReachThemeMode(val id: String, val label: String) {
     }
 }
 
+enum class TrackpadCursorMode(val id: String, val label: String, val subtitle: String) {
+    CENTERED_PAN("centered_pan", "Centered Pan", "Cursor stays centered; desktop slides underneath with 0 ms lag"),
+    FREE_LOCAL("free_local", "Free Local", "Local virtual cursor glides over a steady desktop with 0 ms lag"),
+    HOST_VIDEO("host_video", "Host Video", "Show Windows cursor inside video stream (reconnect to apply)");
+
+    companion object {
+        fun fromId(id: String?): TrackpadCursorMode =
+            entries.firstOrNull { it.id == id } ?: CENTERED_PAN
+    }
+}
+
 object ReachThemePrefs {
     private const val PREF_NAME = "reach_ui_prefs"
     private const val KEY_THEME_MODE = "theme_mode"
     private const val KEY_TRACKPAD_SENSITIVITY = "trackpad_sensitivity"
     private const val KEY_NATURAL_SCROLL = "natural_scroll"
     private const val KEY_AUTO_HIDE_TOOLBAR = "auto_hide_toolbar"
+    private const val KEY_CURSOR_MODE = "trackpad_cursor_mode"
 
     fun loadThemeMode(context: Context): ReachThemeMode {
         val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -113,6 +125,19 @@ object ReachThemePrefs {
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_AUTO_HIDE_TOOLBAR, enabled)
+            .apply()
+    }
+
+    fun loadCursorMode(context: Context): TrackpadCursorMode {
+        val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_CURSOR_MODE, TrackpadCursorMode.CENTERED_PAN.id)
+        return TrackpadCursorMode.fromId(raw)
+    }
+
+    fun saveCursorMode(context: Context, mode: TrackpadCursorMode) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_CURSOR_MODE, mode.id)
             .apply()
     }
 }
