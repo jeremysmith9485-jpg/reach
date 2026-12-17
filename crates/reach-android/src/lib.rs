@@ -2428,6 +2428,7 @@ pub fn pull_remote_clipboard_files() -> Result<Vec<String>, ReachCoreError> {
     let rt = runtime()?;
     rt.block_on(async move {
         let mut names = Vec::with_capacity(offer.files.len());
+        let inbox_dir = file_mgr.inbox_dir();
         for entry in offer.files {
             let dest = file_mgr
                 .clipboard()
@@ -2436,7 +2437,7 @@ pub fn pull_remote_clipboard_files() -> Result<Vec<String>, ReachCoreError> {
                     offer.offer_id,
                     entry.id,
                     &entry.name,
-                    file_mgr.inbox_dir(),
+                    &inbox_dir,
                 )
                 .await
                 .map_err(|e| core_err(format!("{e:#}")))?;

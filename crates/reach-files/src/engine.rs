@@ -176,7 +176,7 @@ impl IncomingTransfer {
 
 /// Manages concurrent low-priority bidirectional QUIC file transfers and a sandboxed Inbox.
 pub struct FileTransferManager {
-    inbox_dir: PathBuf,
+    inbox_dir: Mutex<PathBuf>,
     allow_incoming: AtomicBool,
     next_id: AtomicU64,
     records: Mutex<HashMap<u64, TransferRecord>>,
@@ -189,7 +189,7 @@ pub struct FileTransferManager {
 impl std::fmt::Debug for FileTransferManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FileTransferManager")
-            .field("inbox_dir", &self.inbox_dir)
+            .field("inbox_dir", &self.inbox_dir())
             .field("allow_incoming", &self.allow_incoming.load(Ordering::Relaxed))
             .field("clipboard_enabled", &self.clipboard.is_enabled())
             .finish()
@@ -204,7 +204,7 @@ impl FileTransferManager {
             .unwrap_or(1)
             .max(1);
         Self {
-            inbox_dir,
+            inbox_dir: Mutex::new(inbox_dir),
             allow_incoming: AtomicBool::new(true),
             next_id: AtomicU64::new(seed << 16 | 1),
             records: Mutex::new(HashMap::new()),
@@ -220,7 +220,7 @@ impl FileTransferManager {
     }
 
     pub fn clip_cache_dir(&self) -> PathBuf {
-        self.inbox_dir.join(".clip_cache")
+        self.inbox_dir().join(".clip_cache")
     }
 
     /// Pop completed files transferred via `FileTransferPurpose::WindowDrop` for OS clipboard/drop staging.
@@ -228,8 +228,12 @@ impl FileTransferManager {
         self.pending_drop_paths.lock().unwrap().drain(..).collect()
     }
 
-    pub fn inbox_dir(&self) -> &Path {
-        &self.inbox_dir
+    pub fn inbox_dir(&self) -> PathBuf {
+        self.inbox_dir.lock().unwrap().clone()
+    }
+
+    pub fn set_inbox_dir(&self, dir: PathBuf) {
+        *self.inbox_dir.lock().unwrap() = dir;
     }
 
     pub fn allow_incoming(&self) -> bool {
@@ -452,7 +456,8 @@ impl FileTransferManager {
         let clean_name = sanitize_filename(&offer.file_name);
         let hex = blake3_hex(&offer.blake3_hash);
         let short_hash = hex[..12].to_string();
-        let partial_dir = self.inbox_dir.join(".partial");
+        let cur_inbox = self.inbox_dir();
+        let partial_dir = cur_inbox.join(".partial");
         let part_path = partial_dir.join(format!("{hex}.reachpart"));
         let meta_path = partial_dir.join(format!("{hex}.reachmeta.json"));
         let bm_bytes = bitmap_len(offer.total_chunks);
@@ -460,7 +465,7 @@ impl FileTransferManager {
 
         let setup_part_path = part_path.clone();
         let setup_meta_path = meta_path.clone();
-        let setup_inbox = self.inbox_dir.clone();
+        let setup_inbox = cur_inbox;
         let setup_partial = partial_dir.clone();
         let offer_clone = offer.clone();
         let clean_clone = clean_name.clone();
@@ -634,7 +639,7 @@ impl FileTransferManager {
                         let verify_meta = transfer.meta_path.clone();
                         let verify_file = Arc::clone(&transfer.part_file);
                         let expected_hash = transfer.blake3_hash;
-                        let inbox = self.inbox_dir.clone();
+                        let inbox = self.inbox_dir();
                         let cname = transfer.clean_name.clone();
 
                         let finalized = tokio::task::spawn_blocking(move || -> Result<PathBuf> {

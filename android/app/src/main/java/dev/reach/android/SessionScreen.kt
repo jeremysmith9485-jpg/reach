@@ -82,6 +82,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -90,6 +91,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -235,6 +237,16 @@ fun SessionScreen(
 
     val transformController = remember(ticketCode) { ViewportTransformController() }
     var toolbarExpanded by remember { mutableStateOf(true) }
+    var toolbarActivityEpoch by remember { mutableIntStateOf(0) }
+    var trackpadSensitivity by remember {
+        mutableFloatStateOf(ReachThemePrefs.loadTrackpadSensitivity(context))
+    }
+    var naturalScroll by remember {
+        mutableStateOf(ReachThemePrefs.loadNaturalScroll(context))
+    }
+    var autoHideToolbar by remember {
+        mutableStateOf(ReachThemePrefs.loadAutoHideToolbar(context))
+    }
     var showControlsSheet by remember { mutableStateOf(false) }
     var showHud by remember { mutableStateOf(false) }
     var audioMuted by remember { mutableStateOf(false) }
@@ -260,6 +272,9 @@ fun SessionScreen(
     var allowClipboardSync by remember { mutableStateOf(getAllowClipboardSync()) }
     var clipboardStatus by remember { mutableStateOf(getClipboardStatus()) }
     var suppressLocalClipUntilMs by remember { mutableLongStateOf(0L) }
+    var arrivalToastTransfer by remember { mutableStateOf<FileTransferInfo?>(null) }
+    val seenCompletedReceiveIds = remember(ticketCode) { mutableSetOf<ULong>() }
+    var firstTransferPollDone by remember(ticketCode) { mutableStateOf(false) }
 
     fun pushLocalClipboard(feedbackOnEmpty: Boolean) {
         scope.launch(Dispatchers.IO) {
@@ -457,6 +472,19 @@ fun SessionScreen(
                 }
             }
             fileTransfers = withContext(Dispatchers.IO) { getFileTransfers() }
+            val completedReceives = fileTransfers.filter {
+                it.status == "completed" && it.direction == "receive" && it.savedPath.isNotEmpty()
+            }
+            if (!firstTransferPollDone) {
+                firstTransferPollDone = true
+                completedReceives.forEach { seenCompletedReceiveIds.add(it.transferId) }
+            } else {
+                val fresh = completedReceives.firstOrNull { !seenCompletedReceiveIds.contains(it.transferId) }
+                if (fresh != null) {
+                    completedReceives.forEach { seenCompletedReceiveIds.add(it.transferId) }
+                    arrivalToastTransfer = fresh
+                }
+            }
             val clipEv = withContext(Dispatchers.IO) { takeIncomingClipboard() }
             if (clipEv != null && allowClipboardSync) {
                 suppressLocalClipUntilMs = System.currentTimeMillis() + 900L
@@ -481,6 +509,32 @@ fun SessionScreen(
             delay(16)
         }
         gamepadManager.cancelAllRumble()
+    }
+
+    // Auto-hide the floating toolbar 4s after launch/interaction while streaming cleanly.
+    LaunchedEffect(
+        toolbarExpanded,
+        toolbarActivityEpoch,
+        autoHideToolbar,
+        hasRenderedVideo,
+        showControlsSheet,
+        showFilesPanel,
+        showDisplayDialog,
+    ) {
+        if (autoHideToolbar && toolbarExpanded && hasRenderedVideo &&
+            !showControlsSheet && !showFilesPanel && !showDisplayDialog
+        ) {
+            delay(4000)
+            toolbarExpanded = false
+        }
+    }
+
+    // Auto-dismiss incoming file toast after 5 seconds.
+    LaunchedEffect(arrivalToastTransfer?.transferId) {
+        if (arrivalToastTransfer != null) {
+            delay(5000)
+            arrivalToastTransfer = null
+        }
     }
 
     val liveTarget = remember(viewportW, viewportH, densityDpi, refreshHz) {
@@ -736,10 +790,58 @@ fun SessionScreen(
                 HorizontalDivider(color = ext.cardBorder)
 
                 ReachToggleRow(
+                    title = "Quick Modifier Keys Bar",
+                    subtitle = "Show Ctrl, Alt, Win, F1-F12 & arrows below the screen",
+                    checked = showKeysBar,
+                    onCheckedChange = { showKeysBar = it },
+                )
+                ReachToggleRow(
                     title = "Performance Overlay (HUD)",
                     subtitle = "Show FPS, RTT, decoder latency & zoom level",
                     checked = showHud,
                     onCheckedChange = { showHud = it },
+                )
+                ReachToggleRow(
+                    title = "Auto-Hide Top Toolbar (4s)",
+                    subtitle = "Collapse the floating bar cleanly while streaming",
+                    checked = autoHideToolbar,
+                    onCheckedChange = { next ->
+                        autoHideToolbar = next
+                        ReachThemePrefs.saveAutoHideToolbar(context, next)
+                    },
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Trackpad Sensitivity", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "%.1f×".format(trackpadSensitivity),
+                            style = MaterialTheme.typography.labelLarge,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    Slider(
+                        value = trackpadSensitivity,
+                        onValueChange = { next ->
+                            trackpadSensitivity = next
+                            ReachThemePrefs.saveTrackpadSensitivity(context, next)
+                        },
+                        valueRange = 0.5f..2.5f,
+                        steps = 19,
+                    )
+                }
+                ReachToggleRow(
+                    title = "Natural Two-Finger Scroll",
+                    subtitle = "Scroll content in the direction your fingers move",
+                    checked = naturalScroll,
+                    onCheckedChange = { next ->
+                        naturalScroll = next
+                        ReachThemePrefs.saveNaturalScroll(context, next)
+                    },
                 )
                 ReachToggleRow(
                     title = "Mute Host Audio",
@@ -873,6 +975,8 @@ fun SessionScreen(
                         inputViewRef = v
                         v.transformController = transformController
                         v.gamepadManager = gamepadManager
+                        v.trackpadSensitivity = trackpadSensitivity
+                        v.naturalScroll = naturalScroll
                         v.onPointerCaptureChangedCallback = { cap -> pointerCaptured = cap }
                         v.hasLatchedModifiers = { latchedMods.values.any { it } }
                         v.onConsumeLatchedModifiers = { releaseLatchedModifiers() }
@@ -883,6 +987,8 @@ fun SessionScreen(
                     v.transformController = transformController
                     v.gamepadManager = gamepadManager
                     v.touchMode = touchMode
+                    v.trackpadSensitivity = trackpadSensitivity
+                    v.naturalScroll = naturalScroll
                     v.hostMouseMode = snap?.hostMouseMode ?: "absolute"
                     v.mousePolicy = mousePolicy
                     v.streamWidth = snap?.streamWidth?.toInt() ?: 0
@@ -959,6 +1065,7 @@ fun SessionScreen(
                                 tint = ext.onGlass,
                                 active = touchMode == TouchInputMode.DIRECT,
                                 onClick = {
+                                    toolbarActivityEpoch++
                                     touchMode = if (touchMode == TouchInputMode.TRACKPAD) TouchInputMode.DIRECT else TouchInputMode.TRACKPAD
                                 },
                             )
@@ -968,6 +1075,7 @@ fun SessionScreen(
                                 tint = ext.onGlass,
                                 active = imeOpen,
                                 onClick = {
+                                    toolbarActivityEpoch++
                                     if (imeOpen) {
                                         kbOpenedManually = false
                                         kbOpenedByAuto = false
@@ -980,70 +1088,23 @@ fun SessionScreen(
                                 },
                             )
                             SessionToolbarIcon(
-                                icon = Icons.Rounded.SpaceBar,
-                                contentDesc = if (showKeysBar) "Hide modifier keys bar" else "Show modifier keys bar",
-                                tint = ext.onGlass,
-                                active = showKeysBar,
-                                onClick = { showKeysBar = !showKeysBar },
-                            )
-                            SessionToolbarIcon(
                                 icon = Icons.Rounded.FolderOpen,
                                 contentDesc = if (activeTransferCount > 0) "File transfers ($activeTransferCount active)" else "File transfers and clipboard",
                                 tint = if (activeTransferCount > 0) ext.online else ext.onGlass,
                                 active = showFilesPanel,
-                                onClick = { showFilesPanel = !showFilesPanel },
-                            )
-                            SessionToolbarIcon(
-                                icon = if (audioMuted) Icons.Rounded.VolumeOff else Icons.Rounded.VolumeUp,
-                                contentDesc = if (audioMuted) "Unmute audio" else "Mute audio",
-                                tint = if (audioMuted) ext.warning else ext.onGlass,
-                                active = audioMuted,
                                 onClick = {
-                                    val next = !audioMuted
-                                    audioMuted = next
-                                    scope.launch(Dispatchers.IO) { setAudioMuted(next) }
-                                },
-                            )
-                            SessionToolbarIcon(
-                                icon = Icons.Rounded.Cast,
-                                contentDesc = "Select monitor or app window",
-                                tint = ext.onGlass,
-                                onClick = {
-                                    showDisplayDialog = true
-                                    scope.launch(Dispatchers.IO) {
-                                        refreshCaptureSources()
-                                        captureSources = getCaptureSources()
-                                    }
-                                },
-                            )
-                            SessionToolbarIcon(
-                                icon = if (micEnabled) Icons.Rounded.Mic else Icons.Rounded.MicOff,
-                                contentDesc = if (micEnabled) "Turn microphone off" else "Turn microphone on",
-                                tint = if (micEnabled) ext.online else ext.onGlassMuted,
-                                active = micEnabled,
-                                onClick = {
-                                    if (micEnabled) {
-                                        micEnabled = false
-                                        scope.launch(Dispatchers.IO) { setMicEnabled(false) }
-                                    } else {
-                                        val hasPerm = ContextCompat.checkSelfPermission(
-                                            context,
-                                            Manifest.permission.RECORD_AUDIO,
-                                        ) == PackageManager.PERMISSION_GRANTED
-                                        if (hasPerm) {
-                                            micEnabled = true
-                                            scope.launch(Dispatchers.IO) { setMicEnabled(true) }
-                                        } else {
-                                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                                        }
-                                    }
+                                    toolbarActivityEpoch++
+                                    showFilesPanel = !showFilesPanel
                                 },
                             )
                             SessionToolbarIcon(
                                 icon = Icons.Rounded.Tune,
-                                contentDesc = "Open session controls and zoom tools",
+                                contentDesc = "Open session controls, audio, mic, displays and trackpad settings",
                                 tint = ext.onGlass,
-                                onClick = { showControlsSheet = true },
+                                onClick = {
+                                    toolbarActivityEpoch++
+                                    showControlsSheet = true
+                                },
                             )
                             SessionToolbarIcon(
                                 icon = Icons.Rounded.CallEnd,
@@ -1101,6 +1162,79 @@ fun SessionScreen(
                             tint = ext.onGlass,
                             modifier = Modifier.size(18.dp),
                         )
+                    }
+                }
+            }
+
+            // Incoming File Toast overlay with Save to Downloads & Files shortcut
+            val arrived = arrivalToastTransfer
+            androidx.compose.animation.AnimatedVisibility(
+                visible = arrived != null && !showFilesPanel,
+                enter = fadeIn() + slideInVertically { it / 2 },
+                exit = fadeOut() + slideOutVertically { it / 2 },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+            ) {
+                if (arrived != null) {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = ext.glassSurface,
+                        border = BorderStroke(1.dp, ext.online),
+                        shadowElevation = 8.dp,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(
+                                Icons.Rounded.FolderOpen,
+                                contentDescription = null,
+                                tint = ext.online,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Column(modifier = Modifier.weight(1f, fill = false)) {
+                                Text(
+                                    "File received",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = ext.online,
+                                )
+                                Text(
+                                    arrived.fileName,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = ext.onGlass,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            TextButton(
+                                onClick = {
+                                    val savedPath = arrived.savedPath
+                                    val fileName = arrived.fileName
+                                    arrivalToastTransfer = null
+                                    scope.launch {
+                                        val res = withContext(Dispatchers.IO) {
+                                            LogExporter.saveFileToDownloads(context, File(savedPath), fileName)
+                                        }
+                                        res.onSuccess { onExportFeedback("Saved to $it") }
+                                            .onFailure { onExportFeedback("Save failed: ${it.message}") }
+                                    }
+                                },
+                            ) {
+                                Text("Save")
+                            }
+                            TextButton(
+                                onClick = {
+                                    arrivalToastTransfer = null
+                                    showFilesPanel = true
+                                },
+                            ) {
+                                Text("Files")
+                            }
+                        }
                     }
                 }
             }
@@ -1324,6 +1458,20 @@ fun SessionScreen(
                                 scope.launch(Dispatchers.IO) { setAllowIncomingFiles(allow) }
                             },
                         )
+
+                        Surface(
+                            color = ext.subtleSurface,
+                            border = BorderStroke(1.dp, ext.cardBorder),
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = "How file sharing works: Tap 'Send' (or share from any Android app to Reach) to push files straight into the PC's Inbox. Files sent from the PC appear below with 'Save to Downloads'.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(10.dp),
+                            )
+                        }
 
                         val clipSummary = clipboardStatus.lastSummary.ifEmpty { "Ready" }
                         val dirPrefix = when (clipboardStatus.lastDirection) {

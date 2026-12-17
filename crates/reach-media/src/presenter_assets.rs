@@ -267,10 +267,136 @@ impl Default for StatsOverlayData {
 }
 
 #[derive(Debug, Clone)]
+pub struct QuickMenuOverlayData {
+    pub host_name: String,
+    pub path_label: String,
+    pub is_direct: bool,
+    pub audio_muted: bool,
+    pub mic_enabled: bool,
+    pub low_latency_mode: bool,
+    pub mouse_mode_label: String,
+    pub stats_enabled: bool,
+    pub active_monitor_label: String,
+    pub inbox_label: String,
+    pub active_transfers: usize,
+}
+
+#[derive(Debug, Clone)]
 pub struct OverlaySurface {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+}
+
+fn render_card_lines(
+    lines: &[(&str, [u8; 4])],
+    accent: [u8; 4],
+    min_cols: usize,
+) -> OverlaySurface {
+    let max_chars = lines
+        .iter()
+        .map(|(s, _)| s.chars().count())
+        .max()
+        .unwrap_or(min_cols)
+        .max(min_cols);
+    let pad_x = 14u32;
+    let pad_y = 10u32;
+    let line_h = 16u32;
+    let width = (pad_x + max_chars as u32 * 8 + 14).clamp(300, 880);
+    let height = pad_y * 2 + (lines.len() as u32) * line_h;
+
+    let mut rgba = vec![0u8; (width * height * 4) as usize];
+    for y in 0..height {
+        for x in 0..width {
+            let idx = ((y * width + x) * 4) as usize;
+            let px = if x < 4 {
+                accent
+            } else if x == 0 || y == 0 || x + 1 == width || y + 1 == height {
+                [76, 94, 122, 238]
+            } else {
+                [12, 16, 24, 224]
+            };
+            rgba[idx..idx + 4].copy_from_slice(&px);
+        }
+    }
+
+    for (row_idx, (text, color)) in lines.iter().enumerate() {
+        let base_y = pad_y + (row_idx as u32) * line_h + 4;
+        draw_text(&mut rgba, width, height, pad_x, base_y, text, *color);
+    }
+
+    OverlaySurface { width, height, rgba }
+}
+
+/// Rasterize a sleek translucent quick-menu / shortcut overlay (`RGBA8`) triggered by `Ctrl+Alt+H`.
+pub fn render_quick_menu_overlay(d: &QuickMenuOverlayData) -> OverlaySurface {
+    let hdr = format!(
+        "REACH QUICK MENU  |  {} [{}]",
+        if d.host_name.is_empty() { "Remote" } else { &d.host_name },
+        d.path_label
+    );
+    let target_line = format!(
+        "Display: {}   |   Mode: {}",
+        if d.active_monitor_label.is_empty() {
+            "Primary / Virtual"
+        } else {
+            &d.active_monitor_label
+        },
+        if d.low_latency_mode { "Low-Latency" } else { "Smooth VSync" }
+    );
+    let inbox_line = if d.active_transfers > 0 {
+        format!("Inbox: {} ({} active)", d.inbox_label, d.active_transfers)
+    } else {
+        format!("Inbox: {} (drag files onto window or press F)", d.inbox_label)
+    };
+    let act_f = "[F] Send File...          [S] Stats HUD: ".to_string()
+        + if d.stats_enabled { "ON" } else { "OFF" };
+    let act_a = format!(
+        "[A] Audio: {:<14} [V] Mic: {}",
+        if d.audio_muted { "MUTED" } else { "ON" },
+        if d.mic_enabled { "ON" } else { "OFF" }
+    );
+    let act_m = format!(
+        "[M] Mouse: {:<14} [Z] Unlock Mouse & Input",
+        d.mouse_mode_label
+    );
+    let act_p = "[P] Toggle Smooth/LowLat  [N] Next Monitor   [R] Resize";
+    let footer = "[Ctrl+Alt+H / Esc] Close   |   Copy/Paste files: Ctrl+C / Ctrl+V";
+
+    let accent = if d.is_direct {
+        [52u8, 211, 153, 248]
+    } else if d.path_label == "RELAY" {
+        [251u8, 191, 36, 248]
+    } else {
+        [96u8, 165, 250, 248]
+    };
+
+    let lines = [
+        (hdr.as_str(), [125u8, 211, 252, 255]),
+        (target_line.as_str(), [226u8, 232, 240, 255]),
+        (inbox_line.as_str(), [167u8, 243, 208, 255]),
+        (act_f.as_str(), [248u8, 250, 252, 255]),
+        (act_a.as_str(), [248u8, 250, 252, 255]),
+        (act_m.as_str(), [248u8, 250, 252, 255]),
+        (act_p, [248u8, 250, 252, 255]),
+        (footer, [168u8, 183, 203, 245]),
+    ];
+    render_card_lines(&lines, accent, 64)
+}
+
+/// Rasterize a compact transient corner toast (`RGBA8`) for file arrivals & mode toggles.
+pub fn render_toast_overlay(title: &str, detail: &str, accent: [u8; 4]) -> OverlaySurface {
+    let header = format!("REACH  ·  {title}");
+    if detail.trim().is_empty() {
+        let lines = [(header.as_str(), [248u8, 250, 252, 255])];
+        render_card_lines(&lines, accent, 38)
+    } else {
+        let lines = [
+            (header.as_str(), [248u8, 250, 252, 255]),
+            (detail, [186u8, 204, 226, 255]),
+        ];
+        render_card_lines(&lines, accent, 42)
+    }
 }
 
 /// Rasterize a crisp translucent HUD overlay image (`RGBA8`) for the active stream.
@@ -290,26 +416,16 @@ pub fn render_stats_overlay(d: &StatsOverlayData) -> OverlaySurface {
         d.rtt_ms, d.fec_recovered, d.fec_lost, d.mouse_mode_label, frozen_tag
     );
     let line4 = format!("Audio: {}", d.audio_label);
-    let line5 = "Ctrl+Alt: S=overlay  P=low-lat/smooth  A=mute  Z=unlock  M=mouse  R=resize".to_string();
+    let line5 = "Ctrl+Alt+H quick menu | S=stats  F=send file  P=smooth  A=mute  Z=unlock".to_string();
 
     let lines = [
-        (&line1, [145u8, 240, 175, 255]),
-        (&line2, [242u8, 246, 252, 255]),
-        (&line3, [150u8, 215, 255, 255]),
-        (&line4, [215u8, 232, 180, 255]),
-        (&line5, [175u8, 185, 200, 235]),
+        (line1.as_str(), [145u8, 240, 175, 255]),
+        (line2.as_str(), [242u8, 246, 252, 255]),
+        (line3.as_str(), [150u8, 215, 255, 255]),
+        (line4.as_str(), [215u8, 232, 180, 255]),
+        (line5.as_str(), [175u8, 185, 200, 235]),
     ];
 
-    let max_chars = lines.iter().map(|(s, _)| s.chars().count()).max().unwrap_or(48).max(48);
-    let scale = 1u32;
-    let pad_x = 14u32;
-    let pad_y = 10u32;
-    let line_h = 16u32;
-    let width = (pad_x + max_chars as u32 * 8 * scale + 12).clamp(440, 820);
-    let height = pad_y * 2 + (lines.len() as u32) * line_h;
-
-    let mut rgba = vec![0u8; (width * height * 4) as usize];
-    // Dark translucent background + subtle border + left status accent bar.
     let accent = if d.is_direct {
         [64u8, 214, 114, 245]
     } else if d.path_label == "RELAY" {
@@ -317,27 +433,7 @@ pub fn render_stats_overlay(d: &StatsOverlayData) -> OverlaySurface {
     } else {
         [100u8, 165, 245, 245]
     };
-
-    for y in 0..height {
-        for x in 0..width {
-            let idx = ((y * width + x) * 4) as usize;
-            let px = if x < 4 {
-                accent
-            } else if x == 0 || y == 0 || x + 1 == width || y + 1 == height {
-                [72, 86, 108, 230]
-            } else {
-                [13, 17, 24, 214]
-            };
-            rgba[idx..idx + 4].copy_from_slice(&px);
-        }
-    }
-
-    for (row_idx, (text, color)) in lines.iter().enumerate() {
-        let base_y = pad_y + (row_idx as u32) * line_h + 4;
-        draw_text(&mut rgba, width, height, pad_x, base_y, text, *color);
-    }
-
-    OverlaySurface { width, height, rgba }
+    render_card_lines(&lines, accent, 48)
 }
 
 fn draw_text(
@@ -524,6 +620,33 @@ mod tests {
         assert_eq!(surf.rgba.len(), (surf.width * surf.height * 4) as usize);
         let has_bright_glyph_px = surf.rgba.chunks_exact(4).any(|px| px[1] >= 200 && px[3] == 255);
         assert!(has_bright_glyph_px, "overlay should contain rendered glyph pixels");
+    }
+
+    #[test]
+    fn quick_menu_and_toast_overlays_render_valid_rgba() {
+        let qm = render_quick_menu_overlay(&QuickMenuOverlayData {
+            host_name: "DESKTOP-PC".into(),
+            path_label: "DIRECT".into(),
+            is_direct: true,
+            audio_muted: false,
+            mic_enabled: true,
+            low_latency_mode: true,
+            mouse_mode_label: "Auto".into(),
+            stats_enabled: false,
+            active_monitor_label: "Virtual 1718x1398".into(),
+            inbox_label: "Downloads/Reach Inbox".into(),
+            active_transfers: 1,
+        });
+        assert!(qm.width >= 500 && qm.height >= 120);
+        assert_eq!(qm.rgba.len(), (qm.width * qm.height * 4) as usize);
+
+        let toast = render_toast_overlay(
+            "File Received: notes.txt",
+            "Saved to Reach Inbox",
+            [52, 211, 153, 245],
+        );
+        assert!(toast.width >= 300 && toast.height >= 36);
+        assert_eq!(toast.rgba.len(), (toast.width * toast.height * 4) as usize);
     }
 
     #[test]

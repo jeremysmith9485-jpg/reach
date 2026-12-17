@@ -16,7 +16,10 @@ use reach_files::{
     FileTransferPurpose,
 };
 use reach_input::{evdev_to_hid, HID_LEFT_META, HID_RIGHT_META};
-use reach_media::presenter_assets::{render_stats_overlay, OverlaySurface, StatsOverlayData};
+use reach_media::presenter_assets::{
+    render_quick_menu_overlay, render_stats_overlay, render_toast_overlay, OverlaySurface,
+    QuickMenuOverlayData, StatsOverlayData,
+};
 use reach_media::{nvdec, DecodedFrame, ExternalNv12SlotDesc, VideoDecoder};
 use reach_net::fec::Reassembler;
 use reach_net::hosts::{PerHostSettings, PresentationMode};
@@ -82,8 +85,10 @@ const KEY_Q: u32 = 16;
 const KEY_R: u32 = 19;
 const KEY_P: u32 = 25;
 const KEY_S: u32 = 31;
+const KEY_F: u32 = 33;
 const KEY_C: u32 = 46;
 const KEY_G: u32 = 34;
+const KEY_H: u32 = 35;
 const KEY_K: u32 = 37;
 const KEY_N: u32 = 49;
 const KEY_M: u32 = 50;
@@ -130,6 +135,7 @@ enum NetToWayland {
     Frame(DecodedFrame),
     Stats(LinuxStreamStats),
     ExternalMemRejected,
+    ExternalRingDetached(u64),
     DropFilesParsed(Vec<std::path::PathBuf>),
     DragInPrepared {
         offer_id: u64,
@@ -139,6 +145,7 @@ enum NetToWayland {
     },
     HostMsg(HostMsg),
     Status(String),
+    Toast(String, String, [u8; 4]),
     Closed(String),
 }
 
@@ -268,36 +275,7 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         t
     });
     window.commit();
-
-    let vulkan = if matches!(mode, WindowMode::LiveStream { .. }) {
-        match VulkanPresenter::new(
-            conn.backend().display_ptr().cast(),
-            surface.id().as_ptr().cast(),
-            1280,
-            720,
-            presentation_mode,
-        ) {
-            Ok(vk) => {
-                let info = format!(
-                    "Vulkan presenter ready: {} | present_mode={} | ext_mem_fd={}",
-                    vk.gpu_name(),
-                    vk.present_mode_label(),
-                    vk.supports_external_memory()
-                );
-                tracing::info!("{info}");
-                reach_log::set_section("Linux Vulkan Presenter", &info);
-                Some(vk)
-            }
-            Err(e) => {
-                let msg = format!("Vulkan unavailable, using wl_shm fallback: {e:#}");
-                tracing::warn!("{msg}");
-                reach_log::set_section("Linux Vulkan Presenter", &msg);
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let _ = conn.flush();
 
     let cursor_surface = compositor.create_surface(&qh);
     let pool = SlotPool::new(16 << 20, &shm)?;
@@ -314,53 +292,19 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
     let audio_muted = Arc::new(AtomicBool::new(false));
     let mic_enabled = Arc::new(AtomicBool::new(false));
     let window_focused = Arc::new(AtomicBool::new(true));
+    let is_live = matches!(mode, WindowMode::LiveStream { .. });
 
-    let (is_live, to_net_tx, net_thread) = match mode {
-        WindowMode::OfflineHyprlandTest => (false, None, None),
-        WindowMode::LiveStream { ticket, prefs } => {
-            let (tx, rx) = mpsc::channel::<WaylandToNet>();
-            let stop_c = stop_flag.clone();
-            let muted_c = audio_muted.clone();
-            let mic_c = mic_enabled.clone();
-            let focused_c = window_focused.clone();
-            let shared_c = shared.clone();
-            let ctx_c = egui_ctx.clone();
-            let wake_c = wake_tx.try_clone()?;
-            let handle = std::thread::Builder::new()
-                .name("reach-net-client".into())
-                .spawn(move || {
-                    let rt = match tokio::runtime::Runtime::new() {
-                        Ok(r) => r,
-                        Err(e) => {
-                            let _ = to_wl_tx.send(NetToWayland::Closed(format!("{e:#}")));
-                            return;
-                        }
-                    };
-                    if let Err(e) = rt.block_on(run_net_client(
-                        ticket,
-                        prefs,
-                        to_wl_tx.clone(),
-                        rx,
-                        wake_c,
-                        stop_c,
-                        muted_c,
-                        mic_c,
-                        focused_c,
-                        shared_c,
-                        ctx_c,
-                    )) {
-                        let _ = to_wl_tx.send(NetToWayland::Closed(format!("{e:#}")));
-                    }
-                })?;
-            (true, Some(tx), Some(handle))
-        }
-    };
-
+    let default_show_hud = shared
+        .lock()
+        .ok()
+        .map(|g| g.ui_prefs.default_show_hud)
+        .unwrap_or(false);
     let data_device_mgr = DataDeviceManagerState::bind(&globals, &qh).ok();
     let mut app = App {
         registry_state: RegistryState::new(&globals),
         seat_state: SeatState::new(&globals, &qh),
         output_state: OutputState::new(&globals, &qh),
+        conn: conn.clone(),
         _compositor: compositor,
         shm,
         _xdg: xdg,
@@ -371,6 +315,7 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         left_button_down: false,
         last_press_serial: 0,
         last_abs_norm: (32768, 32768),
+        last_cursor_logical: (0.0, 0.0),
         drag_in_offer_active: false,
         drag_in_active: false,
         drag_in_accepted: false,
@@ -384,9 +329,12 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         viewport,
         tearing_control,
         _fractional: fractional,
-        vulkan,
+        vulkan: None,
         presentation_mode,
-        overlay_enabled: true,
+        overlay_enabled: default_show_hud,
+        quick_menu_open: false,
+        toast: None,
+        last_completed_transfer_id: 0,
         overlay_dirty: true,
         overlay_surface: None,
         latest_stats: LinuxStreamStats::default(),
@@ -424,10 +372,10 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         remote_monitors: Vec::new(),
         active_monitor_id: String::new(),
         remote_active_label: String::new(),
-        to_net: to_net_tx,
-        audio_muted,
-        mic_enabled,
-        window_focused,
+        to_net: None,
+        audio_muted: audio_muted.clone(),
+        mic_enabled: mic_enabled.clone(),
+        window_focused: window_focused.clone(),
         held_ctrl: false,
         held_alt: false,
         forward_super: false,
@@ -445,6 +393,124 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         shared: shared.clone(),
         egui_ctx: egui_ctx.clone(),
         exit: false,
+    };
+
+    // Wait for Hyprland/Wayland compositor's initial xdg_surface configure (plus fractional scale)
+    // BEFORE initializing Vulkan swapchain or sending ClientMsg::Hello, preventing unconfigured
+    // swapchain creation and launch-time double-resizes.
+    let cfg_deadline = Instant::now() + Duration::from_millis(1200);
+    while !app.configured && !app.exit && Instant::now() < cfg_deadline {
+        queue.dispatch_pending(&mut app)?;
+        let _ = conn.flush();
+        if app.configured || app.exit {
+            break;
+        }
+        if let Some(guard) = conn.prepare_read() {
+            let conn_fd = conn.as_fd();
+            let mut fds = [PollFd::new(&conn_fd, PollFlags::IN)];
+            let ts = Timespec { tv_sec: 0, tv_nsec: 25_000_000 };
+            let _ = poll(&mut fds, Some(&ts));
+            let wl_ready = !fds[0].revents().is_empty();
+            drop(fds);
+            if wl_ready {
+                let _ = guard.read();
+            } else {
+                drop(guard);
+            }
+        }
+        queue.dispatch_pending(&mut app)?;
+    }
+    if app.exit {
+        return Ok(());
+    }
+    if !app.configured {
+        app.configured = true;
+    }
+
+    let (init_phys_w, init_phys_h) = app.physical();
+    let init_scale_permille = ((app.scale120 as u32 * 1000 + 60) / 120) as u16;
+    app.last_size_change = None;
+
+    app.vulkan = if matches!(mode, WindowMode::LiveStream { .. }) {
+        match VulkanPresenter::new(
+            conn.backend().display_ptr().cast(),
+            surface.id().as_ptr().cast(),
+            init_phys_w,
+            init_phys_h,
+            presentation_mode,
+        ) {
+            Ok(vk) => {
+                let info = format!(
+                    "Vulkan presenter ready: {} | {}x{} | present_mode={} | ext_mem_fd={}",
+                    vk.gpu_name(),
+                    init_phys_w,
+                    init_phys_h,
+                    vk.present_mode_label(),
+                    vk.supports_external_memory()
+                );
+                tracing::info!("{info}");
+                reach_log::set_section("Linux Vulkan Presenter", &info);
+                Some(vk)
+            }
+            Err(e) => {
+                let msg = format!("Vulkan unavailable, using wl_shm fallback: {e:#}");
+                tracing::warn!("{msg}");
+                reach_log::set_section("Linux Vulkan Presenter", &msg);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let net_thread = match mode {
+        WindowMode::OfflineHyprlandTest => None,
+        WindowMode::LiveStream { ticket, prefs } => {
+            let (tx, rx) = mpsc::channel::<WaylandToNet>();
+            app.to_net = Some(tx);
+            let initial_display = DisplayRequest {
+                width: init_phys_w,
+                height: init_phys_h,
+                scale_permille: init_scale_permille,
+                refresh_mhz: app.effective_refresh_mhz(),
+            };
+            app.last_resize_sent = Some(initial_display);
+            let stop_c = stop_flag.clone();
+            let muted_c = audio_muted;
+            let mic_c = mic_enabled;
+            let focused_c = window_focused;
+            let shared_c = shared.clone();
+            let ctx_c = egui_ctx.clone();
+            let wake_c = wake_tx.try_clone()?;
+            let handle = std::thread::Builder::new()
+                .name("reach-net-client".into())
+                .spawn(move || {
+                    let rt = match tokio::runtime::Runtime::new() {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let _ = to_wl_tx.send(NetToWayland::Closed(format!("{e:#}")));
+                            return;
+                        }
+                    };
+                    if let Err(e) = rt.block_on(run_net_client(
+                        ticket,
+                        prefs,
+                        initial_display,
+                        to_wl_tx.clone(),
+                        rx,
+                        wake_c,
+                        stop_c,
+                        muted_c,
+                        mic_c,
+                        focused_c,
+                        shared_c,
+                        ctx_c,
+                    )) {
+                        let _ = to_wl_tx.send(NetToWayland::Closed(format!("{e:#}")));
+                    }
+                })?;
+            Some(handle)
+        }
     };
 
     while !app.exit {
@@ -469,6 +535,11 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
                     app.ext_ring_failed = true;
                     if let Some(vk) = app.vulkan.as_mut() {
                         vk.drop_external_ring();
+                    }
+                }
+                NetToWayland::ExternalRingDetached(gen_id) => {
+                    if let Some(vk) = app.vulkan.as_mut() {
+                        vk.reclaim_retired_external_rings(gen_id);
                     }
                 }
                 NetToWayland::DropFilesParsed(paths) => {
@@ -510,6 +581,10 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
                     }
                     egui_ctx.request_repaint();
                 }
+                NetToWayland::Toast(title, detail, accent) => {
+                    app.show_toast(&title, &detail, accent);
+                    got_frame = true;
+                }
                 NetToWayland::Closed(why) => {
                     tracing::info!("stream ended: {why}");
                     if let Ok(mut g) = shared.lock() {
@@ -521,6 +596,54 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         }
         if got_frame && app.is_live {
             app.draw_live(&qh);
+        }
+
+        // Poll file-transfer completions and toast expiry without blocking the render loop.
+        if app.is_live {
+            let mut need_overlay_redraw = false;
+            if let Some((_, _, _, created_at)) = &app.toast {
+                if created_at.elapsed() >= Duration::from_millis(3500) {
+                    app.toast = None;
+                    app.overlay_dirty = true;
+                    need_overlay_redraw = true;
+                }
+            }
+            if let Some(mgr) = shared.lock().ok().and_then(|g| g.file_mgr.clone()) {
+                let snaps = mgr.snapshots();
+                let inbox_name = mgr
+                    .inbox_dir()
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Reach Inbox")
+                    .to_string();
+                let newest = snaps
+                    .into_iter()
+                    .filter(|s| {
+                        s.status == reach_files::TransferStatus::Completed
+                            && s.transfer_id > app.last_completed_transfer_id
+                    })
+                    .max_by_key(|s| s.transfer_id);
+                if let Some(s) = newest {
+                    app.last_completed_transfer_id = s.transfer_id;
+                    let (title, detail, accent) = match s.direction {
+                        reach_files::TransferDirection::Receive => (
+                            "File Received",
+                            format!("{} -> {}", s.file_name, inbox_name),
+                            [56, 200, 140, 255],
+                        ),
+                        reach_files::TransferDirection::Send => (
+                            "File Sent",
+                            s.file_name.clone(),
+                            [56, 152, 236, 255],
+                        ),
+                    };
+                    app.show_toast(&title, &detail, accent);
+                    need_overlay_redraw = true;
+                }
+            }
+            if need_overlay_redraw {
+                app.draw_live(&qh);
+            }
         }
 
         // Send debounced live resize after drag stops (250ms).
@@ -602,6 +725,7 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
 async fn run_net_client(
     ticket: ConnectionTicket,
     prefs: PerHostSettings,
+    initial_display: DisplayRequest,
     to_wl: mpsc::Sender<NetToWayland>,
     from_wl: mpsc::Receiver<WaylandToNet>,
     mut wake: UnixStream,
@@ -680,7 +804,7 @@ async fn run_net_client(
     let initial_refresh_mhz = if prefs.target_fps > 0 {
         (prefs.target_fps * 1000).clamp(30_000, 144_000)
     } else {
-        60_000
+        initial_display.refresh_mhz
     };
     let hello = ClientMsg::Hello {
         version: reach_proto::PROTOCOL_VERSION,
@@ -692,9 +816,9 @@ async fn run_net_client(
             relative_mouse: true,
         },
         display: DisplayRequest {
-            width: 1280,
-            height: 720,
-            scale_permille: 1000,
+            width: initial_display.width.max(640),
+            height: initial_display.height.max(480),
+            scale_permille: initial_display.scale_permille.max(500),
             refresh_mhz: initial_refresh_mhz,
         },
     };
@@ -893,6 +1017,7 @@ async fn run_net_client(
         .spawn(move || {
             let mut decoder: Option<Box<dyn VideoDecoder>> = None;
             let mut active_codec: Option<Codec> = None;
+            let mut active_ext_gen: Option<u64> = None;
             let mut last_dims = (0u32, 0u32);
             let mut pending_ext: Option<(u64, Vec<ExternalNv12SlotDesc>, mpsc::Receiver<usize>)> =
                 None;
@@ -930,8 +1055,14 @@ async fn run_net_client(
                 if let (Some(dec), Some((gen_id, slots, free_rx))) =
                     (decoder.as_mut(), pending_ext.take())
                 {
-                    match dec.configure_external_nv12(gen_id, slots, free_rx) {
+                    let res = dec.configure_external_nv12(gen_id, slots, free_rx);
+                    if let Some(prev_gen) = active_ext_gen.take() {
+                        let _ = to_wl_dec.send(NetToWayland::ExternalRingDetached(prev_gen));
+                        wake_up(&mut wake_dec);
+                    }
+                    match res {
                         Ok(true) => {
+                            active_ext_gen = Some(gen_id);
                             tracing::info!(
                                 "CUDA<->Vulkan external NV12 zero-copy active (gen {gen_id})"
                             );
@@ -942,6 +1073,7 @@ async fn run_net_client(
                                 dec.name()
                             );
                             let _ = to_wl_dec.send(NetToWayland::ExternalMemRejected);
+                            let _ = to_wl_dec.send(NetToWayland::ExternalRingDetached(gen_id));
                             wake_up(&mut wake_dec);
                         }
                         Err(e) => {
@@ -949,6 +1081,7 @@ async fn run_net_client(
                                 "CUDA external NV12 import failed, falling back to GPU NV12 upload: {e:#}"
                             );
                             let _ = to_wl_dec.send(NetToWayland::ExternalMemRejected);
+                            let _ = to_wl_dec.send(NetToWayland::ExternalRingDetached(gen_id));
                             wake_up(&mut wake_dec);
                         }
                     }
@@ -1026,6 +1159,11 @@ async fn run_net_client(
                     hist.reset();
                     last_rep = Instant::now();
                 }
+            }
+            drop(decoder);
+            if let Some(prev_gen) = active_ext_gen.take() {
+                let _ = to_wl_dec.send(NetToWayland::ExternalRingDetached(prev_gen));
+                wake_up(&mut wake_dec);
             }
             if let Some((_g, slots, _rx)) = pending_ext {
                 close_external_slot_fds(slots);
@@ -1241,6 +1379,7 @@ struct App {
     registry_state: RegistryState,
     seat_state: SeatState,
     output_state: OutputState,
+    conn: Connection,
     _compositor: CompositorState,
     shm: Shm,
     _xdg: XdgShell,
@@ -1251,6 +1390,7 @@ struct App {
     left_button_down: bool,
     last_press_serial: u32,
     last_abs_norm: (u16, u16),
+    last_cursor_logical: (f64, f64),
     drag_in_offer_active: bool,
     drag_in_active: bool,
     drag_in_accepted: bool,
@@ -1267,6 +1407,9 @@ struct App {
     vulkan: Option<VulkanPresenter>,
     presentation_mode: PresentationMode,
     overlay_enabled: bool,
+    quick_menu_open: bool,
+    toast: Option<(String, String, [u8; 4], Instant)>,
+    last_completed_transfer_id: u64,
     overlay_dirty: bool,
     overlay_surface: Option<OverlaySurface>,
     latest_stats: LinuxStreamStats,
@@ -1699,10 +1842,113 @@ impl App {
                 tracing::warn!("Vulkan set_presentation_mode failed: {e:#}");
             }
         }
-        self.overlay_dirty = true;
-        tracing::info!("Ctrl+Alt+P: presentation_mode={:?}", self.presentation_mode);
+        let label = match self.presentation_mode {
+            PresentationMode::LowestLatency => "Low Latency (Async)",
+            PresentationMode::Smooth => "Smooth (VSync)",
+        };
+        self.show_toast("Presentation Mode", label, [56, 152, 236, 255]);
+        tracing::info!("presentation_mode={:?}", self.presentation_mode);
         if self.is_live {
             self.draw_live(qh);
+        }
+    }
+
+    fn show_toast(&mut self, title: &str, detail: &str, accent: [u8; 4]) {
+        self.toast = Some((title.to_string(), detail.to_string(), accent, Instant::now()));
+        self.overlay_dirty = true;
+    }
+
+    fn open_file_picker_and_send(&mut self) {
+        let Some(tx) = self.to_net.clone() else {
+            return;
+        };
+        let to_wl = self.to_wl_self.clone();
+        let mut wake = self.wake_tx.try_clone().ok();
+        let host_label = if self.base_host_name.is_empty() {
+            "host".to_string()
+        } else {
+            self.base_host_name.clone()
+        };
+        std::thread::Builder::new()
+            .name("reach-wl-file-picker".into())
+            .spawn(move || {
+                if let Some(paths) = rfd::FileDialog::new()
+                    .set_title(&format!("Send Files to {host_label}"))
+                    .pick_files()
+                {
+                    if !paths.is_empty() {
+                        let count = paths.len();
+                        let _ = tx.send(WaylandToNet::DropFiles(paths));
+                        let _ = to_wl.send(NetToWayland::Toast(
+                            "Sending Files".into(),
+                            format!("{count} file(s) queued to {host_label}"),
+                            [56, 152, 236, 255],
+                        ));
+                        if let Some(w) = wake.as_mut() {
+                            let _ = w.write_all(&[1]);
+                        }
+                    }
+                }
+            })
+            .ok();
+    }
+
+    fn build_quick_menu_data(&self) -> QuickMenuOverlayData {
+        let mouse_mode_label = if self.pointer_lock_wanted {
+            if self.locked_active {
+                "Relative (Locked)"
+            } else {
+                "Relative (Pending)"
+            }
+        } else {
+            "Absolute"
+        }
+        .to_string();
+        let active_monitor_label = self
+            .remote_monitors
+            .iter()
+            .find(|m| m.id == self.active_monitor_id)
+            .map(|m| m.name.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                (!self.remote_active_label.is_empty()).then(|| self.remote_active_label.clone())
+            })
+            .unwrap_or_else(|| "Monitor 1".into());
+        let (inbox_label, active_transfers) = self
+            .shared
+            .lock()
+            .ok()
+            .and_then(|g| g.file_mgr.clone())
+            .map(|m| {
+                let dir = m.inbox_dir();
+                let name = dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| dir.display().to_string());
+                (name, m.active_count())
+            })
+            .unwrap_or_else(|| ("Reach Inbox".into(), 0));
+        QuickMenuOverlayData {
+            host_name: if self.base_host_name.is_empty() {
+                "Reach Host".into()
+            } else {
+                self.base_host_name.clone()
+            },
+            path_label: if self.latest_stats.path_label.is_empty() {
+                "CONNECTED".into()
+            } else {
+                self.latest_stats.path_label.clone()
+            },
+            is_direct: self.latest_stats.is_direct,
+            audio_muted: self.audio_muted.load(Ordering::Relaxed),
+            mic_enabled: self.mic_enabled.load(Ordering::Relaxed),
+            low_latency_mode: self.presentation_mode == PresentationMode::LowestLatency,
+            mouse_mode_label,
+            stats_enabled: self.overlay_enabled,
+            active_monitor_label,
+            inbox_label,
+            active_transfers,
         }
     }
 
@@ -1768,15 +2014,28 @@ impl App {
                 }
                 DecodedFrame::Bgra(_) => "BGRA GPU",
             };
-            let ov_dirty = self.overlay_dirty;
-            if self.overlay_enabled && (self.overlay_dirty || self.overlay_surface.is_none()) {
-                let data = self.build_overlay_data(color_path);
-                self.overlay_surface = Some(render_stats_overlay(&data));
+            let want_overlay =
+                self.quick_menu_open || self.overlay_enabled || self.toast.is_some();
+            let mut ov_dirty = self.overlay_dirty;
+            if want_overlay && (self.overlay_dirty || self.overlay_surface.is_none()) {
+                let surface = if self.quick_menu_open {
+                    let qdata = self.build_quick_menu_data();
+                    render_quick_menu_overlay(&qdata)
+                } else if self.overlay_enabled {
+                    let data = self.build_overlay_data(color_path);
+                    render_stats_overlay(&data)
+                } else if let Some((title, detail, accent, _)) = &self.toast {
+                    render_toast_overlay(title, detail, *accent)
+                } else {
+                    unreachable!()
+                };
+                self.overlay_surface = Some(surface);
                 self.overlay_dirty = false;
+                ov_dirty = true;
             } else {
                 self.overlay_dirty = false;
             }
-            let ov_ref = if self.overlay_enabled {
+            let ov_ref = if want_overlay {
                 self.overlay_surface.as_ref()
             } else {
                 None
@@ -1785,6 +2044,7 @@ impl App {
             let (phys_w, phys_h) = self.physical();
             if let Some(vp) = &self.viewport {
                 vp.set_destination(self.logical.0 as i32, self.logical.1 as i32);
+                let _ = self.conn.flush();
             }
             let present_res = self.vulkan.as_mut().expect("vk").present_frame(
                 frame,
@@ -2219,6 +2479,7 @@ impl PointerHandler for App {
                     self.left_button_down = false;
                 }
                 PointerEventKind::Motion { .. } => {
+                    self.last_cursor_logical = ev.position;
                     if !self.pointer_lock_wanted {
                         self.offline_abs_events += 1;
                         if self.is_live {
@@ -2250,6 +2511,18 @@ impl PointerHandler for App {
                 PointerEventKind::Press { button, serial, .. }
                 | PointerEventKind::Release { button, serial, .. } => {
                     let down = matches!(ev.kind, PointerEventKind::Press { .. });
+                    if self.is_live
+                        && !self.pointer_lock_wanted
+                        && button == BTN_LEFT
+                        && down
+                        && self.last_cursor_logical.0 >= (self.logical.0 as f64 - 44.0)
+                        && self.last_cursor_logical.1 <= 36.0
+                    {
+                        self.quick_menu_open = !self.quick_menu_open;
+                        self.overlay_dirty = true;
+                        self.draw_live(qh);
+                        continue;
+                    }
                     if button == BTN_LEFT {
                         self.left_button_down = down;
                         if down {
@@ -2382,11 +2655,146 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                     _ => {}
                 }
 
+                if app.is_live && down && app.quick_menu_open && !(app.held_ctrl && app.held_alt) {
+                    match key {
+                        KEY_H | KEY_ESC => {
+                            app.quick_menu_open = false;
+                            app.overlay_dirty = true;
+                            app.draw_live(qh);
+                            return;
+                        }
+                        KEY_F => {
+                            app.quick_menu_open = false;
+                            app.overlay_dirty = true;
+                            app.open_file_picker_and_send();
+                            app.draw_live(qh);
+                            return;
+                        }
+                        KEY_S => {
+                            app.quick_menu_open = false;
+                            app.overlay_enabled = !app.overlay_enabled;
+                            app.show_toast(
+                                "Stats HUD",
+                                if app.overlay_enabled { "Shown" } else { "Hidden" },
+                                [56, 152, 236, 255],
+                            );
+                            app.draw_live(qh);
+                            return;
+                        }
+                        KEY_A => {
+                            let next = !app.audio_muted.load(Ordering::Relaxed);
+                            app.audio_muted.store(next, Ordering::Release);
+                            app.quick_menu_open = false;
+                            app.show_toast(
+                                "Host Audio",
+                                if next { "Muted" } else { "Unmuted" },
+                                if next { [230, 175, 55, 255] } else { [56, 200, 140, 255] },
+                            );
+                            app.draw_live(qh);
+                            return;
+                        }
+                        KEY_V => {
+                            let next = !app.mic_enabled.load(Ordering::Relaxed);
+                            app.mic_enabled.store(next, Ordering::Release);
+                            app.send_ctrl(ClientMsg::MicEnable {
+                                enabled: next,
+                                sample_rate: reach_media::audio::MIC_SAMPLE_RATE,
+                                channels: 1,
+                            });
+                            app.quick_menu_open = false;
+                            app.show_toast(
+                                "Microphone",
+                                if next { "Live to host" } else { "Muted" },
+                                if next { [56, 200, 140, 255] } else { [120, 130, 150, 255] },
+                            );
+                            app.draw_live(qh);
+                            return;
+                        }
+                        KEY_M => {
+                            app.policy = match app.policy {
+                                MouseModePolicy::Auto => MouseModePolicy::ForceAbsolute,
+                                MouseModePolicy::ForceAbsolute => MouseModePolicy::ForceRelative,
+                                MouseModePolicy::ForceRelative => MouseModePolicy::Auto,
+                            };
+                            match app.policy {
+                                MouseModePolicy::ForceAbsolute => app.set_pointer_lock(false, qh),
+                                MouseModePolicy::ForceRelative => app.set_pointer_lock(true, qh),
+                                MouseModePolicy::Auto => {}
+                            }
+                            app.send_ctrl(ClientMsg::SetMouseModePolicy(app.policy));
+                            app.quick_menu_open = false;
+                            let lbl = match app.policy {
+                                MouseModePolicy::Auto => "Auto (Game / Desktop)",
+                                MouseModePolicy::ForceAbsolute => "Absolute Pointer",
+                                MouseModePolicy::ForceRelative => "Relative Locked",
+                            };
+                            app.show_toast("Mouse Mode", lbl, [56, 152, 236, 255]);
+                            app.draw_live(qh);
+                            return;
+                        }
+                        KEY_Z => {
+                            app.policy = MouseModePolicy::Auto;
+                            app.set_pointer_lock(false, qh);
+                            app.send_ctrl(ClientMsg::SetMouseModePolicy(app.policy));
+                            app.quick_menu_open = false;
+                            app.show_toast("Cursor", "Unlocked to Hyprland", [56, 200, 140, 255]);
+                            app.draw_live(qh);
+                            return;
+                        }
+                        KEY_P => {
+                            app.quick_menu_open = false;
+                            app.toggle_presentation_mode(qh);
+                            return;
+                        }
+                        KEY_N if !app.remote_monitors.is_empty() => {
+                            let cur_idx = app
+                                .remote_monitors
+                                .iter()
+                                .position(|m| m.id == app.active_monitor_id)
+                                .unwrap_or(0);
+                            let next = &app.remote_monitors[(cur_idx + 1) % app.remote_monitors.len()];
+                            app.active_monitor_id = next.id.clone();
+                            let name = next.name.clone();
+                            app.send_ctrl(ClientMsg::SelectCaptureTarget(
+                                CaptureTarget::Monitor(next.id.clone()),
+                            ));
+                            app.quick_menu_open = false;
+                            app.show_toast("Monitor", &name, [56, 152, 236, 255]);
+                            app.draw_live(qh);
+                            return;
+                        }
+                        KEY_R => {
+                            app.send_ctrl(ClientMsg::ForceResize);
+                            app.quick_menu_open = false;
+                            app.show_toast("Display", "Requested window resize sync", [56, 152, 236, 255]);
+                            app.draw_live(qh);
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+
                 if down && app.held_ctrl && app.held_alt {
                     match key {
+                        KEY_H => {
+                            app.quick_menu_open = !app.quick_menu_open;
+                            app.overlay_dirty = true;
+                            if app.is_live {
+                                app.draw_live(qh);
+                            }
+                            return;
+                        }
+                        KEY_F if app.is_live => {
+                            app.open_file_picker_and_send();
+                            return;
+                        }
                         KEY_S => {
                             app.overlay_enabled = !app.overlay_enabled;
-                            app.overlay_dirty = true;
+                            app.show_toast(
+                                "Stats HUD",
+                                if app.overlay_enabled { "Shown" } else { "Hidden" },
+                                [56, 152, 236, 255],
+                            );
                             tracing::info!("Ctrl+Alt+S: stats overlay={}", app.overlay_enabled);
                             if app.is_live {
                                 app.draw_live(qh);
@@ -2404,9 +2812,12 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                                 MouseModePolicy::Auto
                             };
                             app.set_pointer_lock(false, qh);
-                            app.overlay_dirty = true;
                             app.send_ctrl(ClientMsg::SetMouseModePolicy(app.policy));
+                            app.show_toast("Cursor", "Unlocked", [56, 200, 140, 255]);
                             tracing::info!("Ctrl+Alt+Z: pointer unlocked, policy={:?}", app.policy);
+                            if app.is_live {
+                                app.draw_live(qh);
+                            }
                             return;
                         }
                         KEY_M => {
@@ -2420,19 +2831,39 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                                 MouseModePolicy::ForceRelative => app.set_pointer_lock(true, qh),
                                 MouseModePolicy::Auto => {}
                             }
-                            app.overlay_dirty = true;
                             app.send_ctrl(ClientMsg::SetMouseModePolicy(app.policy));
+                            let lbl = match app.policy {
+                                MouseModePolicy::Auto => "Auto",
+                                MouseModePolicy::ForceAbsolute => "Absolute",
+                                MouseModePolicy::ForceRelative => "Relative Locked",
+                            };
+                            app.show_toast("Mouse Mode", lbl, [56, 152, 236, 255]);
                             tracing::info!("Ctrl+Alt+M: policy={:?}", app.policy);
+                            if app.is_live {
+                                app.draw_live(qh);
+                            }
                             return;
                         }
                         KEY_K => {
                             app.forward_super = !app.forward_super;
+                            app.show_toast(
+                                "Super Key",
+                                if app.forward_super { "Forwarding to host" } else { "Kept on local desktop" },
+                                [56, 152, 236, 255],
+                            );
                             tracing::info!("Ctrl+Alt+K: forward_super={}", app.forward_super);
+                            if app.is_live {
+                                app.draw_live(qh);
+                            }
                             return;
                         }
                         KEY_R => {
                             app.send_ctrl(ClientMsg::ForceResize);
+                            app.show_toast("Display", "Requested resize sync", [56, 152, 236, 255]);
                             tracing::info!("Ctrl+Alt+R: requested ForceResize");
+                            if app.is_live {
+                                app.draw_live(qh);
+                            }
                             return;
                         }
                         KEY_N if app.is_live && !app.remote_monitors.is_empty() => {
@@ -2443,25 +2874,35 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                                 .unwrap_or(0);
                             let next = &app.remote_monitors[(cur_idx + 1) % app.remote_monitors.len()];
                             app.active_monitor_id = next.id.clone();
+                            let name = next.name.clone();
                             app.send_ctrl(ClientMsg::SelectCaptureTarget(
                                 CaptureTarget::Monitor(next.id.clone()),
                             ));
+                            app.show_toast("Monitor", &name, [56, 152, 236, 255]);
+                            app.draw_live(qh);
                             return;
                         }
                         k @ KEY_1..=KEY_9 if app.is_live => {
                             let idx = (k - KEY_1) as usize;
                             if let Some(m) = app.remote_monitors.get(idx) {
                                 app.active_monitor_id = m.id.clone();
+                                let name = m.name.clone();
                                 app.send_ctrl(ClientMsg::SelectCaptureTarget(
                                     CaptureTarget::Monitor(m.id.clone()),
                                 ));
+                                app.show_toast("Monitor", &name, [56, 152, 236, 255]);
+                                app.draw_live(qh);
                             }
                             return;
                         }
                         KEY_A => {
                             let next = !app.audio_muted.load(Ordering::Relaxed);
                             app.audio_muted.store(next, Ordering::Release);
-                            app.overlay_dirty = true;
+                            app.show_toast(
+                                "Host Audio",
+                                if next { "Muted" } else { "Unmuted" },
+                                if next { [230, 175, 55, 255] } else { [56, 200, 140, 255] },
+                            );
                             tracing::info!("Ctrl+Alt+A: audio_muted={next}");
                             if app.is_live {
                                 app.draw_live(qh);
@@ -2471,12 +2912,16 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                         KEY_V => {
                             let next = !app.mic_enabled.load(Ordering::Relaxed);
                             app.mic_enabled.store(next, Ordering::Release);
-                            app.overlay_dirty = true;
                             app.send_ctrl(ClientMsg::MicEnable {
                                 enabled: next,
                                 sample_rate: reach_media::audio::MIC_SAMPLE_RATE,
                                 channels: 1,
                             });
+                            app.show_toast(
+                                "Microphone",
+                                if next { "Live to host" } else { "Muted" },
+                                if next { [56, 200, 140, 255] } else { [120, 130, 150, 255] },
+                            );
                             tracing::info!("Ctrl+Alt+V: mic_enabled={next}");
                             if app.is_live {
                                 app.draw_live(qh);

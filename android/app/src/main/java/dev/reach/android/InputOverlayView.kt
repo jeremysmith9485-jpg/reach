@@ -45,6 +45,8 @@ enum class TouchInputMode {
  */
 class ReachInputOverlayView(context: Context) : View(context) {
     var touchMode: TouchInputMode = TouchInputMode.TRACKPAD
+    var trackpadSensitivity: Float = 1.0f
+    var naturalScroll: Boolean = true
     var hostMouseMode: String = "absolute"
         set(value) {
             if (field != value) {
@@ -630,7 +632,8 @@ class ReachInputOverlayView(context: Context) : View(context) {
     private fun emitTrackpadMotion(dxPx: Float, dyPx: Float) {
         if (dxPx == 0f && dyPx == 0f) return
         val speedDp = hypot(dxPx, dyPx) / density
-        val gain = 1.25f * (1f + (speedDp / 24f).coerceAtMost(1.35f))
+        val userSens = trackpadSensitivity.coerceIn(0.5f, 2.5f)
+        val gain = 1.25f * userSens * (1f + (speedDp / 24f).coerceAtMost(1.35f))
 
         if (isRelativeTarget()) {
             val dxRel = (dxPx / density * gain * 1.4f).roundToInt()
@@ -665,8 +668,9 @@ class ReachInputOverlayView(context: Context) : View(context) {
 
     private fun emitTwoFingerScroll(dxPx: Float, dyPx: Float) {
         // Two-finger drag-to-scroll in WHEEL_DELTA units (120 per detent).
-        scrollAccumX += (dxPx / density) * 4.0f
-        scrollAccumY += (dyPx / density) * 4.0f
+        val scrollSign = if (naturalScroll) 1f else -1f
+        scrollAccumX += (dxPx / density) * 4.0f * scrollSign
+        scrollAccumY += (dyPx / density) * 4.0f * scrollSign
         val sendX = if (abs(scrollAccumX) >= 30f) scrollAccumX.roundToInt() else 0
         val sendY = if (abs(scrollAccumY) >= 30f) scrollAccumY.roundToInt() else 0
         if (sendX != 0 || sendY != 0) {

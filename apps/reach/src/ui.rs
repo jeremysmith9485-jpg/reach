@@ -20,7 +20,7 @@ enum Tab {
     Host,
     Connect,
     Files,
-    Diagnostics,
+    Settings,
 }
 
 pub struct ReachApp {
@@ -37,6 +37,7 @@ pub struct ReachApp {
     update_banner_dismissed: bool,
     theme_mode: ThemeMode,
     ui_scale: f32,
+    default_show_hud: bool,
     theme_dirty: bool,
     #[cfg(windows)]
     host_ctrl: Option<crate::win::host::HostController>,
@@ -62,7 +63,15 @@ impl ReachApp {
         let default_tab = Tab::Host;
         #[cfg(not(windows))]
         let default_tab = Tab::Connect;
-        let initial_relay = shared.lock().unwrap().custom_relay_url.clone();
+        let (initial_relay, theme_mode, ui_scale, default_show_hud) = {
+            let g = shared.lock().unwrap();
+            (
+                g.custom_relay_url.clone(),
+                g.ui_prefs.theme_mode_enum(),
+                g.ui_prefs.ui_scale,
+                g.ui_prefs.default_show_hud,
+            )
+        };
 
         Self {
             shared,
@@ -76,8 +85,9 @@ impl ReachApp {
             expanded_host_settings: None,
             update_checked_on_start: false,
             update_banner_dismissed: false,
-            theme_mode: ThemeMode::Dark,
-            ui_scale: 1.0,
+            theme_mode,
+            ui_scale,
+            default_show_hud,
             theme_dirty: true,
             #[cfg(windows)]
             host_ctrl: None,
@@ -280,7 +290,7 @@ impl ReachApp {
                     0 => Tab::Host,
                     1 => Tab::Connect,
                     2 => Tab::Files,
-                    _ => Tab::Diagnostics,
+                    _ => Tab::Settings,
                 };
             }
             #[cfg(not(windows))]
@@ -289,16 +299,41 @@ impl ReachApp {
                     0 => Tab::Connect,
                     1 => Tab::Host,
                     2 => Tab::Files,
-                    _ => Tab::Diagnostics,
+                    _ => Tab::Settings,
                 };
             }
         }
         if zoom_reset {
             self.ui_scale = 1.0;
             self.theme_dirty = true;
+            self.save_ui_prefs();
         } else if zoom_delta != 0.0 {
             self.ui_scale = (self.ui_scale + zoom_delta).clamp(0.85, 1.50);
             self.theme_dirty = true;
+            self.save_ui_prefs();
+        }
+    }
+
+    fn save_ui_prefs(&self) {
+        if let Ok(mut g) = self.shared.lock() {
+            g.ui_prefs.set_theme_mode_enum(self.theme_mode);
+            g.ui_prefs.ui_scale = self.ui_scale;
+            g.ui_prefs.default_show_hud = self.default_show_hud;
+            g.ui_prefs.save(&crate::identity::ui_prefs_path());
+        }
+    }
+
+    fn apply_inbox_dir(&mut self, custom: Option<PathBuf>) {
+        if let Ok(mut g) = self.shared.lock() {
+            g.ui_prefs.custom_inbox_dir = custom
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned());
+            let effective = g.ui_prefs.effective_inbox_dir();
+            g.ui_prefs.save(&crate::identity::ui_prefs_path());
+            if let Some(mgr) = &g.file_mgr {
+                mgr.set_inbox_dir(effective.clone());
+            }
+            self.clipboard_note = Some(format!("Inbox folder set to {}", effective.display()));
         }
     }
 }
@@ -374,48 +409,174 @@ impl eframe::App for ReachApp {
             .as_ref()
             .map(|m| m.active_count())
             .unwrap_or(0);
-        let files_tab_label = if active_files > 0 {
-            format!("Files ({active_files})")
+        let active_badge = if active_files > 0 {
+            Some(active_files.to_string())
         } else {
-            "Files".to_string()
+            None
         };
 
-        // Top sleek brand, status, accessibility & navigation bar
-        let top_frame = egui::Frame::new()
+        // Sleek left navigation sidebar
+        let sidebar_frame = egui::Frame::new()
             .fill(p.bg_topbar)
             .stroke(egui::Stroke::new(1.0, p.border_subtle))
-            .inner_margin(egui::Margin::symmetric(14, 10));
-        egui::Panel::top("reach_top_bar")
-            .frame(top_frame)
+            .inner_margin(egui::Margin::symmetric(12, 14));
+        egui::Panel::left("reach_sidebar")
+            .default_size(216.0)
+            .resizable(false)
+            .frame(sidebar_frame)
             .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Reach")
+                                .size(22.0)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                        theme::status_pill(
+                            ui,
+                            p.pill_bg,
+                            p.text_secondary,
+                            p.border_subtle,
+                            &format!("v{}", env!("CARGO_PKG_VERSION")),
+                        );
+                    });
                     ui.label(
-                        egui::RichText::new("Reach")
-                            .size(20.0)
-                            .strong()
-                            .color(p.text_primary),
+                        egui::RichText::new("Low-latency Remote Desktop")
+                            .size(11.5)
+                            .color(p.text_muted),
                     );
-                    theme::status_pill(
-                        ui,
-                        p.pill_bg,
-                        p.text_secondary,
-                        p.border_subtle,
-                        &format!("v{}", env!("CARGO_PKG_VERSION")),
-                    );
+                    ui.add_space(16.0);
 
-                    let (badge_bg, badge_fg, badge_stroke) = if snap.hosting || snap.streaming_client {
-                        (p.bg_elevated, p.success_fg, p.success_fg)
-                    } else if snap.busy_task.is_some() {
-                        (p.warning_bg, p.warning_fg, p.warning_fg)
-                    } else {
-                        (p.pill_bg, p.text_secondary, p.border_subtle)
-                    };
+                    #[cfg(windows)]
+                    {
+                        if theme::sidebar_nav_button(
+                            ui,
+                            p,
+                            self.active_tab == Tab::Host,
+                            "Share PC",
+                            None,
+                        )
+                        .on_hover_text("Share this Windows PC (Alt+1)")
+                        .clicked()
+                        {
+                            self.active_tab = Tab::Host;
+                        }
+                        ui.add_space(4.0);
+                        if theme::sidebar_nav_button(
+                            ui,
+                            p,
+                            self.active_tab == Tab::Connect,
+                            "Hosts",
+                            None,
+                        )
+                        .on_hover_text("Connect to remote hosts (Alt+2)")
+                        .clicked()
+                        {
+                            self.active_tab = Tab::Connect;
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        if theme::sidebar_nav_button(
+                            ui,
+                            p,
+                            self.active_tab == Tab::Connect,
+                            "Hosts",
+                            None,
+                        )
+                        .on_hover_text("Connect to remote hosts (Alt+1)")
+                        .clicked()
+                        {
+                            self.active_tab = Tab::Connect;
+                        }
+                        ui.add_space(4.0);
+                        if theme::sidebar_nav_button(
+                            ui,
+                            p,
+                            self.active_tab == Tab::Host,
+                            "Share PC",
+                            None,
+                        )
+                        .on_hover_text("Host this PC (Alt+2)")
+                        .clicked()
+                        {
+                            self.active_tab = Tab::Host;
+                        }
+                    }
+                    ui.add_space(4.0);
+                    if theme::sidebar_nav_button(
+                        ui,
+                        p,
+                        self.active_tab == Tab::Files,
+                        "Files",
+                        active_badge.as_deref(),
+                    )
+                    .on_hover_text("File sharing, dropzone, and clipboard sync (Alt+3)")
+                    .clicked()
+                    {
+                        self.active_tab = Tab::Files;
+                    }
+                    ui.add_space(4.0);
+                    if theme::sidebar_nav_button(
+                        ui,
+                        p,
+                        self.active_tab == Tab::Settings,
+                        "Settings",
+                        None,
+                    )
+                    .on_hover_text("Theme, Inbox folder, overlay & diagnostics (Alt+4)")
+                    .clicked()
+                    {
+                        self.active_tab = Tab::Settings;
+                    }
+                });
+
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    ui.label(
+                        egui::RichText::new("Alt+1..4 tabs · Ctrl+± zoom")
+                            .size(11.0)
+                            .color(p.text_muted),
+                    );
+                    ui.add_space(4.0);
+                    let (badge_bg, badge_fg, badge_stroke) =
+                        if snap.hosting || snap.streaming_client {
+                            (p.bg_elevated, p.success_fg, p.success_fg)
+                        } else if snap.busy_task.is_some() {
+                            (p.warning_bg, p.warning_fg, p.warning_fg)
+                        } else {
+                            (p.pill_bg, p.text_secondary, p.border_subtle)
+                        };
                     theme::status_pill(
                         ui,
                         badge_bg,
                         badge_fg,
                         badge_stroke,
                         &format!("● {}", snap.status_badge),
+                    );
+                });
+            });
+
+        // Clean top header strip
+        let top_frame = egui::Frame::new()
+            .fill(p.bg_topbar)
+            .stroke(egui::Stroke::new(1.0, p.border_subtle))
+            .inner_margin(egui::Margin::symmetric(16, 10));
+        egui::Panel::top("reach_top_bar")
+            .frame(top_frame)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let section_title = match self.active_tab {
+                        Tab::Connect => "Hosts",
+                        Tab::Host => "Share PC",
+                        Tab::Files => "File Sharing & Clipboard",
+                        Tab::Settings => "Settings",
+                    };
+                    ui.label(
+                        egui::RichText::new(section_title)
+                            .size(16.0)
+                            .strong()
+                            .color(p.text_primary),
                     );
 
                     if let Some(task) = &snap.busy_task {
@@ -449,56 +610,6 @@ impl eframe::App for ReachApp {
                                 reach_log::reveal_file(&path);
                             }
                         }
-                        if ui
-                            .add_enabled(!snap.update_checking, egui::Button::new("Updates"))
-                            .on_hover_text("Check GitHub for new Reach releases")
-                            .clicked()
-                        {
-                            self.update_banner_dismissed = false;
-                            crate::update::spawn_update_check(self.shared.clone(), ctx.clone());
-                        }
-
-                        ui.separator();
-
-                        if ui
-                            .small_button("A+")
-                            .on_hover_text("Increase UI text & control size (Ctrl +)")
-                            .clicked()
-                        {
-                            self.ui_scale = (self.ui_scale + 0.15).clamp(0.85, 1.50);
-                            self.theme_dirty = true;
-                        }
-                        ui.label(
-                            egui::RichText::new(format!("{:.0}%", self.ui_scale * 100.0))
-                                .size(12.0)
-                                .color(p.text_secondary),
-                        );
-                        if ui
-                            .small_button("A-")
-                            .on_hover_text("Decrease UI text & control size (Ctrl -)")
-                            .clicked()
-                        {
-                            self.ui_scale = (self.ui_scale - 0.15).clamp(0.85, 1.50);
-                            self.theme_dirty = true;
-                        }
-
-                        egui::ComboBox::from_id_salt("reach_theme_combo")
-                            .width(105.0)
-                            .selected_text(self.theme_mode.short_label())
-                            .show_ui(ui, |ui| {
-                                for mode in ThemeMode::all() {
-                                    if ui
-                                        .selectable_value(
-                                            &mut self.theme_mode,
-                                            mode,
-                                            mode.short_label(),
-                                        )
-                                        .changed()
-                                    {
-                                        self.theme_dirty = true;
-                                    }
-                                }
-                            });
                     });
                 });
 
@@ -542,17 +653,9 @@ impl eframe::App for ReachApp {
                         }
                     }
                 }
-                if !snap.update_status.is_empty()
-                    && snap.update_info.as_ref().is_none_or(|i| !i.update_available)
-                {
-                    ui.label(
-                        egui::RichText::new(&snap.update_status)
-                            .size(11.5)
-                            .color(p.text_muted),
-                    );
-                }
 
                 if let Some(note) = &self.clipboard_note {
+                    ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new(note)
                             .size(12.5)
@@ -560,104 +663,6 @@ impl eframe::App for ReachApp {
                             .color(p.success_fg),
                     );
                 }
-
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    #[cfg(windows)]
-                    {
-                        if theme::tab_button(
-                            ui,
-                            p,
-                            self.active_tab == Tab::Host,
-                            "Host This PC",
-                        )
-                        .on_hover_text("Shortcut: Alt+1")
-                        .clicked()
-                        {
-                            self.active_tab = Tab::Host;
-                        }
-                        if theme::tab_button(
-                            ui,
-                            p,
-                            self.active_tab == Tab::Connect,
-                            "Connect to PC",
-                        )
-                        .on_hover_text("Shortcut: Alt+2")
-                        .clicked()
-                        {
-                            self.active_tab = Tab::Connect;
-                        }
-                        if theme::tab_button(
-                            ui,
-                            p,
-                            self.active_tab == Tab::Files,
-                            &files_tab_label,
-                        )
-                        .on_hover_text("Shortcut: Alt+3")
-                        .clicked()
-                        {
-                            self.active_tab = Tab::Files;
-                        }
-                        if theme::tab_button(
-                            ui,
-                            p,
-                            self.active_tab == Tab::Diagnostics,
-                            "Diagnostics & Driver",
-                        )
-                        .on_hover_text("Shortcut: Alt+4")
-                        .clicked()
-                        {
-                            self.active_tab = Tab::Diagnostics;
-                        }
-                    }
-                    #[cfg(not(windows))]
-                    {
-                        if theme::tab_button(
-                            ui,
-                            p,
-                            self.active_tab == Tab::Connect,
-                            "Connect to PC",
-                        )
-                        .on_hover_text("Shortcut: Alt+1")
-                        .clicked()
-                        {
-                            self.active_tab = Tab::Connect;
-                        }
-                        if theme::tab_button(
-                            ui,
-                            p,
-                            self.active_tab == Tab::Host,
-                            "Host This PC",
-                        )
-                        .on_hover_text("Shortcut: Alt+2")
-                        .clicked()
-                        {
-                            self.active_tab = Tab::Host;
-                        }
-                        if theme::tab_button(
-                            ui,
-                            p,
-                            self.active_tab == Tab::Files,
-                            &files_tab_label,
-                        )
-                        .on_hover_text("Shortcut: Alt+3")
-                        .clicked()
-                        {
-                            self.active_tab = Tab::Files;
-                        }
-                        if theme::tab_button(
-                            ui,
-                            p,
-                            self.active_tab == Tab::Diagnostics,
-                            "Hyprland & GPU Diagnostics",
-                        )
-                        .on_hover_text("Shortcut: Alt+4")
-                        .clicked()
-                        {
-                            self.active_tab = Tab::Diagnostics;
-                        }
-                    }
-                });
             });
 
         // Bottom collapsible compact live log panel (collapsed by default for a clean viewport)
@@ -712,7 +717,7 @@ impl eframe::App for ReachApp {
                     Tab::Host => self.ui_host(ui, &ctx, &snap, p),
                     Tab::Connect => self.ui_connect(ui, &ctx, &snap, p),
                     Tab::Files => self.ui_files(ui, &ctx, &snap, p),
-                    Tab::Diagnostics => self.ui_diagnostics(ui, &ctx, &snap, p),
+                    Tab::Settings => self.ui_settings(ui, &ctx, &snap, p),
                 });
             });
     }
@@ -2401,7 +2406,188 @@ impl ReachApp {
         }
     }
 
-    fn ui_diagnostics(
+    fn ui_settings(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        snap: &crate::state::SharedState,
+        p: Palette,
+    ) {
+        theme::section_card(
+            ui,
+            p,
+            "Appearance & Accessibility",
+            Some("Saved automatically across restarts"),
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Theme:");
+                    for mode in ThemeMode::all() {
+                        if theme::tab_button(ui, p, self.theme_mode == mode, mode.short_label())
+                            .clicked()
+                        {
+                            self.theme_mode = mode;
+                            self.theme_dirty = true;
+                            self.save_ui_prefs();
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("UI Scale:");
+                    if ui.small_button("A-").clicked() {
+                        self.ui_scale = (self.ui_scale - 0.10).clamp(0.85, 1.50);
+                        self.theme_dirty = true;
+                        self.save_ui_prefs();
+                    }
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut self.ui_scale, 0.85..=1.50)
+                                .step_by(0.05)
+                                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                        )
+                        .changed()
+                    {
+                        self.theme_dirty = true;
+                        self.save_ui_prefs();
+                    }
+                    if ui.small_button("A+").clicked() {
+                        self.ui_scale = (self.ui_scale + 0.10).clamp(0.85, 1.50);
+                        self.theme_dirty = true;
+                        self.save_ui_prefs();
+                    }
+                    if ui.button("Reset 100%").clicked() {
+                        self.ui_scale = 1.0;
+                        self.theme_dirty = true;
+                        self.save_ui_prefs();
+                    }
+                });
+            },
+        );
+
+        theme::section_card(
+            ui,
+            p,
+            "Stream Window & In-Stream Controls",
+            Some("The stream window opens borderless with zero permanent chrome"),
+            |ui| {
+                if ui
+                    .checkbox(
+                        &mut self.default_show_hud,
+                        "Show Performance Stats HUD at stream launch (Ctrl+Alt+S toggles anytime)",
+                    )
+                    .changed()
+                {
+                    self.save_ui_prefs();
+                }
+                ui.add_space(6.0);
+                theme::elevated_row_frame(p).show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("In-Stream Shortcuts (also click top-right corner for Quick Menu)")
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Ctrl+Alt+H  Quick Menu (single-key actions)   ·   Ctrl+Alt+F  Send File to Host\n\
+                             Ctrl+Alt+S  Toggle Stats HUD                 ·   Ctrl+Alt+A / V  Mute Audio / Mic\n\
+                             Ctrl+Alt+M / Z  Mouse Mode / Unlock          ·   Ctrl+Alt+P / R  Latency / Resize\n\
+                             Ctrl+Alt+N / 1..9  Switch Monitor",
+                        )
+                        .monospace()
+                        .size(12.0)
+                        .color(p.text_secondary),
+                    );
+                });
+            },
+        );
+
+        if let Some(mgr) = &snap.file_mgr {
+            let inbox = mgr.inbox_dir();
+            theme::section_card(
+                ui,
+                p,
+                "File Sharing Inbox",
+                Some("Received files from any connected PC, Linux desktop, or Android tablet land here"),
+                |ui| {
+                    ui.monospace(inbox.display().to_string());
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add(theme::filled_button(
+                                "Open Inbox Folder",
+                                p.accent_fill,
+                                p.accent_on_fill,
+                            ))
+                            .clicked()
+                        {
+                            reach_files::open_folder(&inbox);
+                        }
+                        if ui.button("Change Folder...").clicked() {
+                            if let Some(picked) = rfd::FileDialog::new()
+                                .set_title("Choose Reach Inbox Folder")
+                                .set_directory(&inbox)
+                                .pick_folder()
+                            {
+                                self.apply_inbox_dir(Some(picked));
+                            }
+                        }
+                        if snap.ui_prefs.custom_inbox_dir.is_some()
+                            && ui.button("Reset Default (Downloads/Reach Inbox)").clicked()
+                        {
+                            self.apply_inbox_dir(None);
+                        }
+                    });
+                },
+            );
+        }
+
+        theme::section_card(
+            ui,
+            p,
+            "Logs & Updates",
+            Some("Check for new releases or export diagnostic logs when troubleshooting"),
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(!snap.update_checking, egui::Button::new("Check for Updates"))
+                        .clicked()
+                    {
+                        self.update_banner_dismissed = false;
+                        crate::update::spawn_update_check(self.shared.clone(), ctx.clone());
+                    }
+                    if ui.button("Export Logs to Downloads").clicked() {
+                        self.export_logs();
+                    }
+                    if ui.button("Copy Full Log Report").clicked() {
+                        self.copy_logs();
+                    }
+                    ui.checkbox(&mut self.show_logs, "Show Live Logs Drawer");
+                });
+                if !snap.update_status.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(&snap.update_status)
+                            .size(12.0)
+                            .color(p.text_secondary),
+                    );
+                }
+            },
+        );
+
+        ui.add_space(4.0);
+        egui::CollapsingHeader::new(
+            egui::RichText::new("Advanced Diagnostics & Drivers (Developer Tools)")
+                .strong()
+                .color(p.text_secondary),
+        )
+        .default_open(false)
+        .show(ui, |ui| {
+            self.ui_advanced_diagnostics(ui, ctx, snap, p);
+        });
+    }
+
+    fn ui_advanced_diagnostics(
         &mut self,
         ui: &mut egui::Ui,
         ctx: &egui::Context,
@@ -2849,39 +3035,63 @@ impl ReachApp {
             ui.label("File transfer manager unavailable.");
             return;
         };
+        let inbox = mgr.inbox_dir();
+        let dragging_over = ctx.input(|i| !i.raw.hovered_files.is_empty());
 
         let send_tx = snap.client_file_tx.clone().or_else(|| snap.host_file_tx.clone());
         let is_connected = send_tx.is_some();
         if snap.client_file_tx.is_some() {
-            ui.colored_label(
+            theme::status_pill(
+                ui,
+                p.bg_elevated,
                 p.success_fg,
-                "● Connected to remote host — ready to send & receive files (low-priority QUIC stream).",
+                p.success_fg,
+                "● Connected to remote host — ready to send & receive files",
             );
         } else if snap.host_file_tx.is_some() {
-            ui.colored_label(
+            theme::status_pill(
+                ui,
+                p.bg_elevated,
                 p.success_fg,
-                "● Client connected — ready to send & receive files (low-priority QUIC stream).",
+                p.success_fg,
+                "● Client connected — ready to send & receive files",
             );
         } else {
-            ui.colored_label(
+            theme::status_pill(
+                ui,
+                p.warning_bg,
                 p.warning_fg,
-                "○ Not in an active session — connect to or host a peer to send files (you can still manage your Inbox below).",
+                p.warning_fg,
+                "○ Not in an active session — connect to a PC to send files",
             );
         }
-        ui.add_space(6.0);
+        ui.add_space(10.0);
 
-        theme::section_card(
-            ui,
-            p,
-            "File Transfer Controls",
-            Some(&format!(
-                "Inbox: {} · Tip: drag & drop files anywhere onto this window while connected",
-                mgr.inbox_dir().display()
-            )),
-            |ui| {
-                ui.horizontal_wrapped(|ui| {
+        // Visual Dropzone + primary Send button
+        theme::dropzone_frame(p, dragging_over).show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                let headline = if dragging_over {
+                    "Drop to queue file(s) immediately!"
+                } else {
+                    "Drop files anywhere here to send"
+                };
+                ui.label(
+                    egui::RichText::new(headline)
+                        .size(17.0)
+                        .strong()
+                        .color(if dragging_over { p.accent_fg } else { p.text_primary }),
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "Transfers run on a low-priority QUIC stream so video & mouse latency never hitch.",
+                    )
+                    .size(12.5)
+                    .color(p.text_secondary),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
                     let send_btn = theme::filled_button(
-                        "  Send File...  ",
+                        "  Send File(s)...  ",
                         p.accent_fill,
                         p.accent_on_fill,
                     );
@@ -2901,11 +3111,88 @@ impl ReachApp {
                             });
                         }
                     }
+                });
+            });
+        });
+        ui.add_space(8.0);
 
+        theme::section_card(
+            ui,
+            p,
+            "How File Sharing Works",
+            Some("Three fast ways to move files between Windows, Linux, and Android"),
+            |ui| {
+                theme::elevated_row_frame(p).show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("1. Drag & Drop onto Stream or Launcher")
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "Drop files onto the stream window or this dropzone. Received files automatically save into the peer's Inbox.",
+                        )
+                        .size(12.5)
+                        .color(p.text_secondary),
+                    );
+                });
+                ui.add_space(4.0);
+                theme::elevated_row_frame(p).show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("2. In-Stream Quick Send (Ctrl+Alt+F or Ctrl+Alt+H)")
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "While streaming, press Ctrl+Alt+F to pick files or Ctrl+Alt+H to open the Quick Menu. A toast notifies both ends on completion.",
+                        )
+                        .size(12.5)
+                        .color(p.text_secondary),
+                    );
+                });
+                ui.add_space(4.0);
+                theme::elevated_row_frame(p).show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("3. Shared Clipboard (Ctrl+C / Ctrl+V)")
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "Copy text, screenshots, or file handles on one PC and paste directly on the other (files pull on-demand at paste time).",
+                        )
+                        .size(12.5)
+                        .color(p.text_secondary),
+                    );
+                });
+            },
+        );
+
+        theme::section_card(
+            ui,
+            p,
+            "Inbox & Controls",
+            Some(&format!("Current Inbox: {}", inbox.display())),
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.button("Open Inbox Folder").clicked() {
-                        reach_files::open_folder(mgr.inbox_dir());
+                        reach_files::open_folder(&inbox);
                     }
-
+                    if ui.button("Change Folder...").clicked() {
+                        if let Some(picked) = rfd::FileDialog::new()
+                            .set_title("Choose Reach Inbox Folder")
+                            .set_directory(&inbox)
+                            .pick_folder()
+                        {
+                            self.apply_inbox_dir(Some(picked));
+                        }
+                    }
+                    if snap.ui_prefs.custom_inbox_dir.is_some()
+                        && ui.button("Reset Default").clicked()
+                    {
+                        self.apply_inbox_dir(None);
+                    }
                     if ui.button("Clear Finished").clicked() {
                         mgr.clear_finished();
                     }

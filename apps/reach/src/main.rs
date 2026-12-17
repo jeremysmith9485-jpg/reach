@@ -7,6 +7,7 @@ mod identity;
 mod linux;
 mod net_cfg;
 mod pairing;
+mod prefs;
 mod state;
 mod theme;
 mod ui;
@@ -143,11 +144,16 @@ fn main() -> anyhow::Result<()> {
         ..Default::default()
     };
 
+    let initial_prefs = shared.lock().unwrap().ui_prefs.clone();
     eframe::run_native(
         &title,
         options,
         Box::new(move |cc| {
-            theme::apply_theme(&cc.egui_ctx, theme::ThemeMode::Dark, 1.0);
+            theme::apply_theme(
+                &cc.egui_ctx,
+                initial_prefs.theme_mode_enum(),
+                initial_prefs.ui_scale,
+            );
             Ok(Box::new(ui::ReachApp::new(shared)))
         }),
     )

@@ -969,7 +969,7 @@ fn execute_remote_ole_drag(
     if (dropped || drag_state.phase.load(Ordering::Relaxed) == PHASE_DROP) && !pulled {
         let file_mgr_c = Arc::clone(file_mgr);
         let conn_c = conn.clone();
-        let inbox = file_mgr.inbox_dir().to_path_buf();
+        let inbox = file_mgr.inbox_dir();
         rt.spawn(async move {
             let mut saved = Vec::new();
             for entry in files {

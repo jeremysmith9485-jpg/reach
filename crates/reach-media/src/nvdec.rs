@@ -7,6 +7,7 @@
 use std::collections::VecDeque;
 use std::ffi::{c_int, c_void, CStr};
 use std::ptr::null_mut;
+use std::sync::OnceLock;
 
 use anyhow::{bail, Context, Result};
 use libloading::Library;
@@ -38,9 +39,8 @@ const CUDA_LIB: &str = "nvcuda.dll";
 #[cfg(windows)]
 const CUVID_LIB: &str = "nvcuvid.dll";
 
+#[derive(Clone, Copy)]
 struct Api {
-    _cuda: Library,
-    _cuvid: Library,
     cu_init: unsafe extern "C" fn(u32) -> CUresult,
     cu_device_get: unsafe extern "C" fn(*mut CUdevice, c_int) -> CUresult,
     cu_device_get_name: unsafe extern "C" fn(*mut std::os::raw::c_char, c_int, CUdevice) -> CUresult,
@@ -78,21 +78,34 @@ struct Api {
     cu_ctx_synchronize: Option<unsafe extern "C" fn() -> CUresult>,
 }
 
+static API_CACHE: OnceLock<std::result::Result<Api, String>> = OnceLock::new();
+static PROBE_CACHE: OnceLock<NvdecProbeReport> = OnceLock::new();
+
 impl Api {
     fn load() -> Result<Self> {
-        unsafe {
-            let cuda = Library::new(CUDA_LIB).with_context(|| format!("load {CUDA_LIB}"))?;
-            let cuvid = Library::new(CUVID_LIB).with_context(|| format!("load {CUVID_LIB}"))?;
+        let cached = API_CACHE.get_or_init(|| unsafe {
+            let cuda = match Library::new(CUDA_LIB).with_context(|| format!("load {CUDA_LIB}")) {
+                Ok(l) => l,
+                Err(e) => return Err(format!("{e:#}")),
+            };
+            let cuvid = match Library::new(CUVID_LIB).with_context(|| format!("load {CUVID_LIB}")) {
+                Ok(l) => l,
+                Err(e) => return Err(format!("{e:#}")),
+            };
 
             macro_rules! sym {
                 ($lib:expr, $name:literal) => {
-                    *$lib
+                    match $lib
                         .get($name)
-                        .with_context(|| format!("missing symbol {}", std::str::from_utf8($name).unwrap_or("?")))?
+                        .with_context(|| format!("missing symbol {}", std::str::from_utf8($name).unwrap_or("?")))
+                    {
+                        Ok(s) => *s,
+                        Err(e) => return Err(format!("{e:#}")),
+                    }
                 };
             }
 
-            Ok(Self {
+            let api = Self {
                 cu_init: sym!(cuda, b"cuInit\0"),
                 cu_device_get: sym!(cuda, b"cuDeviceGet\0"),
                 cu_device_get_name: sym!(cuda, b"cuDeviceGetName\0"),
@@ -121,9 +134,16 @@ impl Api {
                 cu_destroy_external_memory: cuda.get(b"cuDestroyExternalMemory\0").ok().map(|s| *s),
                 #[cfg(target_os = "linux")]
                 cu_ctx_synchronize: cuda.get(b"cuCtxSynchronize\0").ok().map(|s| *s),
-                _cuda: cuda,
-                _cuvid: cuvid,
-            })
+            };
+            // Keep NVIDIA CUDA/CUVID shared libraries loaded for process lifetime so driver
+            // worker threads/TLS never race with dlclose().
+            std::mem::forget(cuda);
+            std::mem::forget(cuvid);
+            Ok(api)
+        });
+        match cached {
+            Ok(api) => Ok(*api),
+            Err(msg) => Err(anyhow::anyhow!("{msg}")),
         }
     }
 }
@@ -192,8 +212,12 @@ impl NvdecProbeReport {
     }
 }
 
-/// Non-destructively probe CUDA + NVDEC availability and codec caps.
+/// Non-destructively probe CUDA + NVDEC availability and codec caps (cached per process).
 pub fn probe() -> NvdecProbeReport {
+    PROBE_CACHE.get_or_init(probe_uncached).clone()
+}
+
+fn probe_uncached() -> NvdecProbeReport {
     let api = match Api::load() {
         Ok(a) => a,
         Err(e) => {
@@ -306,6 +330,9 @@ struct NvState {
 #[cfg(target_os = "linux")]
 unsafe fn destroy_external_ring(api: &Api, ring: Option<CudaExternalRing>) {
     if let Some(ring) = ring {
+        if let Some(sync_fn) = api.cu_ctx_synchronize {
+            let _ = unsafe { sync_fn() };
+        }
         if let Some(destroy_fn) = api.cu_destroy_external_memory {
             for slot in ring.slots {
                 let _ = unsafe { destroy_fn(slot.ext_mem) };

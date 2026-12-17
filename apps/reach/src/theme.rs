@@ -299,6 +299,42 @@ pub fn tab_button(ui: &mut egui::Ui, p: Palette, selected: bool, label: &str) ->
     ui.add(btn)
 }
 
+pub fn sidebar_nav_button(
+    ui: &mut egui::Ui,
+    p: Palette,
+    selected: bool,
+    label: &str,
+    badge: Option<&str>,
+) -> egui::Response {
+    let (fill, stroke, text_col) = if selected {
+        (p.accent_fill, Stroke::new(1.0, p.accent_fg), p.accent_on_fill)
+    } else {
+        (Color32::TRANSPARENT, Stroke::NONE, p.text_primary)
+    };
+    let text = match badge {
+        Some(b) => format!("{label}   ({b})"),
+        None => label.to_string(),
+    };
+    let btn = egui::Button::new(egui::RichText::new(text).size(14.5).strong().color(text_col))
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(10));
+    ui.add_sized([ui.available_width(), 38.0], btn)
+}
+
+pub fn dropzone_frame(p: Palette, dragging_over: bool) -> egui::Frame {
+    let (fill, stroke_col, stroke_w) = if dragging_over {
+        (p.bg_elevated, p.accent_fg, 2.0)
+    } else {
+        (p.bg_card, p.border_subtle, p.card_stroke_width)
+    };
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(stroke_w, stroke_col))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::symmetric(20, 20))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

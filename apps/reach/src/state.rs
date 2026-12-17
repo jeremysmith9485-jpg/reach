@@ -262,6 +262,7 @@ pub struct SharedState {
     #[allow(dead_code)]
     pub hyprland_virtual_output: Option<String>,
     pub host_settings: HostSettings,
+    pub ui_prefs: crate::prefs::UiPrefs,
 }
 
 impl SharedState {
@@ -297,6 +298,8 @@ pub fn new_shared() -> SharedHandle {
         }
     }
     let (_mode, relay_mode_label, custom_relay_url) = crate::net_cfg::configured_relay_mode(false);
+    let ui_prefs = crate::prefs::UiPrefs::load(&crate::identity::ui_prefs_path());
+    let inbox_dir = ui_prefs.effective_inbox_dir();
 
     Arc::new(Mutex::new(SharedState {
         status_badge: "Idle".to_string(),
@@ -307,9 +310,8 @@ pub fn new_shared() -> SharedHandle {
         saved_hosts,
         custom_relay_url,
         relay_mode_label,
-        file_mgr: Some(Arc::new(reach_files::FileTransferManager::new(
-            reach_files::default_inbox_dir(),
-        ))),
+        file_mgr: Some(Arc::new(reach_files::FileTransferManager::new(inbox_dir))),
+        ui_prefs,
         ..Default::default()
     }))
 }

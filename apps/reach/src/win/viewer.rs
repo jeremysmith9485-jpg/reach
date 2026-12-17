@@ -13,7 +13,10 @@ use hdrhistogram::Histogram;
 use iroh::{EndpointAddr, EndpointId, RelayUrl, TransportAddr};
 use reach_input::win_scancode_to_hid;
 use reach_media::audio::{peak_dbfs, AudioOpusDecoder};
-use reach_media::presenter_assets::{compute_aspect_fit_rect, render_stats_overlay, StatsOverlayData};
+use reach_media::presenter_assets::{
+    compute_aspect_fit_rect, render_quick_menu_overlay, render_stats_overlay, render_toast_overlay,
+    QuickMenuOverlayData, StatsOverlayData,
+};
 use reach_media::{create_decoder_with_d3d11_hdr, supported_client_codecs, DecodedFrame};
 use reach_net::fec::Reassembler;
 use reach_net::hosts::{PerHostSettings, PresentationMode};
@@ -388,6 +391,9 @@ struct WindowState {
     focused: bool,
     mute_speakers: bool,
     show_overlay: bool,
+    quick_menu_open: bool,
+    toast: Option<(String, String, [u8; 4], Instant)>,
+    last_completed_transfer_id: u64,
     simulate_fullscreen: bool,
     test_card: Option<TestCardController>,
     last_phys: (u32, u32),
@@ -431,7 +437,7 @@ impl WindowState {
             format!(" [{}]", self.remote_active_label)
         };
         let new_title = format!(
-            "{}{} | {} | {} | {} fps ({}Hz){} | {}{}{}{}  (Ctrl+Alt: S=stats P=tearing M=mouse N/1-9=monitor K=win-keys Z=unlock A=mute R=resize)",
+            "{}{} | {} | {} | {} fps ({}Hz){} | {}{}{}{}  (Ctrl+Alt+H menu)",
             snap.base_title,
             target_tag,
             mode_lbl,
@@ -452,7 +458,8 @@ impl WindowState {
             }
         }
 
-        if need_ov {
+        let want_overlay = self.quick_menu_open || self.show_overlay || self.toast.is_some();
+        if want_overlay && need_ov {
             let path_label = if let Some(err) = &snap.error {
                 format!("ERR: {err}")
             } else if snap.path.is_known() {
@@ -462,55 +469,148 @@ impl WindowState {
             } else {
                 "CONNECTING".into()
             };
-            let audio_label = if self.mute_speakers {
-                "Muted (Ctrl+Alt+A)".into()
-            } else {
-                format!("{} pkt/s ({:.1} dBFS)", snap.audio_pkts_s, snap.audio_peak_dbfs)
-            };
-            let mouse_mode_label = if !self.forward_input {
-                "Paused (Ctrl+Alt+I)".into()
-            } else {
-                format!(
-                    "{}{}{}",
-                    self.pointer_lock.policy_short_label(),
-                    if self.pointer_lock.locked { " [LOCKED]" } else { "" },
-                    if self.forward_all_kb { " [FW-ALL]" } else { "" }
-                )
-            };
-            let ov_data = StatsOverlayData {
-                path_label,
-                is_direct: matches!(snap.path.kind, crate::net_cfg::PathKind::Direct),
-                presenter_label: "D3D11".into(),
-                present_mode_label: mode_lbl.into(),
-                low_latency_mode: self.presenter.presentation_mode() == PresentationMode::LowestLatency,
-                color_path_label: color_lbl.into(),
-                decoder_name: snap.decoder_name.clone(),
-                codec_label: {
-                    let base = snap
-                        .codec
-                        .map(|c| format!("{c:?}").to_uppercase())
-                        .unwrap_or_else(|| "--".into());
+            let surf = if self.quick_menu_open {
+                let mouse_mode_label = if !self.forward_input {
+                    "Paused".into()
+                } else {
                     format!(
-                        "{base}@{}Hz{}",
-                        snap.stream_refresh_hz,
-                        if snap.stream_hdr { " HDR10" } else { "" }
+                        "{}{}",
+                        self.pointer_lock.policy_short_label(),
+                        if self.pointer_lock.locked { " [LOCKED]" } else { "" }
                     )
-                },
-                width: snap.stream_size.0,
-                height: snap.stream_size.1,
-                fps: snap.fps as u32,
-                dec_p50_ms: snap.decode_p50_ms,
-                dec_p99_ms: snap.decode_p99_ms,
-                rtt_ms: snap.rtt_ms,
-                fec_recovered: snap.fec_recovered,
-                fec_lost: snap.frames_lost,
-                audio_label,
-                mouse_mode_label,
-                resize_frozen: snap.resize_frozen,
+                };
+                let (inbox_label, active_transfers) = self
+                    .shared
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.file_mgr.clone())
+                    .map(|m| {
+                        let dir = m.inbox_dir();
+                        let name = dir
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| dir.display().to_string());
+                        (name, m.active_count())
+                    })
+                    .unwrap_or_else(|| ("Reach Inbox".into(), 0));
+                let qdata = QuickMenuOverlayData {
+                    host_name: snap.base_title.clone(),
+                    path_label,
+                    is_direct: matches!(snap.path.kind, crate::net_cfg::PathKind::Direct),
+                    audio_muted: self.mute_speakers,
+                    mic_enabled: false,
+                    low_latency_mode: self.presenter.presentation_mode()
+                        == PresentationMode::LowestLatency,
+                    mouse_mode_label,
+                    stats_enabled: self.show_overlay,
+                    active_monitor_label: if self.remote_active_label.is_empty() {
+                        "Monitor 1".into()
+                    } else {
+                        self.remote_active_label.clone()
+                    },
+                    inbox_label,
+                    active_transfers,
+                };
+                render_quick_menu_overlay(&qdata)
+            } else if self.show_overlay {
+                let audio_label = if self.mute_speakers {
+                    "Muted (Ctrl+Alt+A)".into()
+                } else {
+                    format!("{} pkt/s ({:.1} dBFS)", snap.audio_pkts_s, snap.audio_peak_dbfs)
+                };
+                let mouse_mode_label = if !self.forward_input {
+                    "Paused (Ctrl+Alt+I)".into()
+                } else {
+                    format!(
+                        "{}{}{}",
+                        self.pointer_lock.policy_short_label(),
+                        if self.pointer_lock.locked { " [LOCKED]" } else { "" },
+                        if self.forward_all_kb { " [FW-ALL]" } else { "" }
+                    )
+                };
+                let ov_data = StatsOverlayData {
+                    path_label,
+                    is_direct: matches!(snap.path.kind, crate::net_cfg::PathKind::Direct),
+                    presenter_label: "D3D11".into(),
+                    present_mode_label: mode_lbl.into(),
+                    low_latency_mode: self.presenter.presentation_mode()
+                        == PresentationMode::LowestLatency,
+                    color_path_label: color_lbl.into(),
+                    decoder_name: snap.decoder_name.clone(),
+                    codec_label: {
+                        let base = snap
+                            .codec
+                            .map(|c| format!("{c:?}").to_uppercase())
+                            .unwrap_or_else(|| "--".into());
+                        format!(
+                            "{base}@{}Hz{}",
+                            snap.stream_refresh_hz,
+                            if snap.stream_hdr { " HDR10" } else { "" }
+                        )
+                    },
+                    width: snap.stream_size.0,
+                    height: snap.stream_size.1,
+                    fps: snap.fps as u32,
+                    dec_p50_ms: snap.decode_p50_ms,
+                    dec_p99_ms: snap.decode_p99_ms,
+                    rtt_ms: snap.rtt_ms,
+                    fec_recovered: snap.fec_recovered,
+                    fec_lost: snap.frames_lost,
+                    audio_label,
+                    mouse_mode_label,
+                    resize_frozen: snap.resize_frozen,
+                };
+                render_stats_overlay(&ov_data)
+            } else if let Some((title, detail, accent, _)) = &self.toast {
+                render_toast_overlay(title, detail, *accent)
+            } else {
+                unreachable!()
             };
-            let surf = render_stats_overlay(&ov_data);
             let _ = self.presenter.update_overlay(&surf);
         }
+    }
+
+    fn mark_overlay_dirty(&self) {
+        if let Ok(mut g) = self.vs.lock() {
+            g.overlay_dirty = true;
+        }
+    }
+
+    fn show_toast(&mut self, title: &str, detail: &str, accent: [u8; 4]) {
+        self.toast = Some((title.to_string(), detail.to_string(), accent, Instant::now()));
+        self.mark_overlay_dirty();
+    }
+
+    fn open_file_picker_and_send(&mut self) {
+        let ftx = self.shared.lock().ok().and_then(|g| g.client_file_tx.clone());
+        let Some(ftx) = ftx else {
+            self.show_toast("File Transfer", "Session file bridge not ready yet", [230, 175, 55, 255]);
+            return;
+        };
+        let host_label = self
+            .vs
+            .lock()
+            .ok()
+            .map(|g| g.base_title.clone())
+            .unwrap_or_else(|| "host".into());
+        self.show_toast("File Picker", "Choose files to send to host Inbox", [56, 152, 236, 255]);
+        std::thread::Builder::new()
+            .name("reach-win-file-picker".into())
+            .spawn(move || {
+                if let Some(paths) = rfd::FileDialog::new()
+                    .set_title(&format!("Send Files to {host_label}"))
+                    .pick_files()
+                {
+                    for path in paths {
+                        let _ = ftx.send(crate::net_cfg::OutboundFileRequest {
+                            path,
+                            purpose: reach_files::FileTransferPurpose::Standard,
+                        });
+                    }
+                }
+            })
+            .ok();
     }
 
     fn preserve_aspect(&self) -> bool {
@@ -546,7 +646,8 @@ impl WindowState {
 
     fn present_now(&mut self) {
         self.sync_overlay_and_title(false);
-        let _ = self.presenter.present(self.preserve_aspect(), self.show_overlay);
+        let show = self.quick_menu_open || self.show_overlay || self.toast.is_some();
+        let _ = self.presenter.present(self.preserve_aspect(), show);
     }
 }
 
@@ -696,6 +797,11 @@ fn run_d3d11_window(
         hdr_enabled: prefs.hdr_enabled,
     }));
 
+    let default_show_hud = shared
+        .lock()
+        .ok()
+        .map(|g| g.ui_prefs.default_show_hud)
+        .unwrap_or(false);
     let (ll_key_tx, ll_key_rx) = mpsc::channel::<(u16, bool)>();
     let mut state = Box::new(WindowState {
         hwnd,
@@ -718,7 +824,10 @@ fn run_d3d11_window(
         forward_all_kb: false,
         focused: true,
         mute_speakers: mute_initial,
-        show_overlay: true,
+        show_overlay: default_show_hud,
+        quick_menu_open: false,
+        toast: None,
+        last_completed_transfer_id: 0,
         simulate_fullscreen: false,
         test_card,
         last_phys: (cw, ch),
@@ -742,7 +851,7 @@ fn run_d3d11_window(
         egui_ctx,
     });
     state.sync_overlay_and_title(true);
-    let _ = state.presenter.present(false, true);
+    let _ = state.presenter.present(false, default_show_hud);
 
     let state_ptr = Box::into_raw(state);
     unsafe {
@@ -1016,6 +1125,47 @@ extern "system" fn viewer_wnd_proc(
                     let _ = DestroyWindow(hwnd);
                     return LRESULT(0);
                 }
+                let mut need_present = false;
+                if let Some((_, _, _, created_at)) = &st.toast {
+                    if created_at.elapsed() >= Duration::from_millis(3500) {
+                        st.toast = None;
+                        st.mark_overlay_dirty();
+                        need_present = true;
+                    }
+                }
+                if let Some(mgr) = st.shared.lock().ok().and_then(|g| g.file_mgr.clone()) {
+                    let snaps = mgr.snapshots();
+                    let inbox_name = mgr
+                        .inbox_dir()
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Reach Inbox")
+                        .to_string();
+                    let newest = snaps
+                        .into_iter()
+                        .filter(|s| {
+                            s.status == reach_files::TransferStatus::Completed
+                                && s.transfer_id > st.last_completed_transfer_id
+                        })
+                        .max_by_key(|s| s.transfer_id);
+                    if let Some(s) = newest {
+                        st.last_completed_transfer_id = s.transfer_id;
+                        let (title, detail, accent) = match s.direction {
+                            reach_files::TransferDirection::Receive => (
+                                "File Received",
+                                format!("{} -> {}", s.file_name, inbox_name),
+                                [56, 200, 140, 255],
+                            ),
+                            reach_files::TransferDirection::Send => (
+                                "File Sent",
+                                s.file_name.clone(),
+                                [56, 152, 236, 255],
+                            ),
+                        };
+                        st.show_toast(&title, &detail, accent);
+                        need_present = true;
+                    }
+                }
                 if let Some(at) = st.last_resize_at {
                     if at.elapsed() >= Duration::from_millis(250) {
                         st.last_resize_at = None;
@@ -1032,6 +1182,9 @@ extern "system" fn viewer_wnd_proc(
                             let _ = st.to_net.send(ToNet::Ctrl(ClientMsg::Resize(req)));
                         }
                     }
+                }
+                if need_present {
+                    st.present_now();
                 }
                 LRESULT(0)
             }
@@ -1108,6 +1261,18 @@ extern "system" fn viewer_wnd_proc(
             WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
             | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP => {
                 if msg == WM_LBUTTONDOWN {
+                    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    if !st.pointer_lock.locked
+                        && !st.is_local_loopback
+                        && x >= (st.last_phys.0 as i32 - 44).max(0)
+                        && y <= 36
+                    {
+                        st.quick_menu_open = !st.quick_menu_open;
+                        st.mark_overlay_dirty();
+                        st.present_now();
+                        return LRESULT(0);
+                    }
                     st.left_btn_down = true;
                 } else if msg == WM_LBUTTONUP {
                     st.left_btn_down = false;
@@ -1158,11 +1323,139 @@ extern "system" fn viewer_wnd_proc(
 
                 let ctrl_down = GetKeyState(VK_CONTROL.0 as i32) < 0;
                 let alt_down = GetKeyState(VK_MENU.0 as i32) < 0;
+                if st.quick_menu_open && down && !repeat && !(ctrl_down && alt_down) {
+                    let handled = match vk {
+                        0x48 | 0x1B => {
+                            st.quick_menu_open = false;
+                            st.mark_overlay_dirty();
+                            st.present_now();
+                            true
+                        }
+                        0x46 if !st.is_local_loopback => {
+                            st.quick_menu_open = false;
+                            st.open_file_picker_and_send();
+                            st.present_now();
+                            true
+                        }
+                        0x53 => {
+                            st.quick_menu_open = false;
+                            st.show_overlay = !st.show_overlay;
+                            st.show_toast(
+                                "Stats HUD",
+                                if st.show_overlay { "Shown" } else { "Hidden" },
+                                [56, 152, 236, 255],
+                            );
+                            st.present_now();
+                            true
+                        }
+                        0x41 => {
+                            st.quick_menu_open = false;
+                            st.mute_speakers = !st.mute_speakers;
+                            let _ = st.to_net.send(ToNet::MuteSpeakers(st.mute_speakers));
+                            st.show_toast(
+                                "Host Audio",
+                                if st.mute_speakers { "Muted" } else { "Unmuted" },
+                                if st.mute_speakers { [230, 175, 55, 255] } else { [56, 200, 140, 255] },
+                            );
+                            st.present_now();
+                            true
+                        }
+                        0x4D if !st.is_local_loopback => {
+                            st.quick_menu_open = false;
+                            let next = st.pointer_lock.cycle_policy();
+                            let _ = st.to_net.send(ToNet::Ctrl(ClientMsg::SetMouseModePolicy(next)));
+                            st.pointer_lock.sync_lock(hwnd, st.forward_input, st.focused);
+                            if !st.pointer_lock.locked {
+                                st.rel_history.clear();
+                                st.cursor_cache
+                                    .apply_now(false, !st.is_local_loopback);
+                            }
+                            let lbl = st.pointer_lock.policy_short_label();
+                            st.show_toast("Mouse Mode", lbl, [56, 152, 236, 255]);
+                            st.present_now();
+                            true
+                        }
+                        0x5A => {
+                            st.quick_menu_open = false;
+                            st.forward_input = false;
+                            st.forward_all_kb = false;
+                            st.ll_hook.uninstall();
+                            st.pointer_lock.release();
+                            st.rel_history.clear();
+                            st.release_held();
+                            st.cursor_cache
+                                .apply_now(false, !st.is_local_loopback);
+                            st.show_toast("Input", "Unlocked & paused (Ctrl+Alt+I to resume)", [56, 200, 140, 255]);
+                            st.present_now();
+                            true
+                        }
+                        0x50 => {
+                            st.quick_menu_open = false;
+                            let next = match st.presenter.presentation_mode() {
+                                PresentationMode::LowestLatency => PresentationMode::Smooth,
+                                PresentationMode::Smooth => PresentationMode::LowestLatency,
+                            };
+                            st.presenter.set_presentation_mode(next);
+                            let lbl = match next {
+                                PresentationMode::LowestLatency => "Low Latency (Tearing)",
+                                PresentationMode::Smooth => "Smooth (VSync)",
+                            };
+                            st.show_toast("Presentation Mode", lbl, [56, 152, 236, 255]);
+                            st.present_now();
+                            true
+                        }
+                        0x4E if !st.is_local_loopback && !st.remote_monitors.is_empty() => {
+                            st.quick_menu_open = false;
+                            let cur_idx = st
+                                .remote_monitors
+                                .iter()
+                                .position(|m| m.id == st.active_monitor_id)
+                                .unwrap_or(0);
+                            let next = &st.remote_monitors[(cur_idx + 1) % st.remote_monitors.len()];
+                            st.active_monitor_id = next.id.clone();
+                            let name = next.name.clone();
+                            let _ = st.to_net.send(ToNet::Ctrl(
+                                ClientMsg::SelectCaptureTarget(CaptureTarget::Monitor(next.id.clone())),
+                            ));
+                            st.show_toast("Monitor", &name, [56, 152, 236, 255]);
+                            st.present_now();
+                            true
+                        }
+                        0x52 => {
+                            st.quick_menu_open = false;
+                            let _ = st.to_net.send(ToNet::Ctrl(ClientMsg::ForceResize));
+                            st.show_toast("Display", "Requested resize sync", [56, 152, 236, 255]);
+                            st.present_now();
+                            true
+                        }
+                        _ => false,
+                    };
+                    if handled {
+                        st.release_held();
+                        return LRESULT(0);
+                    }
+                }
                 if ctrl_down && alt_down && down && !repeat {
                     let handled = match vk {
+                        0x48 => {
+                            st.quick_menu_open = !st.quick_menu_open;
+                            st.mark_overlay_dirty();
+                            st.present_now();
+                            true
+                        }
+                        0x46 if !st.is_local_loopback => {
+                            st.open_file_picker_and_send();
+                            st.present_now();
+                            true
+                        }
                         0x53 => {
                             // Ctrl+Alt+S -> Stats Overlay
                             st.show_overlay = !st.show_overlay;
+                            st.show_toast(
+                                "Stats HUD",
+                                if st.show_overlay { "Shown" } else { "Hidden" },
+                                [56, 152, 236, 255],
+                            );
                             st.present_now();
                             true
                         }
@@ -1173,7 +1466,11 @@ extern "system" fn viewer_wnd_proc(
                                 PresentationMode::Smooth => PresentationMode::LowestLatency,
                             };
                             st.presenter.set_presentation_mode(next);
-                            st.sync_overlay_and_title(true);
+                            let lbl = match next {
+                                PresentationMode::LowestLatency => "Low Latency (Tearing)",
+                                PresentationMode::Smooth => "Smooth (VSync)",
+                            };
+                            st.show_toast("Presentation Mode", lbl, [56, 152, 236, 255]);
                             st.present_now();
                             true
                         }
@@ -1190,7 +1487,11 @@ extern "system" fn viewer_wnd_proc(
                             }
                             st.cursor_cache
                                 .apply_now(st.pointer_lock.locked, !st.is_local_loopback);
-                            st.sync_overlay_and_title(true);
+                            st.show_toast(
+                                "Input Forwarding",
+                                if st.forward_input { "Resumed" } else { "Paused" },
+                                [56, 152, 236, 255],
+                            );
                             st.present_now();
                             true
                         }
@@ -1204,7 +1505,8 @@ extern "system" fn viewer_wnd_proc(
                                 st.cursor_cache
                                     .apply_now(false, !st.is_local_loopback);
                             }
-                            st.sync_overlay_and_title(true);
+                            let lbl = st.pointer_lock.policy_short_label();
+                            st.show_toast("Mouse Mode", lbl, [56, 152, 236, 255]);
                             st.present_now();
                             true
                         }
@@ -1221,7 +1523,11 @@ extern "system" fn viewer_wnd_proc(
                                 st.forward_all_kb = true;
                                 st.forward_input = true;
                             }
-                            st.sync_overlay_and_title(true);
+                            st.show_toast(
+                                "Win/Alt+Tab Keys",
+                                if st.forward_all_kb { "Forwarding to host" } else { "Local desktop" },
+                                [56, 152, 236, 255],
+                            );
                             st.present_now();
                             true
                         }
@@ -1235,7 +1541,7 @@ extern "system" fn viewer_wnd_proc(
                             st.release_held();
                             st.cursor_cache
                                 .apply_now(false, !st.is_local_loopback);
-                            st.sync_overlay_and_title(true);
+                            st.show_toast("Input", "Unlocked & paused (Ctrl+Alt+I to resume)", [56, 200, 140, 255]);
                             st.present_now();
                             true
                         }
@@ -1243,13 +1549,19 @@ extern "system" fn viewer_wnd_proc(
                             // Ctrl+Alt+A -> Mute/Unmute speakers
                             st.mute_speakers = !st.mute_speakers;
                             let _ = st.to_net.send(ToNet::MuteSpeakers(st.mute_speakers));
-                            st.sync_overlay_and_title(true);
+                            st.show_toast(
+                                "Host Audio",
+                                if st.mute_speakers { "Muted" } else { "Unmuted" },
+                                if st.mute_speakers { [230, 175, 55, 255] } else { [56, 200, 140, 255] },
+                            );
                             st.present_now();
                             true
                         }
                         0x52 => {
                             // Ctrl+Alt+R -> Force Resize
                             let _ = st.to_net.send(ToNet::Ctrl(ClientMsg::ForceResize));
+                            st.show_toast("Display", "Requested resize sync", [56, 152, 236, 255]);
+                            st.present_now();
                             true
                         }
                         0x4E if !st.is_local_loopback && !st.remote_monitors.is_empty() => {
@@ -1261,9 +1573,12 @@ extern "system" fn viewer_wnd_proc(
                                 .unwrap_or(0);
                             let next = &st.remote_monitors[(cur_idx + 1) % st.remote_monitors.len()];
                             st.active_monitor_id = next.id.clone();
+                            let name = next.name.clone();
                             let _ = st.to_net.send(ToNet::Ctrl(
                                 ClientMsg::SelectCaptureTarget(CaptureTarget::Monitor(next.id.clone())),
                             ));
+                            st.show_toast("Monitor", &name, [56, 152, 236, 255]);
+                            st.present_now();
                             true
                         }
                         0x31..=0x39 if !st.is_local_loopback => {
@@ -1271,9 +1586,12 @@ extern "system" fn viewer_wnd_proc(
                             let idx = (vk - 0x31) as usize;
                             if let Some(m) = st.remote_monitors.get(idx) {
                                 st.active_monitor_id = m.id.clone();
+                                let name = m.name.clone();
                                 let _ = st.to_net.send(ToNet::Ctrl(
                                     ClientMsg::SelectCaptureTarget(CaptureTarget::Monitor(m.id.clone())),
                                 ));
+                                st.show_toast("Monitor", &name, [56, 152, 236, 255]);
+                                st.present_now();
                                 true
                             } else {
                                 false

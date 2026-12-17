@@ -65,6 +65,9 @@ enum class ReachThemeMode(val id: String, val label: String) {
 object ReachThemePrefs {
     private const val PREF_NAME = "reach_ui_prefs"
     private const val KEY_THEME_MODE = "theme_mode"
+    private const val KEY_TRACKPAD_SENSITIVITY = "trackpad_sensitivity"
+    private const val KEY_NATURAL_SCROLL = "natural_scroll"
+    private const val KEY_AUTO_HIDE_TOOLBAR = "auto_hide_toolbar"
 
     fun loadThemeMode(context: Context): ReachThemeMode {
         val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -76,6 +79,40 @@ object ReachThemePrefs {
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_THEME_MODE, mode.id)
+            .apply()
+    }
+
+    fun loadTrackpadSensitivity(context: Context): Float =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getFloat(KEY_TRACKPAD_SENSITIVITY, 1.0f)
+            .coerceIn(0.5f, 2.5f)
+
+    fun saveTrackpadSensitivity(context: Context, value: Float) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putFloat(KEY_TRACKPAD_SENSITIVITY, value.coerceIn(0.5f, 2.5f))
+            .apply()
+    }
+
+    fun loadNaturalScroll(context: Context): Boolean =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_NATURAL_SCROLL, true)
+
+    fun saveNaturalScroll(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_NATURAL_SCROLL, enabled)
+            .apply()
+    }
+
+    fun loadAutoHideToolbar(context: Context): Boolean =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_AUTO_HIDE_TOOLBAR, true)
+
+    fun saveAutoHideToolbar(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_AUTO_HIDE_TOOLBAR, enabled)
             .apply()
     }
 }

@@ -40,6 +40,7 @@ import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FileUpload
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.MonitorHeart
@@ -51,6 +52,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.VpnKey
 import androidx.compose.material3.Button
@@ -66,6 +68,7 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -74,6 +77,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -1049,6 +1053,16 @@ private fun SettingsTab(
     densityDpi: Int,
     refreshHz: Float,
 ) {
+    val context = LocalContext.current
+    var trackpadSensitivity by remember {
+        mutableFloatStateOf(ReachThemePrefs.loadTrackpadSensitivity(context))
+    }
+    var naturalScroll by remember {
+        mutableStateOf(ReachThemePrefs.loadNaturalScroll(context))
+    }
+    var autoHideToolbar by remember {
+        mutableStateOf(ReachThemePrefs.loadAutoHideToolbar(context))
+    }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1082,6 +1096,67 @@ private fun SettingsTab(
             Spacer(Modifier.height(6.dp))
             Text(
                 "All session controls automatically scale with Android system font size & TalkBack.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        ReachSectionCard(
+            title = "Trackpad & Session Controls",
+            subtitle = "Defaults applied automatically when you launch a remote stream",
+            icon = Icons.Rounded.TouchApp,
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Trackpad Sensitivity", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    "%.1f×".format(trackpadSensitivity),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+            Slider(
+                value = trackpadSensitivity,
+                onValueChange = { next ->
+                    trackpadSensitivity = next
+                    ReachThemePrefs.saveTrackpadSensitivity(context, next)
+                },
+                valueRange = 0.5f..2.5f,
+                steps = 19,
+            )
+            ReachToggleRow(
+                title = "Natural Two-Finger Scroll",
+                subtitle = "Scroll content in the direction your fingers move",
+                checked = naturalScroll,
+                onCheckedChange = { next ->
+                    naturalScroll = next
+                    ReachThemePrefs.saveNaturalScroll(context, next)
+                },
+            )
+            ReachToggleRow(
+                title = "Auto-Hide Top Toolbar (4s)",
+                subtitle = "Keep the top session pill compact while streaming",
+                checked = autoHideToolbar,
+                onCheckedChange = { next ->
+                    autoHideToolbar = next
+                    ReachThemePrefs.saveAutoHideToolbar(context, next)
+                },
+            )
+        }
+
+        ReachSectionCard(
+            title = "How File Sharing Works",
+            subtitle = "Send & receive files seamlessly during a session",
+            icon = Icons.Rounded.FolderOpen,
+        ) {
+            Text(
+                "• In-Session Files: Tap the Folder icon on the session bar to send files to your PC's Inbox or save incoming files to Downloads.\n" +
+                    "• Share Sheet: Use Android Share -> Reach from any app while connected.\n" +
+                    "• Shared Clipboard: Copy text or images and sync across devices.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

@@ -113,6 +113,7 @@ pub struct VulkanPresenter {
     frame_cursor: usize,
 
     ext_ring: Option<ExternalNv12Ring>,
+    retired_ext_rings: Vec<ExternalNv12Ring>,
     ext_generation: u64,
     stream_transfer: ColorTransfer,
     stream_max_nits: f32,
@@ -309,6 +310,7 @@ impl VulkanPresenter {
             frames,
             frame_cursor: 0,
             ext_ring: None,
+            retired_ext_rings: Vec::new(),
             ext_generation: 0,
             stream_transfer: ColorTransfer::SdrBt709,
             stream_max_nits: 1000.0,
@@ -355,6 +357,9 @@ impl VulkanPresenter {
 
     /// Allocate a 2-slot `DEVICE_LOCAL` NV12 export ring (`OPAQUE_FD`) so CUDA/NVDEC
     /// copies decoded surfaces directly to Vulkan GPU memory.
+    ///
+    /// Any prior ring is moved into `retired_ext_rings` rather than immediately freed so CUDA
+    /// never touches unmapped Vulkan memory while still detaching the old generation.
     pub fn allocate_external_nv12_ring(
         &mut self,
         width: u32,
@@ -365,7 +370,9 @@ impl VulkanPresenter {
         }
 
         unsafe { self.device.device_wait_idle() }?;
-        self.destroy_external_ring();
+        if let Some(old) = self.ext_ring.take() {
+            self.retired_ext_rings.push(old);
+        }
         let ext_loader = self.ext_mem_fd_loader.as_ref().expect("ext_mem_fd");
 
         let y_stride = (width + 255) & !255;
@@ -445,8 +452,30 @@ impl VulkanPresenter {
     }
 
     pub fn drop_external_ring(&mut self) {
+        if let Some(old) = self.ext_ring.take() {
+            self.retired_ext_rings.push(old);
+        }
+    }
+
+    /// Free previously retired external-memory rings once CUDA has finished using/detaching them.
+    pub fn reclaim_retired_external_rings(&mut self, max_detached_gen: u64) {
+        if !self
+            .retired_ext_rings
+            .iter()
+            .any(|r| r.generation <= max_detached_gen)
+        {
+            return;
+        }
         let _ = unsafe { self.device.device_wait_idle() };
-        self.destroy_external_ring();
+        let mut i = 0;
+        while i < self.retired_ext_rings.len() {
+            if self.retired_ext_rings[i].generation <= max_detached_gen {
+                let ring = self.retired_ext_rings.swap_remove(i);
+                free_ring_slots(&self.device, ring);
+            } else {
+                i += 1;
+            }
+        }
     }
 
     /// Release an external slot directly if a decoded frame was superseded before presentation.
@@ -1323,12 +1352,10 @@ impl VulkanPresenter {
 
     fn destroy_external_ring(&mut self) {
         if let Some(ring) = self.ext_ring.take() {
-            for slot in ring.slots {
-                unsafe {
-                    self.device.destroy_buffer(slot.buffer, None);
-                    self.device.free_memory(slot.memory, None);
-                }
-            }
+            free_ring_slots(&self.device, ring);
+        }
+        for ring in self.retired_ext_rings.drain(..) {
+            free_ring_slots(&self.device, ring);
         }
     }
 }
@@ -1408,6 +1435,15 @@ pub fn close_external_slot_fds(slots: Vec<ExternalNv12SlotDesc>) {
             unsafe {
                 drop(std::os::fd::OwnedFd::from_raw_fd(slot.fd));
             }
+        }
+    }
+}
+
+fn free_ring_slots(device: &ash::Device, ring: ExternalNv12Ring) {
+    for slot in ring.slots {
+        unsafe {
+            device.destroy_buffer(slot.buffer, None);
+            device.free_memory(slot.memory, None);
         }
     }
 }
