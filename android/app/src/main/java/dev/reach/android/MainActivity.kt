@@ -62,6 +62,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -241,6 +242,55 @@ fun ReachAndroidApp(
     var updateInfo by remember { mutableStateOf<UpdateCheckInfo?>(null) }
     var updateBannerDismissed by remember { mutableStateOf(false) }
     var updateCheckStatus by remember { mutableStateOf("") }
+    var updateInstallState by remember { mutableStateOf<UpdateInstallState>(UpdateInstallState.Idle) }
+
+    fun installOrLaunchUpdate(upd: UpdateCheckInfo) {
+        val ready = updateInstallState as? UpdateInstallState.ReadyToInstall
+        if (ready != null && ready.apkFile.exists()) {
+            UpdateChecker.launchApkInstaller(context, ready.apkFile)
+                .onSuccess { launched ->
+                    updateInstallState = if (launched) {
+                        ready.copy(note = "Installer opened — tap Update to finish.")
+                    } else {
+                        ready.copy(note = "Enable 'Allow from this source' for Reach, then tap Install Now.")
+                    }
+                }
+                .onFailure { err ->
+                    updateInstallState = UpdateInstallState.Error(err.message ?: "Could not open installer")
+                }
+            return
+        }
+        if (updateInstallState is UpdateInstallState.Downloading ||
+            updateInstallState is UpdateInstallState.Verifying
+        ) {
+            return
+        }
+        scope.launch {
+            updateInstallState = UpdateInstallState.Downloading(0L, upd.apkSizeBytes.toLong())
+            val res = UpdateChecker.downloadAndVerifyApk(context, upd) { dl, total ->
+                updateInstallState = UpdateInstallState.Downloading(dl, total)
+            }
+            res.onSuccess { apkFile ->
+                updateInstallState = UpdateInstallState.Verifying
+                UpdateChecker.launchApkInstaller(context, apkFile)
+                    .onSuccess { launched ->
+                        updateInstallState = UpdateInstallState.ReadyToInstall(
+                            apkFile = apkFile,
+                            note = if (launched) {
+                                "SHA-256 verified — installer opened."
+                            } else {
+                                "SHA-256 verified. Enable 'Allow from this source', then tap Install Now."
+                            },
+                        )
+                    }
+                    .onFailure { err ->
+                        updateInstallState = UpdateInstallState.Error(err.message ?: "Could not launch installer")
+                    }
+            }.onFailure { err ->
+                updateInstallState = UpdateInstallState.Error(err.message ?: "Update download failed")
+            }
+        }
+    }
 
     var previewW by remember { mutableIntStateOf(0) }
     var previewH by remember { mutableIntStateOf(0) }
@@ -578,46 +628,100 @@ fun ReachAndroidApp(
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 8.dp),
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 14.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                "Reach v${availUpd.latestVersion} available",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = ext.onOnlineContainer,
-                            )
-                            Text(
-                                "Installed: v${availUpd.currentVersion}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = ext.onOnlineContainer.copy(alpha = 0.85f),
-                            )
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Button(
-                                onClick = {
-                                    val url = availUpd.apkDownloadUrl.ifEmpty { availUpd.releaseUrl }
-                                    runCatching {
-                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                Text(
+                                    "Reach v${availUpd.latestVersion} available",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = ext.onOnlineContainer,
+                                )
+                                val sub = when (val st = updateInstallState) {
+                                    is UpdateInstallState.Downloading -> {
+                                        val dlMb = st.downloadedBytes / (1024.0 * 1024.0)
+                                        val totMb = st.totalBytes / (1024.0 * 1024.0)
+                                        if (st.totalBytes > 0L) {
+                                            "Downloading APK: %.1f / %.1f MB".format(dlMb, totMb)
+                                        } else {
+                                            "Downloading APK: %.1f MB".format(dlMb)
+                                        }
                                     }
-                                },
-                                modifier = Modifier.heightIn(min = 44.dp),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                            ) {
-                                Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Update")
+                                    is UpdateInstallState.Verifying -> "Verifying SHA-256 signature..."
+                                    is UpdateInstallState.ReadyToInstall -> st.note ?: "Ready to install"
+                                    is UpdateInstallState.Error -> st.message
+                                    UpdateInstallState.Idle -> "Installed: v${availUpd.currentVersion}"
+                                }
+                                Text(
+                                    sub,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (updateInstallState is UpdateInstallState.Error) {
+                                        MaterialTheme.colorScheme.error
+                                    } else {
+                                        ext.onOnlineContainer.copy(alpha = 0.88f)
+                                    },
+                                )
                             }
-                            TextButton(
-                                onClick = { updateBannerDismissed = true },
-                                modifier = Modifier.heightIn(min = 44.dp),
-                            ) {
-                                Text("Dismiss")
+                            val busyInstall = updateInstallState is UpdateInstallState.Downloading ||
+                                updateInstallState is UpdateInstallState.Verifying
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Button(
+                                    enabled = !busyInstall,
+                                    onClick = { installOrLaunchUpdate(availUpd) },
+                                    modifier = Modifier.heightIn(min = 44.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(
+                                        when (updateInstallState) {
+                                            is UpdateInstallState.ReadyToInstall -> "Install Now"
+                                            is UpdateInstallState.Error -> "Retry"
+                                            is UpdateInstallState.Downloading -> "Downloading..."
+                                            is UpdateInstallState.Verifying -> "Verifying..."
+                                            UpdateInstallState.Idle -> "Install Update"
+                                        },
+                                    )
+                                }
+                                TextButton(
+                                    onClick = {
+                                        val url = availUpd.apkDownloadUrl.ifEmpty { availUpd.releaseUrl }
+                                        runCatching {
+                                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                                        }
+                                    },
+                                    modifier = Modifier.heightIn(min = 44.dp),
+                                ) {
+                                    Text("Browser")
+                                }
+                                TextButton(
+                                    onClick = { updateBannerDismissed = true },
+                                    modifier = Modifier.heightIn(min = 44.dp),
+                                ) {
+                                    Text("Dismiss")
+                                }
                             }
+                        }
+                        val dlState = updateInstallState
+                        if (dlState is UpdateInstallState.Downloading) {
+                            if (dlState.totalBytes > 0L) {
+                                LinearProgressIndicator(
+                                    progress = { (dlState.downloadedBytes.toFloat() / dlState.totalBytes.toFloat()).coerceIn(0f, 1f) },
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            } else {
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                            }
+                        } else if (dlState is UpdateInstallState.Verifying) {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                         }
                     }
                 }
@@ -731,6 +835,8 @@ fun ReachAndroidApp(
                         deviceProbe = deviceProbe,
                         logLines = logLines,
                         updateStatus = updateCheckStatus,
+                        updateInfo = updateInfo,
+                        updateInstallState = updateInstallState,
                         onCheckUpdates = {
                             scope.launch {
                                 updateCheckStatus = "Checking for updates..."
@@ -748,6 +854,10 @@ fun ReachAndroidApp(
                                         updateCheckStatus = "Update check failed: ${err.message}"
                                     }
                             }
+                        },
+                        onInstallUpdate = { upd ->
+                            updateBannerDismissed = false
+                            installOrLaunchUpdate(upd)
                         },
                         onRefreshLogs = { refreshStateFromRust() },
                     )
@@ -1281,7 +1391,10 @@ private fun DiagnosticsTab(
     deviceProbe: AndroidDeviceProbe?,
     logLines: List<String>,
     updateStatus: String,
+    updateInfo: UpdateCheckInfo?,
+    updateInstallState: UpdateInstallState,
     onCheckUpdates: () -> Unit,
+    onInstallUpdate: (UpdateCheckInfo) -> Unit,
     onRefreshLogs: () -> Unit,
 ) {
     Column(
@@ -1305,11 +1418,32 @@ private fun DiagnosticsTab(
                     style = MaterialTheme.typography.bodySmall,
                     modifier = Modifier.weight(1f).padding(end = 8.dp),
                 )
-                OutlinedButton(
-                    onClick = onCheckUpdates,
-                    modifier = Modifier.heightIn(min = 48.dp),
-                ) {
-                    Text("Check Updates")
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    val upd = updateInfo
+                    if (upd != null && upd.updateAvailable) {
+                        val busyInstall = updateInstallState is UpdateInstallState.Downloading ||
+                            updateInstallState is UpdateInstallState.Verifying
+                        Button(
+                            enabled = !busyInstall,
+                            onClick = { onInstallUpdate(upd) },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) {
+                            Text(
+                                when (updateInstallState) {
+                                    is UpdateInstallState.ReadyToInstall -> "Install Now"
+                                    is UpdateInstallState.Downloading -> "Downloading..."
+                                    is UpdateInstallState.Verifying -> "Verifying..."
+                                    else -> "Install v${upd.latestVersion}"
+                                },
+                            )
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = onCheckUpdates,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Text("Check Updates")
+                    }
                 }
             }
         }

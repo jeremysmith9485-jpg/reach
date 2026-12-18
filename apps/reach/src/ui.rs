@@ -618,37 +618,105 @@ impl eframe::App for ReachApp {
                         if info.update_available {
                             ui.add_space(6.0);
                             theme::elevated_row_frame(p).show(ui, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.colored_label(
-                                        p.success_fg,
-                                        format!(
-                                            "Update available: v{} (you have v{})",
-                                            info.latest_version, info.current_version
-                                        ),
-                                    );
-                                    let dl_url = reach_net::update::select_asset_for_platform(
-                                        info,
-                                        crate::update::current_platform(),
-                                    )
-                                    .map(|a| a.download_url.clone())
-                                    .unwrap_or_else(|| info.release_url.clone());
-                                    if ui
-                                        .add(theme::filled_button(
-                                            "Download Update",
-                                            p.success_fill,
-                                            p.success_on_fill,
-                                        ))
-                                        .clicked()
-                                    {
-                                        crate::update::open_url_in_browser(&dl_url);
+                                let dl_url =
+                                    crate::update::preferred_asset_for_current_runtime(info)
+                                        .map(|a| a.download_url.clone())
+                                        .unwrap_or_else(|| info.release_url.clone());
+                                match &snap.update_install {
+                                    crate::state::UpdateInstallState::Idle => {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.colored_label(
+                                                p.success_fg,
+                                                format!(
+                                                    "Update available: v{} (you have v{})",
+                                                    info.latest_version, info.current_version
+                                                ),
+                                            );
+                                            if ui
+                                                .add(theme::filled_button(
+                                                    "Install Update & Restart",
+                                                    p.success_fill,
+                                                    p.success_on_fill,
+                                                ))
+                                                .clicked()
+                                            {
+                                                crate::update::spawn_self_update(
+                                                    info.clone(),
+                                                    self.shared.clone(),
+                                                    ctx.clone(),
+                                                );
+                                            }
+                                            if ui.button("Open in Browser").clicked() {
+                                                crate::update::open_url_in_browser(&dl_url);
+                                            }
+                                            if ui.button("Release Notes").clicked() {
+                                                crate::update::open_url_in_browser(&info.release_url);
+                                            }
+                                            if ui.button("Dismiss").clicked() {
+                                                self.update_banner_dismissed = true;
+                                            }
+                                        });
                                     }
-                                    if ui.button("Release Notes").clicked() {
-                                        crate::update::open_url_in_browser(&info.release_url);
+                                    crate::state::UpdateInstallState::Downloading {
+                                        downloaded_bytes,
+                                        total_bytes,
+                                        label,
+                                    } => {
+                                        let frac = if *total_bytes > 0 {
+                                            (*downloaded_bytes as f32 / *total_bytes as f32)
+                                                .clamp(0.0, 1.0)
+                                        } else {
+                                            0.0
+                                        };
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spinner();
+                                            ui.colored_label(
+                                                p.accent_fg,
+                                                format!(
+                                                    "{label} ({:.1} / {:.1} MB)",
+                                                    *downloaded_bytes as f64 / (1024.0 * 1024.0),
+                                                    *total_bytes as f64 / (1024.0 * 1024.0)
+                                                ),
+                                            );
+                                        });
+                                        ui.add(egui::ProgressBar::new(frac).show_percentage());
                                     }
-                                    if ui.button("Dismiss").clicked() {
-                                        self.update_banner_dismissed = true;
+                                    crate::state::UpdateInstallState::Verifying { label }
+                                    | crate::state::UpdateInstallState::Applying { label } => {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spinner();
+                                            ui.colored_label(p.success_fg, label);
+                                        });
                                     }
-                                });
+                                    crate::state::UpdateInstallState::Failed(msg) => {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.colored_label(
+                                                p.danger_fg,
+                                                format!("Update failed: {msg}"),
+                                            );
+                                            if ui
+                                                .add(theme::filled_button(
+                                                    "Retry",
+                                                    p.accent_fill,
+                                                    p.accent_on_fill,
+                                                ))
+                                                .clicked()
+                                            {
+                                                crate::update::spawn_self_update(
+                                                    info.clone(),
+                                                    self.shared.clone(),
+                                                    ctx.clone(),
+                                                );
+                                            }
+                                            if ui.button("Open in Browser").clicked() {
+                                                crate::update::open_url_in_browser(&dl_url);
+                                            }
+                                            if ui.button("Dismiss").clicked() {
+                                                self.update_banner_dismissed = true;
+                                            }
+                                        });
+                                    }
+                                }
                             });
                         }
                     }
@@ -2555,6 +2623,31 @@ impl ReachApp {
                     {
                         self.update_banner_dismissed = false;
                         crate::update::spawn_update_check(self.shared.clone(), ctx.clone());
+                    }
+                    if let Some(info) = &snap.update_info {
+                        if info.update_available
+                            && matches!(
+                                snap.update_install,
+                                crate::state::UpdateInstallState::Idle
+                                    | crate::state::UpdateInstallState::Failed(_)
+                            )
+                        {
+                            if ui
+                                .add(theme::filled_button(
+                                    &format!("Install v{} & Restart", info.latest_version),
+                                    p.success_fill,
+                                    p.success_on_fill,
+                                ))
+                                .clicked()
+                            {
+                                self.update_banner_dismissed = false;
+                                crate::update::spawn_self_update(
+                                    info.clone(),
+                                    self.shared.clone(),
+                                    ctx.clone(),
+                                );
+                            }
+                        }
                     }
                     if ui.button("Export Logs to Downloads").clicked() {
                         self.export_logs();

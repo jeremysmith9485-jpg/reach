@@ -2,5 +2,6 @@
 <paths>
     <cache-path name="shared_logs" path="logs/" />
     <cache-path name="shared_clipboard" path="clipboard/" />
+    <cache-path name="updates" path="updates/" />
     <files-path name="reach_files" path="." />
 </paths>

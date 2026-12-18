@@ -191,6 +191,24 @@ pub enum HostOnlineState {
     Offline,
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum UpdateInstallState {
+    #[default]
+    Idle,
+    Downloading {
+        downloaded_bytes: u64,
+        total_bytes: u64,
+        label: String,
+    },
+    Verifying {
+        label: String,
+    },
+    Applying {
+        label: String,
+    },
+    Failed(String),
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct SharedState {
     pub status_badge: String,
@@ -234,6 +252,7 @@ pub struct SharedState {
     pub update_checking: bool,
     pub update_info: Option<reach_net::update::UpdateInfo>,
     pub update_status: String,
+    pub update_install: UpdateInstallState,
 
     pub monitors: Vec<MonitorEntry>,
     pub vdd_installed: bool,

@@ -1205,6 +1205,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 dependencies = [
  "block-buffer",
+ "const-oid",
  "crypto-common",
 ]
 
@@ -4348,7 +4349,7 @@ checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 
 [[package]]
 name = "reach"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "arboard",
@@ -4375,6 +4376,7 @@ dependencies = [
  "rustix 1.1.6",
  "serde",
  "serde_json",
+ "sha2",
  "smithay-client-toolkit 0.21.1",
  "tokio",
  "tracing",
@@ -4388,11 +4390,11 @@ dependencies = [
 
 [[package]]
 name = "reach-amf-sys"
-version = "0.10.6"
+version = "0.10.7"
 
 [[package]]
 name = "reach-android"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4410,7 +4412,7 @@ dependencies = [
 
 [[package]]
 name = "reach-files"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "blake3",
@@ -4426,11 +4428,11 @@ dependencies = [
 
 [[package]]
 name = "reach-input"
-version = "0.10.6"
+version = "0.10.7"
 
 [[package]]
 name = "reach-log"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4440,7 +4442,7 @@ dependencies = [
 
 [[package]]
 name = "reach-media"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "libloading 0.9.1",
@@ -4457,7 +4459,7 @@ dependencies = [
 
 [[package]]
 name = "reach-net"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4474,11 +4476,11 @@ dependencies = [
 
 [[package]]
 name = "reach-nvdec-sys"
-version = "0.10.6"
+version = "0.10.7"
 
 [[package]]
 name = "reach-proto"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "postcard",
  "serde",
@@ -5198,7 +5200,7 @@ dependencies = [
 
 [[package]]
 name = "spike-capture-encode"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "clap",
@@ -5209,7 +5211,7 @@ dependencies = [
 
 [[package]]
 name = "spike-iroh"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "bytes",
@@ -5224,7 +5226,7 @@ dependencies = [
 
 [[package]]
 name = "spike-vdd"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "clap",
@@ -5233,7 +5235,7 @@ dependencies = [
 
 [[package]]
 name = "spike-wayland-input"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "smithay-client-toolkit 0.21.1",

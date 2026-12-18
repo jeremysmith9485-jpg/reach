@@ -2754,6 +2754,9 @@ pub struct UpdateCheckInfo {
     pub update_available: bool,
     pub release_url: String,
     pub apk_download_url: String,
+    pub apk_name: String,
+    pub apk_size_bytes: u64,
+    pub checksums_url: String,
     pub notes: String,
 }
 
@@ -2766,18 +2769,32 @@ pub fn get_update_api_url() -> String {
 pub fn parse_github_update_json(json_body: String) -> Result<UpdateCheckInfo, ReachCoreError> {
     let info =
         reach_net::update::parse_github_release_json(env!("CARGO_PKG_VERSION"), &json_body)?;
-    let apk_download_url =
-        reach_net::update::select_asset_for_platform(&info, reach_net::update::PlatformKind::Android)
-            .map(|a| a.download_url.clone())
-            .unwrap_or_default();
+    let apk_asset =
+        reach_net::update::select_asset_for_platform(&info, reach_net::update::PlatformKind::Android);
+    let apk_download_url = apk_asset
+        .map(|a| a.download_url.clone())
+        .unwrap_or_default();
+    let apk_name = apk_asset.map(|a| a.name.clone()).unwrap_or_default();
+    let apk_size_bytes = apk_asset.map(|a| a.size_bytes).unwrap_or(0);
+    let checksums_url = reach_net::update::find_checksums_asset(&info)
+        .map(|a| a.download_url.clone())
+        .unwrap_or_default();
     Ok(UpdateCheckInfo {
         current_version: info.current_version,
         latest_version: info.latest_version,
         update_available: info.update_available,
         release_url: info.release_url,
         apk_download_url,
+        apk_name,
+        apk_size_bytes,
+        checksums_url,
         notes: info.notes,
     })
+}
+
+#[uniffi::export]
+pub fn parse_sha256_for_asset(sums_text: String, asset_name: String) -> String {
+    reach_net::update::parse_sha256sums(&sums_text, &asset_name).unwrap_or_default()
 }
 
 #[cfg(test)]
