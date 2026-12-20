@@ -1001,7 +1001,7 @@ async fn run_net_client(
     let audio_label_slot = Arc::new(std::sync::Mutex::new(initial_audio_label));
 
     // Video decode pipeline on dedicated thread fed by datagrams.
-    let (frame_tx, frame_rx) = mpsc::channel::<(Vec<u8>, u64)>();
+    let (frame_tx, frame_rx) = mpsc::sync_channel::<(Vec<u8>, u64, bool)>(6);
     let (codec_tx, codec_rx) = mpsc::channel::<(Codec, u32, u32)>();
     let dec_stop = stop.clone();
     let to_wl_dec = to_wl.clone();
@@ -1089,7 +1089,7 @@ async fn run_net_client(
                     }
                 }
                 match frame_rx.recv_timeout(Duration::from_millis(50)) {
-                    Ok((data, pts_us)) => {
+                    Ok((data, pts_us, _is_kf)) => {
                         let Some(dec) = decoder.as_mut() else { continue };
                         let t0 = Instant::now();
                         match dec.decode_raw(&data, pts_us) {
@@ -1180,6 +1180,8 @@ async fn run_net_client(
     let mut ctrl_buf = [0u8; 8192];
     let mut reasm = Reassembler::new();
     let mut last_lost = 0u64;
+    let mut need_kf = false;
+    let mut last_lost_kf = Instant::now() - Duration::from_secs(1);
     let mut audio_stats_tick = tokio::time::interval(Duration::from_millis(500));
 
     let audio_muted_net = audio_muted;
@@ -1315,10 +1317,31 @@ async fn run_net_client(
                                 fec_lost.store(stats.frames_lost, Ordering::Relaxed);
                                 if stats.frames_lost > last_lost {
                                     last_lost = stats.frames_lost;
-                                    let _ = ctrl_tx.send(ClientMsg::RequestKeyframe);
+                                    need_kf = true;
+                                    if last_lost_kf.elapsed() >= Duration::from_millis(450) {
+                                        last_lost_kf = Instant::now();
+                                        let _ = ctrl_tx.send(ClientMsg::RequestKeyframe);
+                                    }
                                 }
                                 if let Some(frame) = maybe_frame {
-                                    let _ = frame_tx.send((frame.data, frame.capture_ts_us));
+                                    let is_kf = frame.flags.keyframe();
+                                    if is_kf {
+                                        need_kf = false;
+                                    }
+                                    if need_kf {
+                                        if last_lost_kf.elapsed() >= Duration::from_millis(450) {
+                                            last_lost_kf = Instant::now();
+                                            let _ = ctrl_tx.send(ClientMsg::RequestKeyframe);
+                                        }
+                                    } else if let Err(mpsc::TrySendError::Full(_)) =
+                                        frame_tx.try_send((frame.data, frame.capture_ts_us, is_kf))
+                                    {
+                                        need_kf = true;
+                                        if last_lost_kf.elapsed() >= Duration::from_millis(450) {
+                                            last_lost_kf = Instant::now();
+                                            let _ = ctrl_tx.send(ClientMsg::RequestKeyframe);
+                                        }
+                                    }
                                 }
                             }
                             Ok(DatagramKind::Audio) if prefs.audio_enabled => {

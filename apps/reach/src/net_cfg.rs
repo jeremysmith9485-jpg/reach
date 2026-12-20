@@ -1,8 +1,9 @@
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::time::Duration;
 
-use iroh::endpoint::{presets, Builder, Connection};
+use iroh::endpoint::{presets, Builder, Connection, QuicTransportConfig};
 use iroh::{Endpoint, RelayMode, RelayUrl, TransportAddr};
 use reach_files::FileTransferManager;
 use reach_net::relay::RelaySettingsStore;
@@ -57,9 +58,22 @@ pub fn configured_relay_mode(is_service: bool) -> (RelayMode, String, String) {
     (RelayMode::Default, "n0 Public Relays (Auto)".into(), String::new())
 }
 
+pub fn stream_transport_config() -> QuicTransportConfig {
+    QuicTransportConfig::builder()
+        .datagram_receive_buffer_size(Some(4 << 20))
+        .datagram_send_buffer_size(2 << 20)
+        .keep_alive_interval(Duration::from_secs(5))
+        .build()
+}
+
 pub fn endpoint_builder(is_service: bool) -> (Builder, String) {
     let (mode, label, _raw) = configured_relay_mode(is_service);
-    (Endpoint::builder(presets::N0).relay_mode(mode), label)
+    (
+        Endpoint::builder(presets::N0)
+            .relay_mode(mode)
+            .transport_config(stream_transport_config()),
+        label,
+    )
 }
 
 /// Summarize the currently selected QUIC path on an active `iroh` connection.

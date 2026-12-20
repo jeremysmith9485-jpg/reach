@@ -1,5 +1,6 @@
 //! Real-time delay-based adaptive bitrate (ABR), adaptive FEC, and network impairment simulator.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy)]
@@ -24,16 +25,25 @@ impl Default for AbrConfig {
 /// Reacts quickly to send-buffer backpressure, receiver keyframe loss reports, or
 /// queueing delay spikes (`smoothed_rtt - min_rtt`), and ramps bitrate smoothly back up
 /// while decaying FEC parity overhead once the path is clear.
+const MIN_RTT_WINDOW: Duration = Duration::from_secs(20);
+const MIN_RTT_WINDOW_CAP: usize = 256;
+const CONGESTION_CEILING_TTL: Duration = Duration::from_secs(25);
+
 pub struct AbrController {
     cfg: AbrConfig,
     current_bps: u64,
     fec_parity_permille: u16,
+    rtt_window: VecDeque<(Instant, f64)>,
     min_rtt_ms: Option<f64>,
     smoothed_rtt_ms: Option<f64>,
     bp_drops_window: u64,
     kf_reqs_window: u64,
+    consecutive_delay_ticks: u32,
+    congestion_bps: Option<u64>,
+    last_congestion_at: Instant,
     last_decrease: Instant,
     last_increase: Instant,
+    last_fec_decay: Instant,
     state_label: &'static str,
 }
 
@@ -45,12 +55,17 @@ impl AbrController {
             cfg,
             current_bps: initial,
             fec_parity_permille: 100,
+            rtt_window: VecDeque::with_capacity(64),
             min_rtt_ms: None,
             smoothed_rtt_ms: None,
             bp_drops_window: 0,
             kf_reqs_window: 0,
+            consecutive_delay_ticks: 0,
+            congestion_bps: None,
+            last_congestion_at: now - Duration::from_secs(60),
             last_decrease: now - Duration::from_secs(10),
             last_increase: now,
+            last_fec_decay: now,
             state_label: "steady",
         }
     }
@@ -79,15 +94,37 @@ impl AbrController {
         }
     }
 
+    fn prune_rtt_window(&mut self, now: Instant) {
+        while let Some(&(ts, _)) = self.rtt_window.front() {
+            if now.saturating_duration_since(ts) > MIN_RTT_WINDOW {
+                self.rtt_window.pop_front();
+            } else {
+                break;
+            }
+        }
+        if let Some(min) = self
+            .rtt_window
+            .iter()
+            .map(|&(_, r)| r)
+            .reduce(f64::min)
+        {
+            self.min_rtt_ms = Some(min);
+        }
+    }
+
     pub fn on_rtt_ms(&mut self, rtt_ms: f64) {
+        self.on_rtt_ms_at(rtt_ms, Instant::now());
+    }
+
+    pub fn on_rtt_ms_at(&mut self, rtt_ms: f64, now: Instant) {
         if !rtt_ms.is_finite() || rtt_ms <= 0.0 {
             return;
         }
-        let min = match self.min_rtt_ms {
-            Some(prev) => prev.min(rtt_ms),
-            None => rtt_ms,
-        };
-        self.min_rtt_ms = Some(min);
+        if self.rtt_window.len() >= MIN_RTT_WINDOW_CAP {
+            self.rtt_window.pop_front();
+        }
+        self.rtt_window.push_back((now, rtt_ms));
+        self.prune_rtt_window(now);
         self.smoothed_rtt_ms = Some(match self.smoothed_rtt_ms {
             Some(prev) => prev * 0.75 + rtt_ms * 0.25,
             None => rtt_ms,
@@ -104,22 +141,49 @@ impl AbrController {
 
     /// Evaluate once per control tick; returns `Some(new_bps)` when the encoder bitrate should update.
     pub fn tick(&mut self, now: Instant) -> Option<u64> {
+        self.prune_rtt_window(now);
         let qdelay = self.queue_delay_ms();
-        let loss_signal = self.bp_drops_window > 0 || self.kf_reqs_window > 0;
-        let delay_signal = qdelay > 30.0;
+        if qdelay > 35.0 {
+            self.consecutive_delay_ticks = self.consecutive_delay_ticks.saturating_add(1);
+        } else {
+            self.consecutive_delay_ticks = 0;
+        }
+
+        let bp_signal = self.bp_drops_window > 0;
+        let kf_signal = self.kf_reqs_window > 0;
+        let loss_signal = bp_signal || kf_signal;
+        let delay_signal = self.consecutive_delay_ticks >= 2;
 
         if loss_signal || delay_signal {
-            if now.duration_since(self.last_decrease) >= Duration::from_millis(900) {
+            let cooldown = if bp_signal {
+                Duration::from_millis(900)
+            } else {
+                Duration::from_millis(1200)
+            };
+            if now.saturating_duration_since(self.last_decrease) >= cooldown {
                 let prev = self.current_bps;
-                let factor = if self.bp_drops_window > 0 { 70 } else { 80 };
+                let factor = if bp_signal {
+                    75
+                } else if kf_signal {
+                    88
+                } else {
+                    85
+                };
                 self.current_bps = (self.current_bps * factor / 100).max(self.cfg.min_bps);
                 if loss_signal {
-                    self.fec_parity_permille = (self.fec_parity_permille + 50).min(250);
+                    self.congestion_bps = Some(
+                        self.congestion_bps
+                            .map_or(prev, |c| c.min(prev).max(self.cfg.min_bps)),
+                    );
+                    self.last_congestion_at = now;
+                    self.fec_parity_permille = (self.fec_parity_permille + 25).min(200);
                 }
                 self.last_decrease = now;
                 self.last_increase = now;
+                self.last_fec_decay = now;
                 self.bp_drops_window = 0;
                 self.kf_reqs_window = 0;
+                self.consecutive_delay_ticks = 0;
                 self.state_label = if loss_signal { "loss-backoff" } else { "delay-backoff" };
                 if prev != self.current_bps {
                     return Some(self.current_bps);
@@ -128,28 +192,53 @@ impl AbrController {
             return None;
         }
 
-        // Healthy path: hold briefly after backoff, then probe upward every ~1s.
-        if now.duration_since(self.last_decrease) >= Duration::from_secs(2)
-            && now.duration_since(self.last_increase) >= Duration::from_secs(1)
-            && qdelay < 15.0
+        // Healthy path: hold briefly after backoff, decay FEC gently, and probe upward carefully
+        // near the last known congestion ceiling so we don't oscillate straight into a cliff.
+        if now.saturating_duration_since(self.last_decrease) >= Duration::from_secs(2)
+            && qdelay < 20.0
         {
-            self.last_increase = now;
-            self.fec_parity_permille = self.fec_parity_permille.saturating_sub(25).max(100);
-            let prev = self.current_bps;
-            if self.current_bps < self.cfg.max_bps {
-                let step = (self.current_bps / 15).max(1_000_000);
-                self.current_bps = (self.current_bps + step).min(self.cfg.max_bps);
-                self.state_label = if self.current_bps == self.cfg.max_bps {
-                    "max"
-                } else {
-                    "recovering"
-                };
-                if self.current_bps.abs_diff(prev) >= 500_000 || self.current_bps == self.cfg.max_bps
-                {
-                    return Some(self.current_bps);
-                }
+            if now.saturating_duration_since(self.last_fec_decay) >= Duration::from_secs(2)
+                && self.fec_parity_permille > 100
+            {
+                self.fec_parity_permille = self.fec_parity_permille.saturating_sub(25).max(100);
+                self.last_fec_decay = now;
+            }
+            if self.congestion_bps.is_some()
+                && now.saturating_duration_since(self.last_congestion_at) >= CONGESTION_CEILING_TTL
+            {
+                self.congestion_bps = None;
+            }
+            let near_ceiling = self
+                .congestion_bps
+                .is_some_and(|c| self.current_bps >= c * 85 / 100);
+            let probe_interval = if near_ceiling {
+                Duration::from_secs(3)
             } else {
-                self.state_label = "steady";
+                Duration::from_secs(1)
+            };
+            if now.saturating_duration_since(self.last_increase) >= probe_interval {
+                self.last_increase = now;
+                if self.current_bps < self.cfg.max_bps {
+                    let step = if near_ceiling {
+                        500_000
+                    } else {
+                        (self.current_bps / 8).max(1_500_000)
+                    };
+                    let prev = self.current_bps;
+                    self.current_bps = (self.current_bps + step).min(self.cfg.max_bps);
+                    self.state_label = if self.current_bps == self.cfg.max_bps {
+                        "max"
+                    } else if near_ceiling {
+                        "probing"
+                    } else {
+                        "recovering"
+                    };
+                    if self.current_bps != prev {
+                        return Some(self.current_bps);
+                    }
+                } else {
+                    self.state_label = "steady";
+                }
             }
         }
         None
@@ -239,18 +328,22 @@ mod tests {
         abr.on_backpressure_drop();
         let next = abr.tick(t0).expect("should back off");
         assert!(next < 30_000_000);
-        assert_eq!(abr.fec_parity_permille(), 150);
+        assert_eq!(abr.fec_parity_permille(), 125);
     }
 
     #[test]
     fn backs_off_on_queueing_delay_spike() {
         let mut abr = AbrController::new(AbrConfig::default());
         let t0 = Instant::now();
-        abr.on_rtt_ms(2.0);
-        for _ in 0..8 {
-            abr.on_rtt_ms(40.0);
+        abr.on_rtt_ms_at(2.0, t0);
+        for _ in 0..10 {
+            abr.on_rtt_ms_at(45.0, t0);
         }
-        let next = abr.tick(t0).expect("should detect queueing delay");
+        // First high-delay tick arms hysteresis; second consecutive tick triggers backoff.
+        assert!(abr.tick(t0).is_none());
+        let next = abr
+            .tick(t0 + Duration::from_millis(250))
+            .expect("should detect sustained queueing delay");
         assert!(next < 30_000_000);
         assert_eq!(abr.state_label(), "delay-backoff");
     }
@@ -259,19 +352,74 @@ mod tests {
     fn recovers_bitrate_when_network_clears() {
         let mut abr = AbrController::new(AbrConfig::default());
         let t0 = Instant::now();
-        abr.on_rtt_ms(2.0);
+        abr.on_rtt_ms_at(2.0, t0);
         abr.on_backpressure_drop();
         let reduced = abr.tick(t0).unwrap();
 
         let mut cur = reduced;
         for step in 2..=10 {
-            abr.on_rtt_ms(2.0);
-            if let Some(v) = abr.tick(t0 + Duration::from_secs(step)) {
+            let now = t0 + Duration::from_secs(step);
+            abr.on_rtt_ms_at(2.0, now);
+            if let Some(v) = abr.tick(now) {
                 cur = v;
             }
         }
         assert!(cur > reduced, "expected recovery above {reduced}, got {cur}");
         assert_eq!(abr.fec_parity_permille(), 100);
+    }
+
+    #[test]
+    fn min_rtt_window_adapts_after_baseline_shift() {
+        let mut abr = AbrController::new(AbrConfig::default());
+        let t0 = Instant::now();
+        abr.on_rtt_ms_at(2.0, t0);
+        let t1 = t0 + Duration::from_secs(21);
+        for _ in 0..20 {
+            abr.on_rtt_ms_at(38.0, t1);
+        }
+        assert!(
+            abr.queue_delay_ms() < 5.0,
+            "stale min RTT should expire after 20s, got qdelay={}",
+            abr.queue_delay_ms()
+        );
+    }
+
+    #[test]
+    fn congestion_ceiling_slows_probing_near_cliff() {
+        let mut abr = AbrController::new(AbrConfig {
+            min_bps: 4_000_000,
+            max_bps: 30_000_000,
+            initial_bps: 20_000_000,
+        });
+        let t0 = Instant::now();
+        abr.on_rtt_ms_at(5.0, t0);
+        abr.on_backpressure_drop();
+        let after_drop = abr.tick(t0).unwrap();
+        assert_eq!(after_drop, 15_000_000);
+
+        // Recovering from 15M toward 20M ceiling (85% = 17M): first step recovers quickly.
+        let t2 = t0 + Duration::from_secs(2);
+        abr.on_rtt_ms_at(5.0, t2);
+        let step1 = abr.tick(t2).unwrap();
+        assert!(step1 >= 16_875_000);
+
+        // Second step crosses 85% of ceiling (17M).
+        let t3 = t0 + Duration::from_secs(3);
+        abr.on_rtt_ms_at(5.0, t3);
+        let step2 = abr.tick(t3).unwrap();
+        assert!(step2 >= 17_000_000, "expected step2 >= 17M, got {step2}");
+
+        // Near ceiling: should NOT probe after only 1 second.
+        let t4 = t0 + Duration::from_secs(4);
+        abr.on_rtt_ms_at(5.0, t4);
+        assert!(abr.tick(t4).is_none());
+
+        // After 3s quiet, probes slowly by 500 kbps.
+        let t6 = t0 + Duration::from_secs(6);
+        abr.on_rtt_ms_at(5.0, t6);
+        let step3 = abr.tick(t6).unwrap();
+        assert_eq!(abr.state_label(), "probing");
+        assert_eq!(step3 - step2, 500_000);
     }
 
     #[test]

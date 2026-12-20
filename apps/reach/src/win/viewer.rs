@@ -1918,7 +1918,7 @@ async fn run_viewer_client(
     });
 
     // Video decode thread: outputs zero-copy D3D11Nv12 / Nv12 directly to D3D11Presenter.
-    let (vframe_tx, vframe_rx) = mpsc::channel::<(Vec<u8>, u64)>();
+    let (vframe_tx, vframe_rx) = mpsc::sync_channel::<(Vec<u8>, u64, bool)>(6);
     let (vcodec_tx, vcodec_rx) = mpsc::channel::<(Codec, u32, u32, bool)>();
     let stop_vdec = stop.clone();
     let vs_vdec = vs.clone();
@@ -1979,7 +1979,7 @@ async fn run_viewer_client(
                 }
 
                 match vframe_rx.recv_timeout(Duration::from_millis(25)) {
-                    Ok((data, pts_us)) => {
+                    Ok((data, pts_us, _is_kf)) => {
                         let Some(d) = dec.as_mut() else { continue };
                         let t0 = Instant::now();
                         match d.decode_raw(&data, pts_us) {
@@ -2116,6 +2116,8 @@ async fn run_viewer_client(
     let mut ctrl_buf = [0u8; 8192];
     let mut reasm = Reassembler::new();
     let mut last_lost = 0u64;
+    let mut need_kf = false;
+    let mut last_lost_kf = Instant::now() - Duration::from_secs(1);
     let mut last_stream_cfg: Option<(Codec, u32, u32, bool)> = None;
 
     while !stop.load(Ordering::Relaxed) {
@@ -2358,15 +2360,37 @@ async fn run_viewer_client(
                 match d {
                     Ok(bytes) => match datagram::kind_of(&bytes) {
                         Ok(DatagramKind::Video) => {
-                            if let Some(frame) = reasm.push(&bytes) {
-                                let stats = reasm.stats();
-                                fec_rec_atomic.store(stats.frames_recovered, Ordering::Relaxed);
-                                fec_lost_atomic.store(stats.frames_lost, Ordering::Relaxed);
-                                if stats.frames_lost > last_lost {
-                                    last_lost = stats.frames_lost;
+                            let maybe_frame = reasm.push(&bytes);
+                            let stats = reasm.stats();
+                            fec_rec_atomic.store(stats.frames_recovered, Ordering::Relaxed);
+                            fec_lost_atomic.store(stats.frames_lost, Ordering::Relaxed);
+                            if stats.frames_lost > last_lost {
+                                last_lost = stats.frames_lost;
+                                need_kf = true;
+                                if last_lost_kf.elapsed() >= Duration::from_millis(450) {
+                                    last_lost_kf = Instant::now();
                                     let _ = ctrl_tx.send(ClientMsg::RequestKeyframe);
                                 }
-                                let _ = vframe_tx.send((frame.data, frame.capture_ts_us));
+                            }
+                            if let Some(frame) = maybe_frame {
+                                let is_kf = frame.flags.keyframe();
+                                if is_kf {
+                                    need_kf = false;
+                                }
+                                if need_kf {
+                                    if last_lost_kf.elapsed() >= Duration::from_millis(450) {
+                                        last_lost_kf = Instant::now();
+                                        let _ = ctrl_tx.send(ClientMsg::RequestKeyframe);
+                                    }
+                                } else if let Err(mpsc::TrySendError::Full(_)) =
+                                    vframe_tx.try_send((frame.data, frame.capture_ts_us, is_kf))
+                                {
+                                    need_kf = true;
+                                    if last_lost_kf.elapsed() >= Duration::from_millis(450) {
+                                        last_lost_kf = Instant::now();
+                                        let _ = ctrl_tx.send(ClientMsg::RequestKeyframe);
+                                    }
+                                }
                             }
                         }
                         Ok(DatagramKind::Audio) => {

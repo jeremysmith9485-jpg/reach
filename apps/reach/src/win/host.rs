@@ -216,7 +216,7 @@ fn host_computer_name() -> String {
 fn transport_config() -> QuicTransportConfig {
     QuicTransportConfig::builder()
         .datagram_receive_buffer_size(Some(4 << 20))
-        .datagram_send_buffer_size(1 << 20)
+        .datagram_send_buffer_size(2 << 20)
         .keep_alive_interval(Duration::from_secs(5))
         .build()
 }
@@ -1584,7 +1584,7 @@ fn capture_encode_loop(
     let rt = Runtime::load()?;
     let mut last_cap_bps = client_max_bps.load(Ordering::Relaxed).max(3_000_000);
     let mut abr = AbrController::new(AbrConfig {
-        min_bps: 3_000_000,
+        min_bps: 4_000_000.min(last_cap_bps),
         max_bps: last_cap_bps,
         initial_bps: last_cap_bps,
     });
@@ -1621,6 +1621,8 @@ fn capture_encode_loop(
     let mut frame_id = 0u32;
     let mut gen_frames = 0u64;
     let mut last_encoded_at: Option<Instant> = None;
+    let mut pending_bp_kf = false;
+    let mut last_bp_kf_at = Instant::now() - Duration::from_secs(1);
     let mut bits = Vec::with_capacity(512 * 1024);
     let mut dgram_buf = Vec::with_capacity(1500);
     let mut cursor = CursorTracker::new();
@@ -1693,6 +1695,7 @@ fn capture_encode_loop(
                         stream_gen = stream_gen.wrapping_add(1);
                         gen_frames = 0;
                         last_encoded_at = None;
+                        pending_bp_kf = false;
                         enc = AmfEncoder::new_with_input_format(
                             &rt,
                             cap.device(),
@@ -1870,6 +1873,7 @@ fn capture_encode_loop(
             stream_gen = stream_gen.wrapping_add(1);
             gen_frames = 0;
             last_encoded_at = None;
+            pending_bp_kf = false;
             enc = AmfEncoder::new_with_input_format(
                 &rt,
                 cap.device(),
@@ -1968,6 +1972,7 @@ fn capture_encode_loop(
                     stream_gen = stream_gen.wrapping_add(1);
                     gen_frames = 0;
                     last_encoded_at = None;
+                    pending_bp_kf = false;
                     enc = AmfEncoder::new_with_input_format(
                         &rt,
                         cap.device(),
@@ -2008,6 +2013,7 @@ fn capture_encode_loop(
             stream_gen = stream_gen.wrapping_add(1);
             gen_frames = 0;
             last_encoded_at = None;
+            pending_bp_kf = false;
             enc = AmfEncoder::new_with_input_format(
                 &rt,
                 cap.device(),
@@ -2043,28 +2049,68 @@ fn capture_encode_loop(
         }
         last_encoded_at = Some(now_gate);
 
-        let cap_ts = epoch.elapsed().as_micros() as u64;
-        let t_enc0 = Instant::now();
-        // Force IDR on frame 0 and frame 4 of every stream generation so cold GPU decoders lock on cleanly.
-        let req_kf = force_keyframe.swap(false, Ordering::Relaxed) || gen_frames == 4;
-        let is_kf = enc.encode_texture(&frame.texture, req_kf, &mut bits)?;
-        let _ = h_enc.record(t_enc0.elapsed().as_micros().max(1) as u64);
-
-        let max_dgram = conn.max_datagram_size().unwrap_or(1160);
-        let space = conn.datagram_send_buffer_space();
-        // Drop frame rather than building bufferbloat if socket send buffer is nearly full.
-        if space < bits.len() + bits.len() / 5 + 4096 {
+        let pre_space = conn.datagram_send_buffer_space();
+        if pre_space < 128 * 1024 {
             dropped_bp += 1;
             abr.on_backpressure_drop();
-            force_keyframe.store(true, Ordering::Relaxed);
+            if settings.adaptive_bitrate {
+                if let Some(new_bps) = abr.tick(Instant::now()) {
+                    enc.set_bitrate(new_bps);
+                    tracing::info!(
+                        "ABR {} -> {:.1} Mbps (fec {}%)",
+                        abr.state_label(),
+                        new_bps as f64 / 1e6,
+                        abr.fec_parity_permille() as f64 / 10.0
+                    );
+                }
+            }
+            pending_bp_kf = true;
             continue;
         }
+        let promote_bp_kf = pending_bp_kf
+            && pre_space >= 384 * 1024
+            && last_bp_kf_at.elapsed() >= Duration::from_millis(350);
+        if promote_bp_kf {
+            pending_bp_kf = false;
+            last_bp_kf_at = Instant::now();
+        }
+
+        let cap_ts = epoch.elapsed().as_micros() as u64;
+        let t_enc0 = Instant::now();
+        // Force IDR on frame 0, frame 4, or when recovering from backpressure with headroom.
+        let req_kf = force_keyframe.swap(false, Ordering::Relaxed) || gen_frames == 4 || promote_bp_kf;
+        let is_kf = enc.encode_texture(&frame.texture, req_kf, &mut bits)?;
+        let _ = h_enc.record(t_enc0.elapsed().as_micros().max(1) as u64);
 
         let parity_permille = if settings.adaptive_bitrate {
             abr.fec_parity_permille()
         } else {
             100
         };
+        let max_dgram = conn.max_datagram_size().unwrap_or(1160);
+        let space = conn.datagram_send_buffer_space();
+        let needed_space = bits.len()
+            + (bits.len() * parity_permille as usize) / 1000
+            + (bits.len() / 1000 + 4) * 32
+            + 4096;
+        // Drop frame rather than building bufferbloat if socket send buffer cannot fit frame + FEC.
+        if space < needed_space {
+            dropped_bp += 1;
+            abr.on_backpressure_drop();
+            if settings.adaptive_bitrate {
+                if let Some(new_bps) = abr.tick(Instant::now()) {
+                    enc.set_bitrate(new_bps);
+                    tracing::info!(
+                        "ABR {} -> {:.1} Mbps (fec {}%)",
+                        abr.state_label(),
+                        new_bps as f64 / 1e6,
+                        abr.fec_parity_permille() as f64 / 10.0
+                    );
+                }
+            }
+            pending_bp_kf = true;
+            continue;
+        }
         let mut pk = Packetizer::new(PacketizerConfig {
             max_datagram: max_dgram,
             parity_permille: parity_permille as u32,
@@ -2080,6 +2126,7 @@ fn capture_encode_loop(
             stream_gen,
             flags: VideoFlags(flag_bits),
         };
+        let mut send_failed = false;
         pk.packetize(&bits, meta, |d| {
             let now = Instant::now();
             if let Some(sim) = net_sim.as_mut() {
@@ -2089,9 +2136,16 @@ fn capture_encode_loop(
             }
             dgram_buf.clear();
             dgram_buf.extend_from_slice(d);
-            let _ = conn.send_datagram(Bytes::copy_from_slice(&dgram_buf));
+            if conn.send_datagram(Bytes::copy_from_slice(&dgram_buf)).is_err() {
+                send_failed = true;
+            }
             sent_bytes += d.len() as u64;
         })?;
+        if send_failed {
+            dropped_bp += 1;
+            abr.on_backpressure_drop();
+            pending_bp_kf = true;
+        }
         sent_frames += 1;
         gen_frames += 1;
         frame_id = frame_id.wrapping_add(1);

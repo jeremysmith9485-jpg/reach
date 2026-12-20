@@ -255,8 +255,23 @@ impl Reassembler {
         }
         *slot = Some(payload.to_vec());
         entry.received += 1;
+        let received = entry.received;
 
-        if entry.received < h.data_shards as usize {
+        if received < h.data_shards as usize {
+            while self.partial.len() > 8 {
+                let Some(&oldest) = self
+                    .partial
+                    .keys()
+                    .max_by_key(|&&id| h.frame_id.wrapping_sub(id))
+                else {
+                    break;
+                };
+                if oldest == h.frame_id {
+                    break;
+                }
+                self.partial.remove(&oldest);
+                self.stats.frames_lost += 1;
+            }
             return None;
         }
 
@@ -465,5 +480,18 @@ mod tests {
         r.push(&pk[0]);
         r.push(&pk[0]);
         assert_eq!(r.stats().shards_late_or_dup, 1);
+    }
+
+    #[test]
+    fn partial_map_is_bounded_and_evicts_oldest() {
+        let mut p = Packetizer::new(PacketizerConfig::default()).unwrap();
+        let mut r = Reassembler::new();
+        let f = frame(10_000, 4);
+        for id in 0..15u32 {
+            let pk = packets(&mut p, &f, id);
+            assert!(r.push(&pk[0]).is_none());
+        }
+        assert!(r.partial.len() <= 8, "partial len={}", r.partial.len());
+        assert!(r.stats().frames_lost >= 7, "lost={}", r.stats().frames_lost);
     }
 }

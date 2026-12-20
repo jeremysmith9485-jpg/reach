@@ -471,7 +471,7 @@ impl VideoFrameQueue {
         let contiguous = g
             .last_enqueued_frame_id
             .is_some_and(|prev| frame.frame_id == prev.wrapping_add(1));
-        if g.need_keyframe || !contiguous || g.frames.len() >= 16 {
+        if g.need_keyframe || !contiguous || g.frames.len() >= 6 {
             g.need_keyframe = true;
             g.last_enqueued_frame_id = None;
             g.frames.clear();
@@ -1354,6 +1354,13 @@ async fn run_android_session(
         .relay_mode(relay_mode)
         .secret_key(secret_key)
         .alpns(vec![reach_proto::ALPN.to_vec()])
+        .transport_config(
+            iroh::endpoint::QuicTransportConfig::builder()
+                .datagram_receive_buffer_size(Some(4 << 20))
+                .datagram_send_buffer_size(2 << 20)
+                .keep_alive_interval(Duration::from_secs(5))
+                .build(),
+        )
         .bind()
         .await?;
     let _ = tokio::time::timeout(Duration::from_secs(3), ep.online()).await;
@@ -1832,7 +1839,7 @@ async fn run_android_session(
                                             data: payload,
                                         });
                                         if needs_kf
-                                            && last_kf_request.elapsed() >= Duration::from_millis(300)
+                                            && last_kf_request.elapsed() >= Duration::from_millis(450)
                                         {
                                             last_kf_request = Instant::now();
                                             tracing::warn!(
@@ -1846,7 +1853,7 @@ async fn run_android_session(
                                 if stats.frames_lost > last_lost {
                                     last_lost = stats.frames_lost;
                                     video_queue.mark_need_keyframe();
-                                    if last_kf_request.elapsed() >= Duration::from_millis(300) {
+                                    if last_kf_request.elapsed() >= Duration::from_millis(450) {
                                         last_kf_request = Instant::now();
                                         let _ = ctrl_tx.send(ClientMsg::RequestKeyframe);
                                     }
@@ -3032,12 +3039,12 @@ mod tests {
         assert!(!q.push(mk(16, true)));
         assert_eq!(q.poll(5).unwrap().frame_id, 16);
 
-        // Overflow past capacity (16) drops queue & demands keyframe instead of silent P-drop.
+        // Overflow past capacity (6) drops queue & demands keyframe instead of silent P-drop.
         assert!(!q.push(mk(20, true)));
-        for id in 21..=35 {
+        for id in 21..=25 {
             assert!(!q.push(mk(id, false)));
         }
-        assert!(q.push(mk(36, false)));
+        assert!(q.push(mk(26, false)));
         assert!(q.poll(5).is_none());
     }
 }

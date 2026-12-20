@@ -173,7 +173,7 @@ fn choose_android_host_codec(supported_host: &[Codec], client_codecs: &[Codec]) 
 fn transport_config() -> QuicTransportConfig {
     QuicTransportConfig::builder()
         .datagram_receive_buffer_size(Some(4 << 20))
-        .datagram_send_buffer_size(1 << 20)
+        .datagram_send_buffer_size(2 << 20)
         .keep_alive_interval(Duration::from_secs(5))
         .build()
 }

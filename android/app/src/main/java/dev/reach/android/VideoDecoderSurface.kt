@@ -123,6 +123,7 @@ private class LowLatencyVideoDecoder(private val surface: Surface) {
     private var activeKey: StreamConfig? = null
     private var awaitingKeyframe = true
     private var lastKfReqMs = 0L
+    private var consecutiveInputTimeouts = 0
 
     private val submitNsByPts = ConcurrentHashMap<Long, Long>()
     private val latencyWindow = ArrayDeque<Double>(128)
@@ -182,8 +183,9 @@ private class LowLatencyVideoDecoder(private val surface: Surface) {
                 }
 
                 if (awaitingKeyframe && !frame.isKeyframe) {
+                    drainOutput(timeoutUs = 0)
                     val nowMs = System.currentTimeMillis()
-                    if (nowMs - lastKfReqMs >= 500L) {
+                    if (nowMs - lastKfReqMs >= 450L) {
                         lastKfReqMs = nowMs
                         requestKeyframe()
                     }
@@ -306,6 +308,7 @@ private class LowLatencyVideoDecoder(private val surface: Surface) {
     private fun reconfigure(cfg: StreamConfig) {
         releaseCodec()
         awaitingKeyframe = true
+        consecutiveInputTimeouts = 0
         submitNsByPts.clear()
 
         if (!surface.isValid) return
@@ -359,14 +362,17 @@ private class LowLatencyVideoDecoder(private val surface: Surface) {
 
     private fun triggerKeyframeRequest() {
         val nowMs = System.currentTimeMillis()
-        if (nowMs - lastKfReqMs >= 300L) {
+        if (nowMs - lastKfReqMs >= 450L) {
             lastKfReqMs = nowMs
             requestKeyframe()
         }
     }
 
     private fun feedFrame(codec: MediaCodec, frame: EncodedVideoFrame) {
-        val inIdx = try {
+        // Always drain completed outputs before requesting a fresh input buffer so
+        // MediaCodec cannot stall when output buffers are full.
+        drainOutput(timeoutUs = 0)
+        var inIdx = try {
             codec.dequeueInputBuffer(25_000)
         } catch (t: Throwable) {
             logInfo("MediaCodec dequeueInputBuffer failed: ${t.message}")
@@ -376,10 +382,29 @@ private class LowLatencyVideoDecoder(private val surface: Surface) {
             return
         }
         if (inIdx < 0) {
+            drainOutput(timeoutUs = 5_000)
+            inIdx = try {
+                codec.dequeueInputBuffer(15_000)
+            } catch (t: Throwable) {
+                logInfo("MediaCodec retry dequeueInputBuffer failed: ${t.message}")
+                releaseCodec()
+                awaitingKeyframe = true
+                triggerKeyframeRequest()
+                return
+            }
+        }
+        if (inIdx < 0) {
+            consecutiveInputTimeouts += 1
+            if (consecutiveInputTimeouts >= 3) {
+                logInfo("MediaCodec wedged on input buffers; resetting decoder")
+                releaseCodec()
+                consecutiveInputTimeouts = 0
+            }
             awaitingKeyframe = true
             triggerKeyframeRequest()
             return
         }
+        consecutiveInputTimeouts = 0
 
         val buf = codec.getInputBuffer(inIdx) ?: run {
             awaitingKeyframe = true
