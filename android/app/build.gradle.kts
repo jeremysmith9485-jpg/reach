@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -17,6 +19,17 @@ val cargoVersionCode: Int = run {
     major * 10000 + minor * 100 + patch
 }
 
+val localProps: Properties = Properties().apply {
+    val f = rootProject.file("local.properties")
+    if (f.exists()) {
+        f.inputStream().use { load(it) }
+    }
+}
+
+fun signingProp(envName: String, propName: String): String? =
+    System.getenv(envName)?.takeIf { it.isNotBlank() }
+        ?: localProps.getProperty(propName)?.takeIf { it.isNotBlank() }
+
 android {
     namespace = "dev.reach.android"
     compileSdk = 35
@@ -35,12 +48,12 @@ android {
 
     signingConfigs {
         create("release") {
-            val ksPath = System.getenv("REACH_KEYSTORE_PATH")
+            val ksPath = signingProp("REACH_KEYSTORE_PATH", "reach.keystore.path")
             if (!ksPath.isNullOrBlank()) {
                 storeFile = file(ksPath)
-                storePassword = System.getenv("REACH_KEYSTORE_PASSWORD") ?: ""
-                keyAlias = System.getenv("REACH_KEY_ALIAS") ?: ""
-                keyPassword = System.getenv("REACH_KEY_PASSWORD") ?: ""
+                storePassword = signingProp("REACH_KEYSTORE_PASSWORD", "reach.keystore.password") ?: ""
+                keyAlias = signingProp("REACH_KEY_ALIAS", "reach.key.alias") ?: ""
+                keyPassword = signingProp("REACH_KEY_PASSWORD", "reach.key.password") ?: ""
             }
         }
     }
@@ -48,7 +61,7 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            val ksPath = System.getenv("REACH_KEYSTORE_PATH")
+            val ksPath = signingProp("REACH_KEYSTORE_PATH", "reach.keystore.path")
             signingConfig = if (!ksPath.isNullOrBlank() && file(ksPath).exists()) {
                 signingConfigs.getByName("release")
             } else {

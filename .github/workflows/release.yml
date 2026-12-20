@@ -200,13 +200,30 @@ jobs:
           REACH_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/reach-release.keystore"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/reach-release.keystore"
             export REACH_KEYSTORE_PATH="$RUNNER_TEMP/reach-release.keystore"
+          elif [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            echo "ERROR: ANDROID_KEYSTORE_BASE64 secret must be set for tagged releases"
+            exit 1
           fi
           cd android
           ./gradlew assembleRelease --no-daemon
           cp app/build/outputs/apk/release/app-release.apk ../Reach-arm64.apk
           ls -lh ../Reach-arm64.apk
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          BT_DIR="$(ls -1d "$SDK_ROOT"/build-tools/* 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$BT_DIR" ] && [ -x "$BT_DIR/apksigner" ]; then
+            CERT_INFO="$("$BT_DIR/apksigner" verify --print-certs ../Reach-arm64.apk)"
+            echo "$CERT_INFO"
+            if [[ "${GITHUB_REF:-}" == refs/tags/v* ]] && echo "$CERT_INFO" | grep -q "CN=Android Debug"; then
+              echo "ERROR: Tagged release APK was signed with a debug certificate!"
+              exit 1
+            fi
+          elif [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            echo "ERROR: apksigner not found under '$SDK_ROOT/build-tools'"
+            exit 1
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
