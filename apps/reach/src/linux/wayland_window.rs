@@ -83,6 +83,7 @@ const KEY_1: u32 = 2;
 const KEY_9: u32 = 10;
 const KEY_Q: u32 = 16;
 const KEY_R: u32 = 19;
+const KEY_T: u32 = 20;
 const KEY_P: u32 = 25;
 const KEY_S: u32 = 31;
 const KEY_F: u32 = 33;
@@ -364,6 +365,7 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         live_resize: want_live_resize,
         detected_refresh_mhz: 60_000,
         target_fps_override,
+        default_target_fps_override: target_fps_override,
         hdr_enabled,
         stream_refresh_hz: 60,
         stream_bit_depth: 8,
@@ -1439,6 +1441,7 @@ struct App {
     live_resize: bool,
     detected_refresh_mhz: u32,
     target_fps_override: u32,
+    default_target_fps_override: u32,
     hdr_enabled: bool,
     stream_refresh_hz: u32,
     stream_bit_depth: u8,
@@ -1944,6 +1947,14 @@ impl App {
             audio_muted: self.audio_muted.load(Ordering::Relaxed),
             mic_enabled: self.mic_enabled.load(Ordering::Relaxed),
             low_latency_mode: self.presentation_mode == PresentationMode::LowestLatency,
+            target_fps_label: {
+                let eff_hz = self.effective_refresh_mhz() / 1000;
+                if eff_hz <= 30 {
+                    "30 (Stability)".into()
+                } else {
+                    format!("{eff_hz} Hz")
+                }
+            },
             mouse_mode_label,
             stats_enabled: self.overlay_enabled,
             active_monitor_label,
@@ -2744,6 +2755,32 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                         KEY_P => {
                             app.quick_menu_open = false;
                             app.toggle_presentation_mode(qh);
+                            return;
+                        }
+                        KEY_T => {
+                            app.target_fps_override = if app.target_fps_override == 30 {
+                                if app.default_target_fps_override == 30 {
+                                    60
+                                } else {
+                                    app.default_target_fps_override
+                                }
+                            } else {
+                                30
+                            };
+                            let eff = app.effective_refresh_mhz();
+                            app.send_ctrl(ClientMsg::SetVideoColorPrefs {
+                                target_refresh_mhz: eff,
+                                hdr_p010_supported: true,
+                                hdr_enabled: app.hdr_enabled,
+                            });
+                            app.quick_menu_open = false;
+                            let lbl = if eff <= 30_000 {
+                                "30 fps (Stability)".to_string()
+                            } else {
+                                format!("{} fps", eff / 1000)
+                            };
+                            app.show_toast("Frame Rate", &lbl, [56, 152, 236, 255]);
+                            app.draw_live(qh);
                             return;
                         }
                         KEY_N if !app.remote_monitors.is_empty() => {

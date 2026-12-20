@@ -1580,7 +1580,7 @@ fn capture_encode_loop(
             let p99 = h_enc.value_at_quantile(0.99) as f64 / 1e3;
             let path = crate::net_cfg::describe_connection_path(&conn);
             let line = format!(
-                "[{}] {:?} {cur_w}x{cur_h} ({} -> {}) | {sent_frames} fps {mbps:.1} Mbps (target {:.1}M fec {:.0}%) | enc p50 {p50:.2}ms p99 {p99:.2}ms | bp-drops {dropped_bp}",
+                "[{}] {:?} {cur_w}x{cur_h}@{cur_fps}Hz ({} -> {}) | {sent_frames} fps {mbps:.1} Mbps (target {:.1}M fec {:.0}%) | enc p50 {p50:.2}ms p99 {p99:.2}ms | bp-drops {dropped_bp}",
                 path.short_badge,
                 actual_codec,
                 frame.capture_path,
@@ -1601,10 +1601,11 @@ fn capture_encode_loop(
             last_report = Instant::now();
         }
 
-        // Cap capture/encode loop to ~60Hz cleanly.
+        // Pace capture/encode loop to the negotiated target FPS (30..=144 Hz).
+        let frame_budget = Duration::from_micros(1_000_000 / cur_fps.clamp(30, 144) as u64);
         let elapsed = loop_start.elapsed();
-        if elapsed < Duration::from_millis(16) {
-            std::thread::sleep(Duration::from_millis(16) - elapsed);
+        if elapsed < frame_budget {
+            std::thread::sleep(frame_budget - elapsed);
         }
     }
 

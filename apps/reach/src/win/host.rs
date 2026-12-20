@@ -1447,6 +1447,25 @@ fn resolve_target_hz(req_mhz: u32, cap_fps: u32) -> u32 {
     }
 }
 
+fn should_encode_frame(
+    last_encoded: Option<Instant>,
+    now: Instant,
+    target_hz: u32,
+    force: bool,
+) -> bool {
+    if force {
+        return true;
+    }
+    let Some(prev) = last_encoded else {
+        return true;
+    };
+    let hz = target_hz.clamp(30, 144) as f64;
+    // 0.88x frame period cleanly halves 60Hz -> 30.0fps and quarters 120Hz -> 30.0fps
+    // while never dropping frames on a native 30Hz virtual monitor with small OS jitter.
+    let min_interval = Duration::from_secs_f64(0.88 / hz);
+    now.saturating_duration_since(prev) >= min_interval
+}
+
 fn emit_stream_color_info(
     msg_tx: &mpsc::UnboundedSender<HostMsg>,
     target_device: &str,
@@ -1601,6 +1620,7 @@ fn capture_encode_loop(
 
     let mut frame_id = 0u32;
     let mut gen_frames = 0u64;
+    let mut last_encoded_at: Option<Instant> = None;
     let mut bits = Vec::with_capacity(512 * 1024);
     let mut dgram_buf = Vec::with_capacity(1500);
     let mut cursor = CursorTracker::new();
@@ -1672,6 +1692,7 @@ fn capture_encode_loop(
                         *active_input_rect.lock().unwrap() = last_rect;
                         stream_gen = stream_gen.wrapping_add(1);
                         gen_frames = 0;
+                        last_encoded_at = None;
                         enc = AmfEncoder::new_with_input_format(
                             &rt,
                             cap.device(),
@@ -1848,6 +1869,7 @@ fn capture_encode_loop(
             want_hdr = desired_hdr;
             stream_gen = stream_gen.wrapping_add(1);
             gen_frames = 0;
+            last_encoded_at = None;
             enc = AmfEncoder::new_with_input_format(
                 &rt,
                 cap.device(),
@@ -1945,6 +1967,7 @@ fn capture_encode_loop(
                     *active_input_rect.lock().unwrap() = last_rect;
                     stream_gen = stream_gen.wrapping_add(1);
                     gen_frames = 0;
+                    last_encoded_at = None;
                     enc = AmfEncoder::new_with_input_format(
                         &rt,
                         cap.device(),
@@ -1984,6 +2007,7 @@ fn capture_encode_loop(
             cur_h = fh;
             stream_gen = stream_gen.wrapping_add(1);
             gen_frames = 0;
+            last_encoded_at = None;
             enc = AmfEncoder::new_with_input_format(
                 &rt,
                 cap.device(),
@@ -2010,6 +2034,14 @@ fn capture_encode_loop(
             last_rect = target_rect_for(&active_target, &active_device);
             *active_input_rect.lock().unwrap() = last_rect;
         }
+
+        let force_now =
+            force_keyframe.load(Ordering::Relaxed) || gen_frames == 0 || gen_frames == 4;
+        let now_gate = Instant::now();
+        if !should_encode_frame(last_encoded_at, now_gate, cur_hz, force_now) {
+            continue;
+        }
+        last_encoded_at = Some(now_gate);
 
         let cap_ts = epoch.elapsed().as_micros() as u64;
         let t_enc0 = Instant::now();
@@ -2101,4 +2133,55 @@ fn capture_encode_loop(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_pacer_halves_60hz_cleanly_at_30fps_target() {
+        let t0 = Instant::now();
+        assert!(should_encode_frame(None, t0, 30, false));
+        // Odd 60Hz frame (+16.67ms) should be skipped when targeting 30fps.
+        assert!(!should_encode_frame(
+            Some(t0),
+            t0 + Duration::from_micros(16_667),
+            30,
+            false
+        ));
+        // Even 60Hz frame (+33.33ms) should be encoded.
+        assert!(should_encode_frame(
+            Some(t0),
+            t0 + Duration::from_micros(33_333),
+            30,
+            false
+        ));
+    }
+
+    #[test]
+    fn frame_pacer_tolerates_jitter_on_native_30hz_and_60hz() {
+        let t0 = Instant::now();
+        // Native 30Hz monitor arriving 3ms early (30.3ms) must still encode.
+        assert!(should_encode_frame(
+            Some(t0),
+            t0 + Duration::from_micros(30_300),
+            30,
+            false
+        ));
+        // 60Hz target encodes every 60Hz frame (16.67ms).
+        assert!(should_encode_frame(
+            Some(t0),
+            t0 + Duration::from_micros(16_667),
+            60,
+            false
+        ));
+        // Forced keyframe bypasses pacing immediately.
+        assert!(should_encode_frame(
+            Some(t0),
+            t0 + Duration::from_millis(1),
+            30,
+            true
+        ));
+    }
 }

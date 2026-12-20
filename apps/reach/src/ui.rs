@@ -1618,16 +1618,17 @@ impl ReachApp {
                     ui.add(
                         egui::Slider::new(&mut s.bitrate_mbps, 5..=120).text("Max Mbps bitrate"),
                     );
-                    let host_fps_lbl = if s.target_fps == 0 {
-                        "Auto (Match Client)".to_string()
-                    } else {
-                        format!("{} Hz", s.target_fps)
+                    let host_fps_lbl = match s.target_fps {
+                        0 => "Auto (Match Client)".to_string(),
+                        30 => "30 Hz (Stability)".to_string(),
+                        hz => format!("{hz} Hz"),
                     };
                     egui::ComboBox::from_label("Target Refresh Rate")
                         .selected_text(host_fps_lbl)
                         .show_ui(ui, |ui| {
                             for (hz, lbl) in [
                                 (0u32, "Auto (Match Client)"),
+                                (30, "30 Hz (Stability)"),
                                 (60, "60 Hz"),
                                 (120, "120 Hz"),
                                 (144, "144 Hz"),
@@ -2240,10 +2241,10 @@ impl ReachApp {
                                         egui::Slider::new(&mut edited.max_bitrate_mbps, 5..=120)
                                             .text("Max Mbps bitrate"),
                                     );
-                                    let client_fps_lbl = if edited.target_fps == 0 {
-                                        "Auto (Match Display)".to_string()
-                                    } else {
-                                        format!("{} Hz", edited.target_fps)
+                                    let client_fps_lbl = match edited.target_fps {
+                                        0 => "Auto (Match Display)".to_string(),
+                                        30 => "30 Hz (Stability)".to_string(),
+                                        hz => format!("{hz} Hz"),
                                     };
                                     egui::ComboBox::from_id_salt(format!(
                                         "fps_{}",
@@ -2253,6 +2254,7 @@ impl ReachApp {
                                     .show_ui(ui, |ui| {
                                         for (hz, lbl) in [
                                             (0u32, "Auto (Match Display)"),
+                                            (30, "30 Hz (Stability)"),
                                             (60, "60 Hz"),
                                             (120, "120 Hz"),
                                             (144, "144 Hz"),

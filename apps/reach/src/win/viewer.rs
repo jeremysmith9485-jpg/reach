@@ -398,6 +398,8 @@ struct WindowState {
     test_card: Option<TestCardController>,
     last_phys: (u32, u32),
     target_hz: u32,
+    default_target_hz: u32,
+    hdr_enabled: bool,
     last_sent_req: Option<DisplayRequest>,
     last_resize_at: Option<Instant>,
     abs_seq: u32,
@@ -502,6 +504,11 @@ impl WindowState {
                     mic_enabled: false,
                     low_latency_mode: self.presenter.presentation_mode()
                         == PresentationMode::LowestLatency,
+                    target_fps_label: if self.target_hz == 30 {
+                        "30 (Stability)".into()
+                    } else {
+                        format!("{} Hz", self.target_hz)
+                    },
                     mouse_mode_label,
                     stats_enabled: self.show_overlay,
                     active_monitor_label: if self.remote_active_label.is_empty() {
@@ -832,6 +839,8 @@ fn run_d3d11_window(
         test_card,
         last_phys: (cw, ch),
         target_hz,
+        default_target_hz: target_hz,
+        hdr_enabled: prefs.hdr_enabled,
         last_sent_req: None,
         last_resize_at: None,
         abs_seq: 0,
@@ -1404,6 +1413,31 @@ extern "system" fn viewer_wnd_proc(
                             st.present_now();
                             true
                         }
+                        0x54 if !st.is_local_loopback => {
+                            st.quick_menu_open = false;
+                            st.target_hz = if st.target_hz == 30 {
+                                if st.default_target_hz == 30 {
+                                    60
+                                } else {
+                                    st.default_target_hz
+                                }
+                            } else {
+                                30
+                            };
+                            let _ = st.to_net.send(ToNet::Ctrl(ClientMsg::SetVideoColorPrefs {
+                                target_refresh_mhz: st.target_hz * 1000,
+                                hdr_p010_supported: true,
+                                hdr_enabled: st.hdr_enabled,
+                            }));
+                            let lbl = if st.target_hz == 30 {
+                                "30 fps (Stability)".to_string()
+                            } else {
+                                format!("{} fps", st.target_hz)
+                            };
+                            st.show_toast("Frame Rate", &lbl, [56, 152, 236, 255]);
+                            st.present_now();
+                            true
+                        }
                         0x4E if !st.is_local_loopback && !st.remote_monitors.is_empty() => {
                             st.quick_menu_open = false;
                             let cur_idx = st
@@ -1561,6 +1595,31 @@ extern "system" fn viewer_wnd_proc(
                             // Ctrl+Alt+R -> Force Resize
                             let _ = st.to_net.send(ToNet::Ctrl(ClientMsg::ForceResize));
                             st.show_toast("Display", "Requested resize sync", [56, 152, 236, 255]);
+                            st.present_now();
+                            true
+                        }
+                        0x54 if !st.is_local_loopback => {
+                            st.quick_menu_open = false;
+                            st.target_hz = if st.target_hz == 30 {
+                                if st.default_target_hz == 30 {
+                                    60
+                                } else {
+                                    st.default_target_hz
+                                }
+                            } else {
+                                30
+                            };
+                            let _ = st.to_net.send(ToNet::Ctrl(ClientMsg::SetVideoColorPrefs {
+                                target_refresh_mhz: st.target_hz * 1000,
+                                hdr_p010_supported: true,
+                                hdr_enabled: st.hdr_enabled,
+                            }));
+                            let lbl = if st.target_hz == 30 {
+                                "30 fps (Stability)".to_string()
+                            } else {
+                                format!("{} fps", st.target_hz)
+                            };
+                            st.show_toast("Frame Rate", &lbl, [56, 152, 236, 255]);
                             st.present_now();
                             true
                         }

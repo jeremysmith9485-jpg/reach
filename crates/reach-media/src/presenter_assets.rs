@@ -274,6 +274,7 @@ pub struct QuickMenuOverlayData {
     pub audio_muted: bool,
     pub mic_enabled: bool,
     pub low_latency_mode: bool,
+    pub target_fps_label: String,
     pub mouse_mode_label: String,
     pub stats_enabled: bool,
     pub active_monitor_label: String,
@@ -360,7 +361,12 @@ pub fn render_quick_menu_overlay(d: &QuickMenuOverlayData) -> OverlaySurface {
         "[M] Mouse: {:<14} [Z] Unlock Mouse & Input",
         d.mouse_mode_label
     );
-    let act_p = "[P] Toggle Smooth/LowLat  [N] Next Monitor   [R] Resize";
+    let act_p = format!(
+        "[P] Mode: {:<15} [T] FPS: {}",
+        if d.low_latency_mode { "Low-Latency" } else { "Smooth VSync" },
+        if d.target_fps_label.is_empty() { "Auto" } else { &d.target_fps_label }
+    );
+    let act_d = "[N] Next Monitor          [R] Force Resize Sync";
     let footer = "[Ctrl+Alt+H / Esc] Close   |   Copy/Paste files: Ctrl+C / Ctrl+V";
 
     let accent = if d.is_direct {
@@ -378,7 +384,8 @@ pub fn render_quick_menu_overlay(d: &QuickMenuOverlayData) -> OverlaySurface {
         (act_f.as_str(), [248u8, 250, 252, 255]),
         (act_a.as_str(), [248u8, 250, 252, 255]),
         (act_m.as_str(), [248u8, 250, 252, 255]),
-        (act_p, [248u8, 250, 252, 255]),
+        (act_p.as_str(), [248u8, 250, 252, 255]),
+        (act_d, [248u8, 250, 252, 255]),
         (footer, [168u8, 183, 203, 245]),
     ];
     render_card_lines(&lines, accent, 64)
@@ -631,6 +638,7 @@ mod tests {
             audio_muted: false,
             mic_enabled: true,
             low_latency_mode: true,
+            target_fps_label: "30 (Stability)".into(),
             mouse_mode_label: "Auto".into(),
             stats_enabled: false,
             active_monitor_label: "Virtual 1718x1398".into(),

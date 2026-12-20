@@ -151,6 +151,7 @@ import uniffi.reach_android.setAllowIncomingFiles
 import uniffi.reach_android.setAudioMuted
 import uniffi.reach_android.setMicEnabled
 import uniffi.reach_android.setMouseModePolicy
+import uniffi.reach_android.setSessionTargetFps
 import uniffi.reach_android.startSession
 import uniffi.reach_android.stopSession
 import uniffi.reach_android.takeGamepadRumble
@@ -260,6 +261,8 @@ fun SessionScreen(
     var micEnabled by remember(ticketCode) { mutableStateOf(false) }
     var touchMode by remember { mutableStateOf(TouchInputMode.TRACKPAD) }
     var mousePolicy by remember { mutableStateOf("auto") }
+    var targetFps by remember(ticketCode) { mutableIntStateOf(0) }
+    var targetFpsSynced by remember(ticketCode) { mutableStateOf(false) }
     var showKeysBar by remember { mutableStateOf(false) }
     var pointerCaptured by remember { mutableStateOf(false) }
     var hasRenderedVideo by remember(ticketCode) { mutableStateOf(false) }
@@ -454,7 +457,13 @@ fun SessionScreen(
                     )
                 }
             }
-            res.onSuccess { snapshot = it }
+            res.onSuccess {
+                snapshot = it
+                if (!targetFpsSynced) {
+                    targetFps = it.targetFps.toInt()
+                    targetFpsSynced = true
+                }
+            }
                 .onFailure { startError = it.message ?: it.toString() }
         } else if (!imeOpen) {
             delay(300)
@@ -837,6 +846,36 @@ fun SessionScreen(
                         )
                     }
                 }
+
+                Text("Target Frame Rate", style = MaterialTheme.typography.titleSmall)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf(
+                        0 to "Auto",
+                        30 to "30 fps (Stability)",
+                        60 to "60 fps",
+                        120 to "120 fps",
+                    ).forEach { (hz, label) ->
+                        FilterChip(
+                            selected = targetFps == hz,
+                            onClick = {
+                                targetFps = hz
+                                targetFpsSynced = true
+                                scope.launch(Dispatchers.IO) { setSessionTargetFps(hz.toUInt(), refreshHz) }
+                            },
+                            label = { Text(label) },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        )
+                    }
+                }
+                val streamHzNow = snap?.streamRefreshHz ?: 0u
+                Text(
+                    "Active stream: ${if (streamHzNow > 0u) "$streamHzNow Hz" else "connecting"} • 30 fps reduces bandwidth & GPU load for steadier streaming.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
 
                 HorizontalDivider(color = ext.cardBorder)
 

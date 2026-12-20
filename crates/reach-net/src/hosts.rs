@@ -96,7 +96,7 @@ pub struct PerHostSettings {
     pub allow_files: bool,
     #[serde(default = "default_true")]
     pub allow_clipboard: bool,
-    /// Target refresh rate in Hz (`0` = match client display up to 144Hz, or `60`/`120`/`144`).
+    /// Target refresh rate in Hz (`0` = match client display up to 144Hz, or `30`/`60`/`120`/`144`).
     #[serde(default)]
     pub target_fps: u32,
     /// Enable 10-bit P010 HDR10 (BT.2020 ST.2084 PQ) streaming when supported.

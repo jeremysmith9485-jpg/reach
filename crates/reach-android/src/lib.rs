@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -237,6 +237,7 @@ pub struct SessionSnapshot {
     pub stream_width: u32,
     pub stream_height: u32,
     pub stream_refresh_hz: u32,
+    pub target_fps: u32,
     pub stream_bit_depth: u32,
     pub stream_hdr: bool,
     pub active_target_label: String,
@@ -301,6 +302,7 @@ impl Default for SessionSnapshot {
             stream_width: 0,
             stream_height: 0,
             stream_refresh_hz: 0,
+            target_fps: 0,
             stream_bit_depth: 8,
             stream_hdr: false,
             active_target_label: String::new(),
@@ -528,7 +530,8 @@ struct ActiveSession {
     snapshot: Arc<Mutex<SessionSnapshot>>,
     capture_sources: Arc<Mutex<CaptureSourcesSnapshot>>,
     live_resize: bool,
-    target_fps: u32,
+    target_fps: Arc<AtomicU32>,
+    hdr_enabled: bool,
     last_resize: Arc<Mutex<Option<DisplayRequest>>>,
     video_queue: Arc<VideoFrameQueue>,
     audio_muted: Arc<AtomicBool>,
@@ -1217,6 +1220,7 @@ pub fn start_session(
         requested_width: target.width,
         requested_height: target.height,
         requested_scale_permille: target.scale_permille,
+        target_fps: settings.target_fps,
         ..SessionSnapshot::default()
     };
 
@@ -1254,7 +1258,8 @@ pub fn start_session(
             snapshot: snapshot.clone(),
             capture_sources: capture_sources.clone(),
             live_resize: settings.live_resize,
-            target_fps: settings.target_fps,
+            target_fps: Arc::new(AtomicU32::new(settings.target_fps)),
+            hdr_enabled: settings.hdr_enabled,
             last_resize: last_resize.clone(),
             video_queue: video_queue.clone(),
             audio_muted: audio_muted.clone(),
@@ -2256,8 +2261,9 @@ pub fn request_display_resize(
     if !active.live_resize || active.stop.load(Ordering::Relaxed) {
         return false;
     }
-    let req_refresh_mhz = if active.target_fps > 0 {
-        (active.target_fps * 1000).clamp(30_000, 144_000)
+    let active_target_fps = active.target_fps.load(Ordering::Relaxed);
+    let req_refresh_mhz = if active_target_fps > 0 {
+        (active_target_fps * 1000).clamp(30_000, 144_000)
     } else {
         target.refresh_mhz
     };
@@ -2289,6 +2295,46 @@ pub fn request_display_resize(
         return true;
     }
     false
+}
+
+#[uniffi::export]
+pub fn set_session_target_fps(target_fps: u32, display_refresh_hz: f32) -> bool {
+    let clamped = target_fps.min(144);
+    let Ok(slot) = session_slot().lock() else {
+        return false;
+    };
+    let Some(active) = slot.as_ref() else {
+        return false;
+    };
+    if active.stop.load(Ordering::Relaxed) {
+        return false;
+    }
+    active.target_fps.store(clamped, Ordering::Relaxed);
+    if let Ok(mut snap) = active.snapshot.lock() {
+        snap.target_fps = clamped;
+    }
+    let req_refresh_mhz = if clamped > 0 {
+        (clamped * 1000).clamp(30_000, 144_000)
+    } else {
+        (display_refresh_hz.clamp(30.0, 144.0) * 1000.0).round() as u32
+    };
+    tracing::info!(
+        "Android live target FPS -> {} (requesting {} Hz)",
+        if clamped == 0 {
+            "Auto".to_string()
+        } else {
+            format!("{clamped}")
+        },
+        req_refresh_mhz / 1000
+    );
+    active
+        .ctrl_tx
+        .send(ClientMsg::SetVideoColorPrefs {
+            target_refresh_mhz: req_refresh_mhz,
+            hdr_p010_supported: true,
+            hdr_enabled: active.hdr_enabled,
+        })
+        .is_ok()
 }
 
 #[uniffi::export]
@@ -2904,6 +2950,19 @@ mod tests {
         assert_eq!(updated.presentation_mode, "smooth");
         assert!(!updated.audio_enabled);
         assert!(!updated.live_resize);
+
+        let stable = update_host_settings(
+            saved.endpoint_id.clone(),
+            "auto".into(),
+            30,
+            "low_lat".into(),
+            true,
+            true,
+            30,
+            false,
+        )
+        .unwrap();
+        assert_eq!(stable.target_fps, 30);
 
         assert!(remove_saved_host(saved.endpoint_id).unwrap());
         assert!(list_saved_hosts().is_empty());
