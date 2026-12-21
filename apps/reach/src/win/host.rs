@@ -213,6 +213,89 @@ fn host_computer_name() -> String {
     identity::device_name()
 }
 
+/// Enumerate physical Ethernet/Wi-Fi MAC addresses on this Windows host (active interfaces first)
+/// so clients can send Wake-on-LAN magic packets when the PC is asleep.
+pub fn collect_local_wol_macs() -> Vec<String> {
+    use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+        GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows::Win32::Networking::WinSock::AF_UNSPEC;
+
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut size: u32 = 16 * 1024;
+    let mut buf = vec![0u8; size as usize];
+    let rc = unsafe {
+        let r = GetAdaptersAddresses(
+            AF_UNSPEC.0 as u32,
+            flags,
+            None,
+            Some(buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>()),
+            &mut size,
+        );
+        if r == ERROR_BUFFER_OVERFLOW.0 {
+            buf.resize(size as usize, 0);
+            GetAdaptersAddresses(
+                AF_UNSPEC.0 as u32,
+                flags,
+                None,
+                Some(buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>()),
+                &mut size,
+            )
+        } else {
+            r
+        }
+    };
+    if rc != ERROR_SUCCESS.0 {
+        return Vec::new();
+    }
+
+    let mut candidates: Vec<(bool, String)> = Vec::new();
+    let mut cur = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+    let mut guard = 0usize;
+    while !cur.is_null() && guard < 256 {
+        guard += 1;
+        unsafe {
+            let ad = &*cur;
+            let if_type = ad.IfType;
+            // 6 = IF_TYPE_ETHERNET_CSMACD, 71 = IF_TYPE_IEEE80211 (Wi-Fi)
+            if (if_type == 6 || if_type == 71) && ad.PhysicalAddressLength == 6 {
+                let desc = ad.Description.to_string().unwrap_or_default().to_ascii_lowercase();
+                let friendly = ad
+                    .FriendlyName
+                    .to_string()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let skip = [
+                    "virtual",
+                    "hyper-v",
+                    "vmware",
+                    "virtualbox",
+                    "wsl",
+                    "vethernet",
+                    "bluetooth",
+                    "tailscale",
+                    "zerotier",
+                    "wireguard",
+                    "loopback",
+                ]
+                .iter()
+                .any(|pat| desc.contains(pat) || friendly.contains(pat));
+                if !skip {
+                    let mut mac = [0u8; 6];
+                    mac.copy_from_slice(&ad.PhysicalAddress[..6]);
+                    let is_up = ad.OperStatus.0 == 1;
+                    candidates.push((is_up, reach_net::wol::format_mac(mac)));
+                }
+            }
+            cur = ad.Next;
+        }
+    }
+    candidates.sort_by_key(|(is_up, _)| !*is_up);
+    reach_net::wol::normalize_mac_list(candidates.into_iter().map(|(_, m)| m))
+}
+
 fn transport_config() -> QuicTransportConfig {
     QuicTransportConfig::builder()
         .datagram_receive_buffer_size(Some(4 << 20))
@@ -928,6 +1011,10 @@ async fn handle_session(
         version: reach_proto::PROTOCOL_VERSION,
         host_name: host_computer_name(),
     });
+    let wol_macs = collect_local_wol_macs();
+    if !wol_macs.is_empty() {
+        let _ = msg_tx.send(HostMsg::HostNetworkInfo { wol_macs });
+    }
 
     // Spawn control writer task — always drains pending TakenOver/Error frames cleanly before closing.
     let writer_stop = sess_stop.clone();

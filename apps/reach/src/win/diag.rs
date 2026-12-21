@@ -100,6 +100,15 @@ pub fn refresh_system_sections(shared: &SharedHandle) {
     let report = lines.join("\n");
     reach_log::set_section("Windows Display & VDD", &report);
     reach_log::set_section("Windows Display DPI", dpi_lines.join("\n"));
+    let wol_macs = crate::win::host::collect_local_wol_macs();
+    reach_log::set_section(
+        "Windows Wake-on-LAN",
+        if wol_macs.is_empty() {
+            "No physical Ethernet/Wi-Fi MAC addresses detected".into()
+        } else {
+            format!("Detected LAN MAC(s): {}", wol_macs.join(", "))
+        },
+    );
 
     if let Ok(mut g) = shared.lock() {
         g.is_elevated = elevated;

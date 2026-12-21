@@ -16,6 +16,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -46,6 +47,7 @@ fun HostSettingsDialog(
         targetFps: Int,
         displayScalePct: Int,
         hdrEnabled: Boolean,
+        wolMacsCsv: String,
     ) -> Unit,
     onForget: () -> Unit,
     onDismiss: () -> Unit,
@@ -58,6 +60,7 @@ fun HostSettingsDialog(
     var targetFps by remember(host) { mutableIntStateOf(host.targetFps.toInt()) }
     var displayScalePct by remember(host) { mutableIntStateOf(host.displayScalePct.toInt()) }
     var hdrEnabled by remember(host) { mutableStateOf(host.hdrEnabled) }
+    var wolMacsText by remember(host) { mutableStateOf(host.wolMacs.joinToString(", ")) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -185,6 +188,16 @@ fun HostSettingsDialog(
                     onCheckedChange = { hdrEnabled = it },
                 )
 
+                OutlinedTextField(
+                    value = wolMacsText,
+                    onValueChange = { wolMacsText = it },
+                    label = { Text("Wake-on-LAN MAC Address(es)") },
+                    placeholder = { Text("Auto-detected on connect (e.g. AA:BB:CC:DD:EE:FF)") },
+                    supportingText = { Text("Comma-separated physical NIC MACs for Wake PC") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
                 Spacer(Modifier.height(4.dp))
                 OutlinedButton(
                     onClick = onForget,
@@ -198,7 +211,17 @@ fun HostSettingsDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    onSave(codec, bitrate.roundToInt(), presentation, audio, liveResize, targetFps, displayScalePct, hdrEnabled)
+                    onSave(
+                        codec,
+                        bitrate.roundToInt(),
+                        presentation,
+                        audio,
+                        liveResize,
+                        targetFps,
+                        displayScalePct,
+                        hdrEnabled,
+                        wolMacsText,
+                    )
                 },
                 modifier = Modifier.heightIn(min = 44.dp),
             ) {

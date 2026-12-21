@@ -14,12 +14,13 @@ use iroh::{EndpointAddr, EndpointId, RelayUrl, TransportAddr};
 use reach_input::win_scancode_to_hid;
 use reach_media::audio::{peak_dbfs, AudioOpusDecoder};
 use reach_media::presenter_assets::{
-    compute_aspect_fit_rect, render_quick_menu_overlay, render_stats_overlay, render_toast_overlay,
-    QuickMenuOverlayData, StatsOverlayData,
+    compute_aspect_fit_rect, render_quick_menu_overlay, render_reconnecting_overlay,
+    render_stats_overlay, render_toast_overlay, QuickMenuOverlayData, StatsOverlayData,
 };
 use reach_media::{create_decoder_with_d3d11_hdr, supported_client_codecs, DecodedFrame};
 use reach_net::fec::Reassembler;
-use reach_net::hosts::{PerHostSettings, PresentationMode};
+use reach_net::hosts::{PerHostSettings, PresentationMode, SavedHostStore};
+use reach_net::reconnect::{DisconnectKind, ReconnectBackoff};
 use reach_net::ticket::ConnectionTicket;
 use reach_proto::control::{
     encode_frame, CaptureTarget, ClientCaps, ClientMsg, Codec, ColorTransfer, DisplayRequest,
@@ -92,6 +93,12 @@ enum HostEvent {
         offer_id: u64,
         files: Vec<DragFileMeta>,
     },
+    Reconnecting {
+        attempt: u32,
+        remaining_secs: u64,
+        detail: String,
+    },
+    Reconnected,
 }
 
 type SessionConnSlot = Arc<Mutex<Option<(iroh::endpoint::Connection, tokio::runtime::Handle)>>>;
@@ -101,6 +108,7 @@ struct ViewerShared {
     base_title: String,
     is_local_loopback: bool,
     connected: bool,
+    reconnecting: Option<(u32, u64, String)>,
     error: Option<String>,
     decoder_name: String,
     codec: Option<Codec>,
@@ -127,6 +135,7 @@ impl Default for ViewerShared {
             base_title: "Reach Stream Viewer".into(),
             is_local_loopback: false,
             connected: false,
+            reconnecting: None,
             error: None,
             decoder_name: "init".into(),
             codec: None,
@@ -175,6 +184,7 @@ impl WinViewerController {
         let latest_frame: Arc<Mutex<Option<DecodedFrame>>> = Arc::new(Mutex::new(None));
         let drag_in_accepted = Arc::new(AtomicBool::new(true));
         let session_conn: SessionConnSlot = Arc::new(Mutex::new(None));
+        let latest_display_req: Arc<Mutex<Option<DisplayRequest>>> = Arc::new(Mutex::new(None));
         let (dev_tx, dev_rx) = mpsc::sync_channel::<Option<ID3D11Device>>(1);
 
         let base_title = if is_local_loopback {
@@ -213,6 +223,7 @@ impl WinViewerController {
         let prefs_win = prefs.clone();
         let drag_acc_win = drag_in_accepted.clone();
         let sess_win = session_conn.clone();
+        let disp_req_win = latest_display_req.clone();
 
         let win_thread = std::thread::Builder::new()
             .name("reach-win-d3d11-window".into())
@@ -231,6 +242,7 @@ impl WinViewerController {
                     host_ev_rx,
                     drag_acc_win,
                     sess_win,
+                    disp_req_win,
                     latest_win,
                     hwnd_win,
                     dev_tx,
@@ -260,6 +272,7 @@ impl WinViewerController {
         let ctx_net = ctx.clone();
         let drag_acc_net = drag_in_accepted;
         let sess_net = session_conn;
+        let disp_req_net = latest_display_req;
 
         let net_thread = std::thread::Builder::new()
             .name("reach-win-viewer".into())
@@ -283,6 +296,7 @@ impl WinViewerController {
                     host_ev_tx,
                     drag_acc_net,
                     sess_net,
+                    disp_req_net,
                     dev_rx,
                     latest_net,
                     hwnd_net.clone(),
@@ -383,6 +397,7 @@ struct WindowState {
     ll_key_rx: mpsc::Receiver<(u16, bool)>,
     drag_in_accepted: Arc<AtomicBool>,
     session_conn: SessionConnSlot,
+    latest_display_req: Arc<Mutex<Option<DisplayRequest>>>,
     latest_frame: Arc<Mutex<Option<DecodedFrame>>>,
     is_local_loopback: bool,
     live_resize: bool,
@@ -439,8 +454,13 @@ impl WindowState {
         } else {
             format!(" [{}]", self.remote_active_label)
         };
+        let reconn_tag = snap
+            .reconnecting
+            .as_ref()
+            .map(|(attempt, rem, _)| format!(" | RECONNECTING #{attempt} ({rem}s)"))
+            .unwrap_or_default();
         let new_title = format!(
-            "{}{} | {} | {} | {} fps ({}Hz){} | {}{}{}{}  (Ctrl+Alt+H menu)",
+            "{}{} | {} | {} | {} fps ({}Hz){} | {}{}{}{}{}  (Ctrl+Alt+H menu)",
             snap.base_title,
             target_tag,
             mode_lbl,
@@ -452,6 +472,7 @@ impl WindowState {
             lock_tag,
             fw_tag,
             if self.mute_speakers { " [Muted]" } else { "" },
+            reconn_tag,
         );
         if new_title != self.last_title {
             self.last_title = new_title.clone();
@@ -461,7 +482,10 @@ impl WindowState {
             }
         }
 
-        let want_overlay = self.quick_menu_open || self.show_overlay || self.toast.is_some();
+        let want_overlay = snap.reconnecting.is_some()
+            || self.quick_menu_open
+            || self.show_overlay
+            || self.toast.is_some();
         if want_overlay && need_ov {
             let path_label = if let Some(err) = &snap.error {
                 format!("ERR: {err}")
@@ -472,7 +496,9 @@ impl WindowState {
             } else {
                 "CONNECTING".into()
             };
-            let surf = if self.quick_menu_open {
+            let surf = if let Some((attempt, rem, detail)) = &snap.reconnecting {
+                render_reconnecting_overlay(&snap.base_title, *attempt, *rem, detail)
+            } else if self.quick_menu_open {
                 let mouse_mode_label = if !self.forward_input {
                     "Paused".into()
                 } else {
@@ -654,7 +680,12 @@ impl WindowState {
 
     fn present_now(&mut self) {
         self.sync_overlay_and_title(false);
-        let show = self.quick_menu_open || self.show_overlay || self.toast.is_some();
+        let reconn = self
+            .vs
+            .lock()
+            .map(|g| g.reconnecting.is_some())
+            .unwrap_or(false);
+        let show = reconn || self.quick_menu_open || self.show_overlay || self.toast.is_some();
         let _ = self.presenter.present(self.preserve_aspect(), show);
     }
 }
@@ -674,6 +705,7 @@ fn run_d3d11_window(
     host_ev_rx: mpsc::Receiver<HostEvent>,
     drag_in_accepted: Arc<AtomicBool>,
     session_conn: SessionConnSlot,
+    latest_display_req: Arc<Mutex<Option<DisplayRequest>>>,
     latest_frame: Arc<Mutex<Option<DecodedFrame>>>,
     hwnd_raw: Arc<AtomicUsize>,
     dev_tx: mpsc::SyncSender<Option<ID3D11Device>>,
@@ -825,6 +857,7 @@ fn run_d3d11_window(
         ll_key_rx,
         drag_in_accepted,
         session_conn,
+        latest_display_req,
         latest_frame,
         is_local_loopback,
         live_resize: prefs.live_resize,
@@ -993,6 +1026,21 @@ extern "system" fn viewer_wnd_proc(
                                     );
                                 }
                             }
+                        }
+                        HostEvent::Reconnecting { .. } => {
+                            st.left_btn_down = false;
+                            st.ll_hook.uninstall();
+                            st.pointer_lock.release();
+                            st.rel_history.clear();
+                            st.release_held();
+                            st.cursor_cache.apply_now(false, !st.is_local_loopback);
+                            st.sync_overlay_and_title(true);
+                            st.present_now();
+                        }
+                        HostEvent::Reconnected => {
+                            st.show_toast("Connection", "Reconnected", [56, 200, 140, 255]);
+                            st.sync_overlay_and_title(true);
+                            st.present_now();
                         }
                     }
                 }
@@ -1198,6 +1246,9 @@ extern "system" fn viewer_wnd_proc(
                         };
                         if st.last_sent_req != Some(req) {
                             st.last_sent_req = Some(req);
+                            if let Ok(mut g) = st.latest_display_req.lock() {
+                                *g = Some(req);
+                            }
                             let _ = st.to_net.send(ToNet::Ctrl(ClientMsg::Resize(req)));
                         }
                     }
@@ -1342,6 +1393,22 @@ extern "system" fn viewer_wnd_proc(
 
                 let ctrl_down = GetKeyState(VK_CONTROL.0 as i32) < 0;
                 let alt_down = GetKeyState(VK_MENU.0 as i32) < 0;
+                if down && !repeat && vk == 0x1B && !(ctrl_down && alt_down) {
+                    let is_reconnecting = st
+                        .vs
+                        .lock()
+                        .map(|g| g.reconnecting.is_some())
+                        .unwrap_or(false);
+                    if is_reconnecting {
+                        st.ll_hook.uninstall();
+                        st.pointer_lock.release();
+                        st.release_held();
+                        st.stop.store(true, Ordering::Relaxed);
+                        st.closed.store(true, Ordering::Relaxed);
+                        let _ = DestroyWindow(hwnd);
+                        return LRESULT(0);
+                    }
+                }
                 if st.quick_menu_open && down && !repeat && !(ctrl_down && alt_down) {
                     let handled = match vk {
                         0x48 | 0x1B => {
@@ -1717,6 +1784,21 @@ extern "system" fn viewer_wnd_proc(
     }
 }
 
+type ActiveTxSlot = Arc<
+    Mutex<
+        Option<(
+            iroh::endpoint::Connection,
+            tokio::sync::mpsc::UnboundedSender<ClientMsg>,
+        )>,
+    >,
+>;
+
+struct ViewerAttemptOutcome {
+    kind: DisconnectKind,
+    connected_this_attempt: bool,
+    reason: String,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_viewer_client(
     ticket: ConnectionTicket,
@@ -1727,6 +1809,7 @@ async fn run_viewer_client(
     host_ev_tx: mpsc::Sender<HostEvent>,
     drag_in_accepted: Arc<AtomicBool>,
     session_conn: SessionConnSlot,
+    latest_display_req: Arc<Mutex<Option<DisplayRequest>>>,
     dev_rx: mpsc::Receiver<Option<ID3D11Device>>,
     latest_frame: Arc<Mutex<Option<DecodedFrame>>>,
     hwnd_raw: Arc<AtomicUsize>,
@@ -1743,23 +1826,255 @@ async fn run_viewer_client(
     );
 
     let d3d11_device = dev_rx.recv_timeout(Duration::from_secs(3)).ok().flatten();
+    let player = Arc::new(WasapiPlayer::start(mute_initial).ok());
+    let active_tx: ActiveTxSlot = Arc::new(Mutex::new(None));
 
+    // Persistent UI -> active session forwarding thread so `from_ui` survives reconnects.
+    let stop_tx = stop.clone();
+    let active_tx_c = active_tx.clone();
+    let player_mute = player.clone();
+    let tx_thread = std::thread::Builder::new()
+        .name("reach-viewer-tx".into())
+        .spawn(move || {
+            let mut dgram = Vec::with_capacity(64);
+            while !stop_tx.load(Ordering::Relaxed) {
+                match from_ui.recv_timeout(Duration::from_millis(50)) {
+                    Ok(ToNet::Ctrl(m)) => {
+                        if let Ok(g) = active_tx_c.lock() {
+                            if let Some((_, ctrl_tx)) = g.as_ref() {
+                                let _ = ctrl_tx.send(m);
+                            }
+                        }
+                    }
+                    Ok(ToNet::MouseAbs(m)) => {
+                        dgram.clear();
+                        m.encode(&mut dgram);
+                        let conn_opt = active_tx_c.lock().ok().and_then(|g| g.as_ref().map(|(c, _)| c.clone()));
+                        if let Some(conn) = conn_opt {
+                            let _ = conn.send_datagram(Bytes::copy_from_slice(&dgram));
+                        }
+                    }
+                    Ok(ToNet::MouseRel(m)) => {
+                        dgram.clear();
+                        m.encode(&mut dgram);
+                        let conn_opt = active_tx_c.lock().ok().and_then(|g| g.as_ref().map(|(c, _)| c.clone()));
+                        if let Some(conn) = conn_opt {
+                            let _ = conn.send_datagram(Bytes::copy_from_slice(&dgram));
+                        }
+                    }
+                    Ok(ToNet::MuteSpeakers(muted)) => {
+                        if let Some(p) = player_mute.as_ref() {
+                            p.set_muted(muted);
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        })?;
+
+    let mut backoff = ReconnectBackoff::default();
+    let mut had_connected = false;
+    let mut last_err: Option<String> = None;
+
+    while !stop.load(Ordering::Relaxed) {
+        let is_reconnect = had_connected;
+        let connect_timeout = if is_reconnect {
+            backoff
+                .remaining_at(Instant::now())
+                .clamp(Duration::from_secs(2), Duration::from_secs(8))
+        } else {
+            Duration::from_secs(8)
+        };
+        let outcome = run_viewer_attempt(
+            &ticket,
+            is_local_loopback,
+            &prefs,
+            &codecs,
+            d3d11_device.clone(),
+            is_reconnect,
+            connect_timeout,
+            active_tx.clone(),
+            host_ev_tx.clone(),
+            drag_in_accepted.clone(),
+            session_conn.clone(),
+            latest_display_req.clone(),
+            latest_frame.clone(),
+            hwnd_raw.clone(),
+            stop.clone(),
+            closed.clone(),
+            vs.clone(),
+            shared.clone(),
+            egui_ctx.clone(),
+            player.clone(),
+        )
+        .await;
+
+        if let Ok(mut g) = active_tx.lock() {
+            *g = None;
+        }
+        if outcome.connected_this_attempt {
+            had_connected = true;
+            backoff.reset();
+        }
+
+        if stop.load(Ordering::Relaxed) || outcome.kind == DisconnectKind::Terminal {
+            if !outcome.reason.is_empty() && !stop.load(Ordering::Relaxed) {
+                last_err = Some(outcome.reason);
+            }
+            break;
+        }
+
+        if is_local_loopback || !had_connected {
+            last_err = Some(outcome.reason);
+            break;
+        }
+
+        let Some(step) = backoff.next_step(Instant::now()) else {
+            last_err = Some(format!(
+                "Reconnect timed out after 30s ({})",
+                outcome.reason
+            ));
+            break;
+        };
+
+        tracing::info!(
+            "Windows viewer unexpected drop ({}); reconnecting attempt #{} in {:?} ({}s left)",
+            outcome.reason,
+            step.attempt,
+            step.delay,
+            step.remaining_secs
+        );
+        if let Ok(mut g) = vs.lock() {
+            g.connected = false;
+            g.reconnecting = Some((step.attempt, step.remaining_secs, outcome.reason.clone()));
+            g.stats_line = format!(
+                "Connection lost — reconnecting to {} (attempt #{}, {}s left)",
+                ticket.host_name, step.attempt, step.remaining_secs
+            );
+            g.overlay_dirty = true;
+        }
+        if let Ok(mut sg) = shared.lock() {
+            sg.client_status_line = format!(
+                "Reconnecting to {} (attempt #{}, {}s left)...",
+                ticket.host_name, step.attempt, step.remaining_secs
+            );
+        }
+        let _ = host_ev_tx.send(HostEvent::Reconnecting {
+            attempt: step.attempt,
+            remaining_secs: step.remaining_secs,
+            detail: outcome.reason.clone(),
+        });
+        post_host_event(&hwnd_raw);
+        egui_ctx.request_repaint();
+
+        let sleep_start = Instant::now();
+        let mut last_shown_rem = step.remaining_secs;
+        while sleep_start.elapsed() < step.delay && !stop.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let rem_now = backoff.remaining_at(Instant::now()).as_secs().max(1);
+            if rem_now != last_shown_rem {
+                last_shown_rem = rem_now;
+                if let Ok(mut g) = vs.lock() {
+                    if let Some(ref mut r) = g.reconnecting {
+                        r.1 = rem_now;
+                    }
+                    g.overlay_dirty = true;
+                }
+                let _ = host_ev_tx.send(HostEvent::Reconnecting {
+                    attempt: step.attempt,
+                    remaining_secs: rem_now,
+                    detail: outcome.reason.clone(),
+                });
+                post_host_event(&hwnd_raw);
+                egui_ctx.request_repaint();
+            }
+        }
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = tx_thread.join();
+    if let Some(err) = last_err {
+        Err(anyhow::anyhow!("{err}"))
+    } else {
+        Ok(())
+    }
+}
+
+fn post_host_event(hwnd_raw: &Arc<AtomicUsize>) {
+    let raw = hwnd_raw.load(Ordering::Relaxed);
+    if raw != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(raw as *mut c_void)),
+                WM_APP_HOST_EVENT,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_viewer_attempt(
+    ticket: &ConnectionTicket,
+    is_local_loopback: bool,
+    prefs: &PerHostSettings,
+    codecs: &[Codec],
+    d3d11_device: Option<ID3D11Device>,
+    is_reconnect: bool,
+    connect_timeout: Duration,
+    active_tx: ActiveTxSlot,
+    host_ev_tx: mpsc::Sender<HostEvent>,
+    drag_in_accepted: Arc<AtomicBool>,
+    session_conn: SessionConnSlot,
+    latest_display_req: Arc<Mutex<Option<DisplayRequest>>>,
+    latest_frame: Arc<Mutex<Option<DecodedFrame>>>,
+    hwnd_raw: Arc<AtomicUsize>,
+    user_stop: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
+    vs: Arc<Mutex<ViewerShared>>,
+    shared: SharedHandle,
+    egui_ctx: egui::Context,
+    player: Arc<Option<WasapiPlayer>>,
+) -> ViewerAttemptOutcome {
+    let attempt_stop = Arc::new(AtomicBool::new(false));
     let client_key =
         crate::identity::client_secret_key_for_target(&ticket.endpoint_id, is_local_loopback);
     let (builder, relay_label) = crate::net_cfg::endpoint_builder(false);
     tracing::info!("Windows viewer relay mode: {relay_label}");
-    let ep = builder
+    let ep = match builder
         .secret_key(client_key)
         .alpns(vec![reach_proto::ALPN.to_vec()])
         .bind()
         .await
-        .context("bind viewer iroh endpoint")?;
+    {
+        Ok(e) => e,
+        Err(e) => {
+            return ViewerAttemptOutcome {
+                kind: DisconnectKind::UnexpectedDrop,
+                connected_this_attempt: false,
+                reason: format!("bind viewer iroh endpoint: {e:#}"),
+            };
+        }
+    };
     let _ = tokio::time::timeout(Duration::from_secs(3), ep.online()).await;
 
     let ticket_for_auth = ticket.clone();
-    let id: EndpointId = ticket.endpoint_id.parse().context("parse host endpoint_id")?;
-    let mut t_addrs: Vec<TransportAddr> = ticket.addrs.into_iter().map(TransportAddr::Ip).collect();
-    if let Some(r) = ticket.relay_url.and_then(|s| s.parse::<RelayUrl>().ok()) {
+    let id: EndpointId = match ticket.endpoint_id.parse() {
+        Ok(id) => id,
+        Err(e) => {
+            ep.close().await;
+            return ViewerAttemptOutcome {
+                kind: DisconnectKind::Terminal,
+                connected_this_attempt: false,
+                reason: format!("parse host endpoint_id: {e:#}"),
+            };
+        }
+    };
+    let mut t_addrs: Vec<TransportAddr> =
+        ticket.addrs.iter().copied().map(TransportAddr::Ip).collect();
+    if let Some(r) = ticket.relay_url.as_ref().and_then(|s| s.parse::<RelayUrl>().ok()) {
         t_addrs.push(TransportAddr::Relay(r));
     }
     let target = if t_addrs.is_empty() {
@@ -1768,7 +2083,36 @@ async fn run_viewer_client(
         EndpointAddr::from_parts(id, t_addrs)
     };
 
-    let conn = ep.connect(target, reach_proto::ALPN).await.context("connect to host")?;
+    let connect_fut = ep.connect(target, reach_proto::ALPN);
+    let conn = match tokio::time::timeout(connect_timeout, connect_fut).await {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => {
+            ep.close().await;
+            return ViewerAttemptOutcome {
+                kind: DisconnectKind::UnexpectedDrop,
+                connected_this_attempt: false,
+                reason: format!("connect failed: {e}"),
+            };
+        }
+        Err(_) => {
+            ep.close().await;
+            return ViewerAttemptOutcome {
+                kind: DisconnectKind::UnexpectedDrop,
+                connected_this_attempt: false,
+                reason: "connect timed out".into(),
+            };
+        }
+    };
+    if user_stop.load(Ordering::Relaxed) {
+        conn.close(0u32.into(), b"user-cancel");
+        ep.close().await;
+        return ViewerAttemptOutcome {
+            kind: DisconnectKind::Terminal,
+            connected_this_attempt: false,
+            reason: String::new(),
+        };
+    }
+
     if let Ok(mut g) = session_conn.lock() {
         *g = Some((conn.clone(), tokio::runtime::Handle::current()));
     }
@@ -1776,60 +2120,104 @@ async fn run_viewer_client(
     if let Ok(mut g) = vs.lock() {
         g.connected = true;
         g.path = initial_path.clone();
-        g.stats_line = format!(
-            "Connected to {} ({}) — waiting for stream...",
-            ticket.host_name, initial_path.label
-        );
-        g.overlay_dirty = true;
-    }
-    if let Ok(mut g) = session_conn.lock() {
-        *g = None;
+        if !is_reconnect {
+            g.stats_line = format!(
+                "Connected to {} ({}) — waiting for stream...",
+                ticket.host_name, initial_path.label
+            );
+            g.overlay_dirty = true;
+        }
     }
     if let Ok(mut sg) = shared.lock() {
         sg.client_path = initial_path;
-        sg.client_status_line = format!("Viewer connected to {}", ticket.host_name);
+        if !is_reconnect {
+            sg.client_status_line = format!("Viewer connected to {}", ticket.host_name);
+        }
     }
 
-    let (mut send_stream, mut recv_stream) = conn.open_bi().await.context("open_bi control")?;
+    let (mut send_stream, mut recv_stream) = match conn.open_bi().await {
+        Ok(s) => s,
+        Err(e) => {
+            if let Ok(mut g) = session_conn.lock() {
+                *g = None;
+            }
+            ep.close().await;
+            return ViewerAttemptOutcome {
+                kind: DisconnectKind::UnexpectedDrop,
+                connected_this_attempt: false,
+                reason: format!("open_bi control: {e}"),
+            };
+        }
+    };
     let init_hz = if prefs.target_fps > 0 {
         prefs.target_fps.clamp(30, 144)
     } else {
         60
     };
+    let display = latest_display_req
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .unwrap_or(DisplayRequest {
+            width: 1280,
+            height: 720,
+            scale_permille: prefs.resolve_scale_permille(1000),
+            refresh_mhz: init_hz * 1000,
+        });
     let hello = ClientMsg::Hello {
         version: reach_proto::PROTOCOL_VERSION,
         caps: ClientCaps {
-            codecs,
+            codecs: codecs.to_vec(),
             max_width: 7680,
             max_height: 4320,
             cursor_forwarding: !is_local_loopback,
             relative_mouse: !is_local_loopback,
         },
-        display: DisplayRequest {
-            width: 1280,
-            height: 720,
-            scale_permille: prefs.resolve_scale_permille(1000),
-            refresh_mhz: init_hz * 1000,
-        },
+        display,
     };
     let mut wire = Vec::new();
-    encode_frame(&hello, &mut wire)?;
-    encode_frame(
-        &ClientMsg::SetStreamPrefs {
-            max_bitrate_mbps: prefs.max_bitrate_mbps,
-            live_resize: prefs.live_resize,
-        },
-        &mut wire,
-    )?;
-    encode_frame(
-        &ClientMsg::SetVideoColorPrefs {
-            target_refresh_mhz: init_hz * 1000,
-            hdr_p010_supported: true,
-            hdr_enabled: prefs.hdr_enabled,
-        },
-        &mut wire,
-    )?;
-    send_stream.write_all(&wire).await?;
+    let send_res = encode_frame(&hello, &mut wire)
+        .and_then(|_| {
+            encode_frame(
+                &ClientMsg::SetStreamPrefs {
+                    max_bitrate_mbps: prefs.max_bitrate_mbps,
+                    live_resize: prefs.live_resize,
+                },
+                &mut wire,
+            )
+        })
+        .and_then(|_| {
+            encode_frame(
+                &ClientMsg::SetVideoColorPrefs {
+                    target_refresh_mhz: display.refresh_mhz.max(30_000),
+                    hdr_p010_supported: true,
+                    hdr_enabled: prefs.hdr_enabled,
+                },
+                &mut wire,
+            )
+        });
+    if let Err(e) = send_res {
+        if let Ok(mut g) = session_conn.lock() {
+            *g = None;
+        }
+        ep.close().await;
+        return ViewerAttemptOutcome {
+            kind: DisconnectKind::Terminal,
+            connected_this_attempt: false,
+            reason: format!("encode hello: {e:#}"),
+        };
+    }
+    if let Err(e) = send_stream.write_all(&wire).await {
+        if let Ok(mut g) = session_conn.lock() {
+            *g = None;
+        }
+        ep.close().await;
+        return ViewerAttemptOutcome {
+            kind: DisconnectKind::UnexpectedDrop,
+            connected_this_attempt: false,
+            reason: format!("send hello: {e}"),
+        };
+    }
 
     let epoch = Instant::now();
     let rtt_us = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -1838,9 +2226,10 @@ async fn run_viewer_client(
     let audio_pkts_atomic = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let audio_peak_bits = Arc::new(std::sync::atomic::AtomicU32::new((-120.0f32).to_bits()));
 
-    // WASAPI speaker player (started muted in local loopback mode so there's no echo).
-    let player = Arc::new(WasapiPlayer::start(mute_initial).ok());
     let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<ClientMsg>();
+    if let Ok(mut g) = active_tx.lock() {
+        *g = Some((conn.clone(), ctrl_tx.clone()));
+    }
     if let Ok(mut sg) = shared.lock() {
         sg.client_ctrl_tx = Some(ctrl_tx.clone());
     }
@@ -1854,56 +2243,19 @@ async fn run_viewer_client(
             let (tx, bridge) = crate::net_cfg::FileSessionBridge::start(
                 mgr,
                 conn.clone(),
-                stop.clone(),
+                attempt_stop.clone(),
                 Some(egui_ctx.clone()),
                 !is_local_loopback,
             );
-            if let Ok(mut g) = session_conn.lock() {
-        *g = None;
-    }
-    if let Ok(mut sg) = shared.lock() {
+            if let Ok(mut sg) = shared.lock() {
                 sg.client_file_tx = Some(tx);
             }
             bridge
         });
 
-    // Outbound UI -> net thread.
-    let stop_tx = stop.clone();
-    let conn_tx = conn.clone();
-    let ctrl_tx_c = ctrl_tx.clone();
-    let player_mute = player.clone();
-    std::thread::Builder::new()
-        .name("reach-viewer-tx".into())
-        .spawn(move || {
-            let mut dgram = Vec::with_capacity(64);
-            while !stop_tx.load(Ordering::Relaxed) {
-                match from_ui.recv_timeout(Duration::from_millis(50)) {
-                    Ok(ToNet::Ctrl(m)) => {
-                        let _ = ctrl_tx_c.send(m);
-                    }
-                    Ok(ToNet::MouseAbs(m)) => {
-                        dgram.clear();
-                        m.encode(&mut dgram);
-                        let _ = conn_tx.send_datagram(Bytes::copy_from_slice(&dgram));
-                    }
-                    Ok(ToNet::MouseRel(m)) => {
-                        dgram.clear();
-                        m.encode(&mut dgram);
-                        let _ = conn_tx.send_datagram(Bytes::copy_from_slice(&dgram));
-                    }
-                    Ok(ToNet::MuteSpeakers(muted)) => {
-                        if let Some(p) = player_mute.as_ref() {
-                            p.set_muted(muted);
-                        }
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                }
-            }
-        })?;
-
     // Control stream writer + 1s RTT Ping.
-    let stop_writer = stop.clone();
+    let stop_writer = attempt_stop.clone();
+    let user_stop_writer = user_stop.clone();
     let ctrl_ping = ctrl_tx.clone();
     tokio::spawn(async move {
         let mut wire = Vec::with_capacity(512);
@@ -1921,7 +2273,7 @@ async fn run_viewer_client(
                     }
                 }
             }
-            if stop_writer.load(Ordering::Relaxed) {
+            if stop_writer.load(Ordering::Relaxed) || user_stop_writer.load(Ordering::Relaxed) {
                 break;
             }
         }
@@ -1930,7 +2282,8 @@ async fn run_viewer_client(
     // Video decode thread: outputs zero-copy D3D11Nv12 / Nv12 directly to D3D11Presenter.
     let (vframe_tx, vframe_rx) = mpsc::sync_channel::<(Vec<u8>, u64, bool)>(6);
     let (vcodec_tx, vcodec_rx) = mpsc::channel::<(Codec, u32, u32, bool)>();
-    let stop_vdec = stop.clone();
+    let stop_vdec = attempt_stop.clone();
+    let user_stop_vdec = user_stop.clone();
     let vs_vdec = vs.clone();
     let shared_vdec = shared.clone();
     let ctx_vdec = egui_ctx.clone();
@@ -1942,6 +2295,7 @@ async fn run_viewer_client(
     let ctrl_kf = ctrl_tx.clone();
     let conn_vdec = conn.clone();
     let hwnd_vdec = hwnd_raw.clone();
+    let presentation_tag = prefs.presentation.short_tag();
 
     let vdec_thread = std::thread::Builder::new()
         .name("reach-viewer-vdec".into())
@@ -1954,7 +2308,7 @@ async fn run_viewer_client(
             let mut last_rep = Instant::now();
             let mut last_kf_req = Instant::now() - Duration::from_secs(1);
 
-            while !stop_vdec.load(Ordering::Relaxed) {
+            while !stop_vdec.load(Ordering::Relaxed) && !user_stop_vdec.load(Ordering::Relaxed) {
                 while let Ok((c, w, h, hdr)) = vcodec_rx.try_recv() {
                     if dec.as_ref().map(|d| d.codec()) != Some(c) || cur_dim != (w, h) || cur_hdr != hdr {
                         match create_decoder_with_d3d11_hdr(c, w, h, d3d11_device.clone(), hdr) {
@@ -1981,6 +2335,7 @@ async fn run_viewer_client(
                                     g.error = Some(format!("{e:#}"));
                                     g.overlay_dirty = true;
                                 }
+                                user_stop_vdec.store(true, Ordering::Relaxed);
                                 stop_vdec.store(true, Ordering::Relaxed);
                                 return;
                             }
@@ -2045,10 +2400,9 @@ async fn run_viewer_client(
                     let path = crate::net_cfg::describe_connection_path(&conn_vdec);
 
                     let line = format!(
-                        "[{p_lbl}] {dec_name} {}x{} | {fps} fps | dec {p50:.2}/{p99:.2}ms | rtt {rtt:.1}ms | audio {apkts} pkt/s ({apeak:.1} dBFS) | {}",
+                        "[{p_lbl}] {dec_name} {}x{} | {fps} fps | dec {p50:.2}/{p99:.2}ms | rtt {rtt:.1}ms | audio {apkts} pkt/s ({apeak:.1} dBFS) | {presentation_tag}",
                         cur_dim.0,
                         cur_dim.1,
-                        prefs.presentation.short_tag(),
                         p_lbl = path.label,
                     );
                     reach_log::set_section("Windows Stream Viewer", &line);
@@ -2086,12 +2440,13 @@ async fn run_viewer_client(
                     last_rep = Instant::now();
                 }
             }
-        })?;
+        });
 
     // Audio decode thread.
     let (a_tx, a_rx) = mpsc::channel::<(u32, Vec<u8>)>();
-    let stop_adec = stop.clone();
-    let player_c = player.clone();
+    let stop_adec = attempt_stop.clone();
+    let user_stop_adec = user_stop.clone();
+    let player_c = player;
     let apkt_a = audio_pkts_atomic.clone();
     let apeak_a = audio_peak_bits.clone();
     let adec_thread = std::thread::Builder::new()
@@ -2099,7 +2454,7 @@ async fn run_viewer_client(
         .spawn(move || {
             let Ok(mut opus) = AudioOpusDecoder::new() else { return };
             let mut pcm = Vec::with_capacity(2048);
-            while !stop_adec.load(Ordering::Relaxed) {
+            while !stop_adec.load(Ordering::Relaxed) && !user_stop_adec.load(Ordering::Relaxed) {
                 match a_rx.recv_timeout(Duration::from_millis(25)) {
                     Ok((seq, bytes)) => {
                         pcm.clear();
@@ -2119,7 +2474,7 @@ async fn run_viewer_client(
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
-        })?;
+        });
 
     // Reader loop: control + video/audio datagrams.
     let mut dec_ctrl = FrameDecoder::new();
@@ -2129,16 +2484,75 @@ async fn run_viewer_client(
     let mut need_kf = false;
     let mut last_lost_kf = Instant::now() - Duration::from_secs(1);
     let mut last_stream_cfg: Option<(Codec, u32, u32, bool)> = None;
+    let mut outcome_kind = DisconnectKind::UnexpectedDrop;
+    let mut outcome_reason = "Connection lost".to_string();
+    let mut session_established = false;
+    let mut stop_poll = tokio::time::interval(Duration::from_millis(100));
 
-    while !stop.load(Ordering::Relaxed) {
+    while !attempt_stop.load(Ordering::Relaxed) && !user_stop.load(Ordering::Relaxed) {
         tokio::select! {
+            _ = stop_poll.tick() => {
+                if user_stop.load(Ordering::Relaxed) {
+                    outcome_kind = DisconnectKind::Terminal;
+                    outcome_reason.clear();
+                    break;
+                }
+            }
             r = recv_stream.read(&mut ctrl_buf) => {
                 match r {
                     Ok(Some(n)) => {
                         dec_ctrl.push(&ctrl_buf[..n]);
                         while let Ok(Some(msg)) = dec_ctrl.next::<HostMsg>() {
                             match msg {
+                                HostMsg::Welcome { .. } => {
+                                    if !session_established {
+                                        session_established = true;
+                                        if let Ok(mut g) = vs.lock() {
+                                            g.connected = true;
+                                            g.reconnecting = None;
+                                            g.error = None;
+                                            g.overlay_dirty = true;
+                                        }
+                                        if let Ok(mut sg) = shared.lock() {
+                                            sg.client_status_line = format!(
+                                                "Viewer connected to {}",
+                                                ticket.host_name
+                                            );
+                                        }
+                                        if is_reconnect {
+                                            let _ = host_ev_tx.send(HostEvent::Reconnected);
+                                            post_host_event(&hwnd_raw);
+                                        }
+                                    }
+                                }
+                                HostMsg::HostNetworkInfo { wol_macs } => {
+                                    if !is_local_loopback && !wol_macs.is_empty() {
+                                        let store_path = crate::identity::saved_hosts_path();
+                                        if let Ok(mut store) = SavedHostStore::load(&store_path) {
+                                            if store.update_wol_macs(&ticket.endpoint_id, wol_macs).unwrap_or(false) {
+                                                let updated = store.hosts().to_vec();
+                                                if let Ok(mut sg) = shared.lock() {
+                                                    sg.saved_hosts = updated;
+                                                }
+                                                egui_ctx.request_repaint();
+                                            }
+                                        }
+                                    }
+                                }
                                 HostMsg::StreamStart { codec, width, height, refresh_mhz, .. } => {
+                                    if !session_established {
+                                        session_established = true;
+                                        if let Ok(mut g) = vs.lock() {
+                                            g.connected = true;
+                                            g.reconnecting = None;
+                                            g.error = None;
+                                            g.overlay_dirty = true;
+                                        }
+                                        if is_reconnect {
+                                            let _ = host_ev_tx.send(HostEvent::Reconnected);
+                                            post_host_event(&hwnd_raw);
+                                        }
+                                    }
                                     let hdr = last_stream_cfg.map(|t| t.3).unwrap_or(false);
                                     last_stream_cfg = Some((codec, width, height, hdr));
                                     if let Ok(mut g) = vs.lock() {
@@ -2161,17 +2575,7 @@ async fn run_viewer_client(
                                         is_hdr,
                                         metadata: hdr_metadata,
                                     });
-                                    let raw = hwnd_raw.load(Ordering::Relaxed);
-                                    if raw != 0 {
-                                        unsafe {
-                                            let _ = PostMessageW(
-                                                Some(HWND(raw as *mut c_void)),
-                                                WM_APP_HOST_EVENT,
-                                                WPARAM(0),
-                                                LPARAM(0),
-                                            );
-                                        }
-                                    }
+                                    post_host_event(&hwnd_raw);
                                 }
                                 HostMsg::CursorShape { id, width, height, hotspot_x, hotspot_y, rgba } => {
                                     let _ = host_ev_tx.send(HostEvent::CursorShape {
@@ -2182,62 +2586,22 @@ async fn run_viewer_client(
                                         hotspot_y,
                                         rgba,
                                     });
-                                    let raw = hwnd_raw.load(Ordering::Relaxed);
-                                    if raw != 0 {
-                                        unsafe {
-                                            let _ = PostMessageW(
-                                                Some(HWND(raw as *mut c_void)),
-                                                WM_APP_HOST_EVENT,
-                                                WPARAM(0),
-                                                LPARAM(0),
-                                            );
-                                        }
-                                    }
+                                    post_host_event(&hwnd_raw);
                                 }
                                 HostMsg::CursorSet { id } => {
                                     let _ = host_ev_tx.send(HostEvent::CursorSet { id });
-                                    let raw = hwnd_raw.load(Ordering::Relaxed);
-                                    if raw != 0 {
-                                        unsafe {
-                                            let _ = PostMessageW(
-                                                Some(HWND(raw as *mut c_void)),
-                                                WM_APP_HOST_EVENT,
-                                                WPARAM(0),
-                                                LPARAM(0),
-                                            );
-                                        }
-                                    }
+                                    post_host_event(&hwnd_raw);
                                 }
                                 HostMsg::MouseMode(mode) => {
                                     let _ = host_ev_tx.send(HostEvent::MouseMode(mode));
-                                    let raw = hwnd_raw.load(Ordering::Relaxed);
-                                    if raw != 0 {
-                                        unsafe {
-                                            let _ = PostMessageW(
-                                                Some(HWND(raw as *mut c_void)),
-                                                WM_APP_HOST_EVENT,
-                                                WPARAM(0),
-                                                LPARAM(0),
-                                            );
-                                        }
-                                    }
+                                    post_host_event(&hwnd_raw);
                                 }
                                 HostMsg::DragInState { accepted } => {
                                     drag_in_accepted.store(accepted, Ordering::Relaxed);
                                 }
                                 HostMsg::DragOutOffer { offer_id, files } => {
                                     let _ = host_ev_tx.send(HostEvent::DragOutOffer { offer_id, files });
-                                    let raw = hwnd_raw.load(Ordering::Relaxed);
-                                    if raw != 0 {
-                                        unsafe {
-                                            let _ = PostMessageW(
-                                                Some(HWND(raw as *mut c_void)),
-                                                WM_APP_HOST_EVENT,
-                                                WPARAM(0),
-                                                LPARAM(0),
-                                            );
-                                        }
-                                    }
+                                    post_host_event(&hwnd_raw);
                                 }
                                 HostMsg::ResizeFrozen(frozen) => {
                                     if let Ok(mut g) = vs.lock() {
@@ -2292,17 +2656,7 @@ async fn run_viewer_client(
                                         active_monitor_id: active_mon_id,
                                         active_label,
                                     });
-                                    let raw = hwnd_raw.load(Ordering::Relaxed);
-                                    if raw != 0 {
-                                        unsafe {
-                                            let _ = PostMessageW(
-                                                Some(HWND(raw as *mut c_void)),
-                                                WM_APP_HOST_EVENT,
-                                                WPARAM(0),
-                                                LPARAM(0),
-                                            );
-                                        }
-                                    }
+                                    post_host_event(&hwnd_raw);
                                 }
                                 HostMsg::Pong { client_ts_us, .. } => {
                                     let now_us = epoch.elapsed().as_micros() as u64;
@@ -2316,21 +2670,25 @@ async fn run_viewer_client(
                                         g.overlay_dirty = true;
                                     }
                                     if let Ok(mut g) = session_conn.lock() {
-        *g = None;
-    }
-    if let Ok(mut sg) = shared.lock() {
+                                        *g = None;
+                                    }
+                                    if let Ok(mut sg) = shared.lock() {
                                         sg.client_status_line =
                                             "Session taken over by another device".into();
                                     }
-                                    stop.store(true, Ordering::Relaxed);
+                                    outcome_kind = DisconnectKind::Terminal;
+                                    outcome_reason = "Session taken over by another device.".into();
+                                    user_stop.store(true, Ordering::Relaxed);
+                                    attempt_stop.store(true, Ordering::Relaxed);
                                     egui_ctx.request_repaint();
+                                    break;
                                 }
                                 HostMsg::AuthRequired { host_name, pairing_open, message } => {
                                     tracing::info!("host requires pairing: {message}");
                                     if let Ok(mut g) = session_conn.lock() {
-        *g = None;
-    }
-    if let Ok(mut sg) = shared.lock() {
+                                        *g = None;
+                                    }
+                                    if let Ok(mut sg) = shared.lock() {
                                         sg.auth_prompt = Some(crate::state::AuthPromptState {
                                             ticket: ticket_for_auth.clone(),
                                             host_name,
@@ -2340,9 +2698,13 @@ async fn run_viewer_client(
                                         });
                                         sg.client_status_line = format!("Pairing required: {message}");
                                     }
+                                    outcome_kind = DisconnectKind::Terminal;
+                                    outcome_reason = format!("Pairing required: {message}");
                                     closed.store(true, Ordering::Relaxed);
-                                    stop.store(true, Ordering::Relaxed);
+                                    user_stop.store(true, Ordering::Relaxed);
+                                    attempt_stop.store(true, Ordering::Relaxed);
                                     egui_ctx.request_repaint();
+                                    break;
                                 }
                                 HostMsg::Error { message } => {
                                     if let Ok(mut g) = vs.lock() {
@@ -2351,19 +2713,30 @@ async fn run_viewer_client(
                                         g.overlay_dirty = true;
                                     }
                                     if let Ok(mut g) = session_conn.lock() {
-        *g = None;
-    }
-    if let Ok(mut sg) = shared.lock() {
+                                        *g = None;
+                                    }
+                                    if let Ok(mut sg) = shared.lock() {
                                         sg.client_status_line = format!("Host error: {message}");
                                     }
-                                    stop.store(true, Ordering::Relaxed);
+                                    outcome_kind = DisconnectKind::Terminal;
+                                    outcome_reason = message;
+                                    user_stop.store(true, Ordering::Relaxed);
+                                    attempt_stop.store(true, Ordering::Relaxed);
                                     egui_ctx.request_repaint();
+                                    break;
                                 }
                                 _ => {}
                             }
                         }
                     }
-                    _ => break,
+                    Ok(None) => {
+                        outcome_reason = "Control stream closed".into();
+                        break;
+                    }
+                    Err(e) => {
+                        outcome_reason = format!("Control stream lost: {e}");
+                        break;
+                    }
                 }
             }
             d = conn.read_datagram() => {
@@ -2410,18 +2783,25 @@ async fn run_viewer_client(
                         }
                         _ => {}
                     },
-                    Err(_) => break,
+                    Err(e) => {
+                        outcome_reason = format!("Connection dropped: {e}");
+                        break;
+                    }
                 }
             }
         }
     }
 
-    stop.store(true, Ordering::Relaxed);
+    attempt_stop.store(true, Ordering::Relaxed);
     drop(vframe_tx);
     drop(a_tx);
     let _ = tokio::task::spawn_blocking(move || {
-        let _ = vdec_thread.join();
-        let _ = adec_thread.join();
+        if let Ok(t) = vdec_thread {
+            let _ = t.join();
+        }
+        if let Ok(t) = adec_thread {
+            let _ = t.join();
+        }
     })
     .await;
     if let Some(fb) = file_bridge {
@@ -2436,7 +2816,15 @@ async fn run_viewer_client(
         sg.clear_remote_capture_sources();
     }
     ep.close().await;
-    Ok(())
+
+    if user_stop.load(Ordering::Relaxed) {
+        outcome_kind = DisconnectKind::Terminal;
+    }
+    ViewerAttemptOutcome {
+        kind: outcome_kind,
+        connected_this_attempt: session_established,
+        reason: outcome_reason,
+    }
 }
 
 unsafe fn query_hwnd_refresh_hz(hwnd: HWND) -> u32 {

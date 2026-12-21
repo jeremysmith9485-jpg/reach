@@ -46,6 +46,7 @@ import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.MonitorHeart
 import androidx.compose.material.icons.rounded.NetworkCheck
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Refresh
@@ -57,6 +58,7 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.VpnKey
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -100,6 +102,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -122,8 +127,10 @@ import uniffi.reach_android.saveHostFromTicket
 import uniffi.reach_android.sendClipboardText
 import uniffi.reach_android.sendSharedFileFromPath
 import uniffi.reach_android.setDiagnosticSection
+import uniffi.reach_android.setHostWolMacs
 import uniffi.reach_android.setRelayUrl
 import uniffi.reach_android.updateHostSettings
+import uniffi.reach_android.wakeSavedHost
 
 class MainActivity : ComponentActivity() {
     private val sharedUrisState = mutableStateOf<List<Uri>>(emptyList())
@@ -243,6 +250,75 @@ fun ReachAndroidApp(
     var updateBannerDismissed by remember { mutableStateOf(false) }
     var updateCheckStatus by remember { mutableStateOf("") }
     var updateInstallState by remember { mutableStateOf<UpdateInstallState>(UpdateInstallState.Idle) }
+    var wakingHostId by remember { mutableStateOf<String?>(null) }
+    var wakingSecondsLeft by remember { mutableIntStateOf(0) }
+    var wakingJob by remember { mutableStateOf<Job?>(null) }
+
+    fun cancelWakeHost(message: String? = null) {
+        wakingJob?.cancel()
+        wakingJob = null
+        wakingHostId = null
+        wakingSecondsLeft = 0
+        if (message != null) {
+            statusBanner = message
+        }
+    }
+
+    fun startWakeHost(host: SavedHostInfo, liveTicket: String) {
+        wakingJob?.cancel()
+        wakingHostId = host.endpointId
+        wakingSecondsLeft = 45
+        statusBanner = "Sending Wake-on-LAN to ${host.name}..."
+        wakingJob = scope.launch {
+            val sendRes = withContext(Dispatchers.IO) {
+                runCatching { wakeSavedHost(host.endpointId) }
+            }
+            if (sendRes.isFailure) {
+                val msg = sendRes.exceptionOrNull()?.message ?: "unknown error"
+                wakingHostId = null
+                wakingSecondsLeft = 0
+                wakingJob = null
+                statusBanner = "Wake-on-LAN failed for ${host.name}: $msg"
+                return@launch
+            }
+            val startMs = System.currentTimeMillis()
+            val deadlineMs = startMs + 45_000L
+            var sentSecondBurst = false
+            while (isActive) {
+                val now = System.currentTimeMillis()
+                val remSecs = ((deadlineMs - now) / 1000L).toInt().coerceAtLeast(0)
+                wakingSecondsLeft = remSecs
+                if (!sentSecondBurst && now - startMs >= 5_000L) {
+                    sentSecondBurst = true
+                    withContext(Dispatchers.IO) {
+                        runCatching { wakeSavedHost(host.endpointId) }
+                    }
+                }
+                val probe = withContext(Dispatchers.IO) {
+                    runCatching { probeHostStatus(liveTicket, 3000u) }.getOrNull()
+                }
+                if (probe != null && probe.online) {
+                    hostProbeResults = hostProbeResults + (host.endpointId to probe)
+                    wakingHostId = null
+                    wakingSecondsLeft = 0
+                    wakingJob = null
+                    statusBanner = "${host.name} is awake — connecting..."
+                    activeSession = liveTicket to host.name
+                    return@launch
+                }
+                if (System.currentTimeMillis() >= deadlineMs) {
+                    break
+                }
+                delay(2_500L)
+            }
+            if (wakingHostId == host.endpointId) {
+                wakingHostId = null
+                wakingSecondsLeft = 0
+                wakingJob = null
+                statusBanner = "${host.name} did not respond within 45s (check BIOS/NIC Wake-on-LAN)"
+            }
+        }
+    }
 
     fun installOrLaunchUpdate(upd: UpdateCheckInfo) {
         val ready = updateInstallState as? UpdateInstallState.ReadyToInstall
@@ -442,9 +518,9 @@ fun ReachAndroidApp(
     editingHost?.let { host ->
         HostSettingsDialog(
             host = host,
-            onSave = { codec, bitrate, pres, audio, liveResize, targetFps, displayScalePct, hdrEnabled ->
+            onSave = { codec, bitrate, pres, audio, liveResize, targetFps, displayScalePct, hdrEnabled, wolMacsCsv ->
                 scope.launch {
-                    withContext(Dispatchers.IO) {
+                    val macRes = withContext(Dispatchers.IO) {
                         updateHostSettings(
                             host.endpointId,
                             codec,
@@ -456,10 +532,14 @@ fun ReachAndroidApp(
                             displayScalePct.toUInt(),
                             hdrEnabled,
                         )
+                        runCatching { setHostWolMacs(host.endpointId, wolMacsCsv) }
                     }
                     editingHost = null
                     refreshStateFromRust()
-                    statusBanner = "Updated settings for ${host.name}"
+                    statusBanner = macRes.fold(
+                        onSuccess = { "Updated settings for ${host.name}" },
+                        onFailure = { "Saved stream settings, but MAC error: ${it.message}" },
+                    )
                 }
             },
             onForget = {
@@ -739,6 +819,10 @@ fun ReachAndroidApp(
                         lanScanning = lanScanning,
                         lanHosts = lanHosts,
                         hostProbeResults = hostProbeResults,
+                        wakingHostId = wakingHostId,
+                        wakingSecondsLeft = wakingSecondsLeft,
+                        onWakeHost = { host, liveTicket -> startWakeHost(host, liveTicket) },
+                        onCancelWake = { cancelWakeHost("Cancelled Wake-on-LAN") },
                         pendingSharedUris = pendingSharedUris,
                         pendingSharedText = pendingSharedText,
                         onDismissShared = onClearShared,
@@ -875,6 +959,10 @@ private fun HostsTab(
     lanScanning: Boolean,
     lanHosts: List<DiscoveredHostInfo>,
     hostProbeResults: Map<String, HostProbeInfo>,
+    wakingHostId: String?,
+    wakingSecondsLeft: Int,
+    onWakeHost: (SavedHostInfo, String) -> Unit,
+    onCancelWake: () -> Unit,
     pendingSharedUris: List<Uri>,
     pendingSharedText: String?,
     onDismissShared: () -> Unit,
@@ -1033,8 +1121,9 @@ private fun HostsTab(
                                 val hzLabel = if (host.targetFps > 0u) "${host.targetFps}Hz" else "Auto Hz"
                                 val dpiLabel = if (host.displayScalePct > 0u) " • ${host.displayScalePct}% DPI" else ""
                                 val hdrLabel = if (host.hdrEnabled) " • HDR10" else ""
+                                val wolLabel = if (host.wolMacs.isNotEmpty()) " • WoL ready" else ""
                                 Text(
-                                    text = "${host.codecPref.uppercase()} • ${host.maxBitrateMbps} Mbps • $hzLabel$dpiLabel$hdrLabel • ${if (host.presentationMode == "smooth") "Smooth" else "Low-Latency"}",
+                                    text = "${host.codecPref.uppercase()} • ${host.maxBitrateMbps} Mbps • $hzLabel$dpiLabel$hdrLabel$wolLabel • ${if (host.presentationMode == "smooth") "Smooth" else "Low-Latency"}",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -1049,6 +1138,42 @@ private fun HostsTab(
                                     )
                                 }
 
+                                val isWakingThis = wakingHostId == host.endpointId
+                                if (isWakingThis) {
+                                    Surface(
+                                        shape = MaterialTheme.shapes.medium,
+                                        color = ext.warningContainer,
+                                        border = BorderStroke(1.dp, ext.warning.copy(alpha = 0.5f)),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        ) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp,
+                                                color = ext.warning,
+                                            )
+                                            Text(
+                                                text = "Waking ${host.name}... (${wakingSecondsLeft}s)",
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = ext.onWarningContainer,
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                            TextButton(
+                                                onClick = onCancelWake,
+                                                modifier = Modifier.heightIn(min = 40.dp),
+                                            ) {
+                                                Text("Cancel")
+                                            }
+                                        }
+                                    }
+                                }
+
                                 Button(
                                     onClick = { onConnect(liveTicket, host.name) },
                                     modifier = Modifier
@@ -1058,6 +1183,19 @@ private fun HostsTab(
                                     Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(6.dp))
                                     Text("Connect")
+                                }
+
+                                if (!isWakingThis && host.wolMacs.isNotEmpty() && lanMatch == null && probe?.online != true) {
+                                    OutlinedButton(
+                                        onClick = { onWakeHost(host, liveTicket) },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp),
+                                    ) {
+                                        Icon(Icons.Rounded.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Wake PC")
+                                    }
                                 }
 
                                 FlowRow(

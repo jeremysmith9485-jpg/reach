@@ -151,6 +151,8 @@ pub struct SavedHost {
     pub paired: bool,
     pub last_connected_unix: u64,
     pub settings: PerHostSettings,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wol_macs: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -257,6 +259,7 @@ impl SavedHostStore {
                 paired: mark_paired,
                 last_connected_unix: 0,
                 settings: PerHostSettings::default(),
+                wol_macs: Vec::new(),
             };
             self.hosts.push(h.clone());
             h
@@ -275,6 +278,20 @@ impl SavedHostStore {
             return Ok(false);
         };
         existing.settings = settings;
+        self.save()?;
+        Ok(true)
+    }
+
+    pub fn update_wol_macs(&mut self, endpoint_id: &str, macs: Vec<String>) -> Result<bool> {
+        let needle = endpoint_id.trim();
+        let normalized = crate::wol::normalize_mac_list(macs);
+        let Some(existing) = self.hosts.iter_mut().find(|h| h.endpoint_id == needle) else {
+            return Ok(false);
+        };
+        if existing.wol_macs == normalized {
+            return Ok(false);
+        }
+        existing.wol_macs = normalized;
         self.save()?;
         Ok(true)
     }
@@ -440,5 +457,44 @@ mod tests {
         )
         .unwrap();
         assert_eq!(legacy.display_scale_pct, 0);
+    }
+
+    #[test]
+    fn saved_host_store_persists_and_preserves_wol_macs() {
+        let path = temp_hosts_path("wol");
+        let _ = std::fs::remove_file(&path);
+
+        let mut store = SavedHostStore::load(&path).unwrap();
+        store
+            .upsert_from_ticket(sample_ticket("wol_host", "DESK-PC"), true)
+            .unwrap();
+        assert!(store.get("wol_host").unwrap().wol_macs.is_empty());
+
+        assert!(store
+            .update_wol_macs(
+                "wol_host",
+                vec![
+                    "aa-bb-cc-dd-ee-ff".into(),
+                    "AA:BB:CC:DD:EE:FF".into(),
+                    "00:00:00:00:00:00".into(),
+                ],
+            )
+            .unwrap());
+        // Updating with identical normalized MACs skips redundant write.
+        assert!(!store
+            .update_wol_macs("wol_host", vec!["aa:bb:cc:dd:ee:ff".into()])
+            .unwrap());
+
+        // Subsequent ticket upsert preserves WoL MACs.
+        store
+            .upsert_from_ticket(sample_ticket("wol_host", "DESK-PC-2"), true)
+            .unwrap();
+        let reloaded = SavedHostStore::load(&path).unwrap();
+        assert_eq!(
+            reloaded.get("wol_host").unwrap().wol_macs,
+            vec!["AA:BB:CC:DD:EE:FF"]
+        );
+
+        let _ = std::fs::remove_file(&path);
     }
 }

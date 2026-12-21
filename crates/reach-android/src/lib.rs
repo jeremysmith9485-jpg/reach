@@ -16,9 +16,11 @@ use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, T
 use reach_net::discovery::LanScanner;
 use reach_net::fec::Reassembler;
 use reach_net::hosts::{CodecPref, PerHostSettings, PresentationMode, SavedHost, SavedHostStore};
+use reach_net::reconnect::{DisconnectKind, ReconnectBackoff};
 use reach_net::relay::RelaySettingsStore;
 use reach_net::ticket::ConnectionTicket;
 use reach_net::trust::{short_id, PairingSession, PairingTicket, TrustedPeerStore};
+use reach_net::wol;
 use reach_proto::control::{
     encode_frame, CaptureTarget, ClientCaps, ClientMsg, Codec, ColorTransfer, DisplayRequest,
     FrameDecoder, HostMsg, MouseButton, MouseMode, MouseModePolicy,
@@ -106,6 +108,7 @@ pub struct SavedHostInfo {
     pub target_fps: u32,
     pub display_scale_pct: u32,
     pub hdr_enabled: bool,
+    pub wol_macs: Vec<String>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -268,6 +271,8 @@ pub struct SessionSnapshot {
     pub mic_enabled: bool,
     pub mic_active: bool,
     pub mic_status: String,
+    pub reconnect_attempt: u32,
+    pub reconnect_remaining_secs: u32,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -334,6 +339,8 @@ impl Default for SessionSnapshot {
             mic_enabled: false,
             mic_active: false,
             mic_status: String::new(),
+            reconnect_attempt: 0,
+            reconnect_remaining_secs: 0,
         }
     }
 }
@@ -415,6 +422,7 @@ struct CoreState {
 struct VideoQueueInner {
     frames: VecDeque<EncodedVideoFrame>,
     last_gen: Option<u32>,
+    stream_gen_offset: u32,
     last_enqueued_frame_id: Option<u32>,
     need_keyframe: bool,
     closed: bool,
@@ -431,11 +439,22 @@ impl VideoFrameQueue {
             inner: Mutex::new(VideoQueueInner {
                 frames: VecDeque::with_capacity(16),
                 last_gen: None,
+                stream_gen_offset: 0,
                 last_enqueued_frame_id: None,
                 need_keyframe: true,
                 closed: false,
             }),
             cv: Condvar::new(),
+        }
+    }
+
+    fn reset_for_reconnect(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.frames.clear();
+            g.last_gen = None;
+            g.last_enqueued_frame_id = None;
+            g.need_keyframe = true;
+            g.stream_gen_offset = g.stream_gen_offset.wrapping_add(1000);
         }
     }
 
@@ -449,13 +468,14 @@ impl VideoFrameQueue {
 
     /// Push a reassembled frame onto the decode queue without ever corrupting the P-frame chain.
     /// Returns `true` when the caller should ask the host for a fresh keyframe.
-    fn push(&self, frame: EncodedVideoFrame) -> bool {
+    fn push(&self, mut frame: EncodedVideoFrame) -> bool {
         let Ok(mut g) = self.inner.lock() else {
             return false;
         };
         if g.closed {
             return false;
         }
+        frame.stream_gen = frame.stream_gen.wrapping_add(g.stream_gen_offset);
         let gen_changed = g.last_gen.is_some_and(|prev| prev != frame.stream_gen);
         g.last_gen = Some(frame.stream_gen);
         if gen_changed {
@@ -687,6 +707,7 @@ fn saved_host_to_info(h: &SavedHost) -> SavedHostInfo {
         target_fps: h.settings.target_fps,
         display_scale_pct: h.settings.display_scale_pct as u32,
         hdr_enabled: h.settings.hdr_enabled,
+        wol_macs: h.wol_macs.clone(),
     }
 }
 
@@ -918,6 +939,50 @@ pub fn remove_saved_host(endpoint_id: String) -> Result<bool, ReachCoreError> {
         }
         let _ = build_core_info(state);
         Ok(removed_saved)
+    })
+}
+
+#[uniffi::export]
+pub fn wake_saved_host(endpoint_id: String) -> Result<u32, ReachCoreError> {
+    let (macs, addrs, host_name) = with_core_state(|state| {
+        let store = SavedHostStore::load(state.data_dir.join("saved_hosts.json"))?;
+        let host = store
+            .get(&endpoint_id)
+            .ok_or_else(|| core_err(format!("saved host {} not found", short_id(&endpoint_id))))?;
+        Ok((
+            host.wol_macs.clone(),
+            host.last_ticket.addrs.clone(),
+            host.name.clone(),
+        ))
+    })?;
+    let sent = wol::send_wol_magic_packets(&macs, &addrs)?;
+    tracing::info!("Sent {sent} Wake-on-LAN magic packet(s) to {host_name}");
+    Ok(sent as u32)
+}
+
+#[uniffi::export]
+pub fn set_host_wol_macs(
+    endpoint_id: String,
+    mac_csv: String,
+) -> Result<SavedHostInfo, ReachCoreError> {
+    with_core_state(|state| {
+        let mut store = SavedHostStore::load(state.data_dir.join("saved_hosts.json"))?;
+        let trimmed = mac_csv.trim();
+        let parsed = wol::parse_mac_csv(trimmed);
+        if !trimmed.is_empty() && parsed.is_empty() {
+            return Err(core_err("Invalid MAC address (use AA:BB:CC:DD:EE:FF)"));
+        }
+        if store.get(&endpoint_id).is_none() {
+            return Err(core_err(format!(
+                "saved host {} not found",
+                short_id(&endpoint_id)
+            )));
+        }
+        let _ = store.update_wol_macs(&endpoint_id, parsed)?;
+        let updated = store
+            .get(&endpoint_id)
+            .ok_or_else(|| core_err("saved host vanished after update"))?;
+        Ok(saved_host_to_info(updated))
     })
 }
 
@@ -1239,6 +1304,8 @@ pub fn start_session(
     let capture_sources = Arc::new(Mutex::new(CaptureSourcesSnapshot::default()));
     let stop = Arc::new(AtomicBool::new(false));
     let last_resize = Arc::new(Mutex::new(Some(init_display)));
+    let target_fps_atomic = Arc::new(AtomicU32::new(settings.target_fps));
+    let display_scale_atomic = Arc::new(AtomicU32::new(settings.display_scale_pct as u32));
     let video_queue = Arc::new(VideoFrameQueue::new());
     let audio_muted = Arc::new(AtomicBool::new(false));
     let conn_slot = Arc::new(Mutex::new(None));
@@ -1269,8 +1336,8 @@ pub fn start_session(
             snapshot: snapshot.clone(),
             capture_sources: capture_sources.clone(),
             live_resize: settings.live_resize,
-            target_fps: Arc::new(AtomicU32::new(settings.target_fps)),
-            display_scale_pct: Arc::new(AtomicU32::new(settings.display_scale_pct as u32)),
+            target_fps: target_fps_atomic.clone(),
+            display_scale_pct: display_scale_atomic.clone(),
             hdr_enabled: settings.hdr_enabled,
             last_resize: last_resize.clone(),
             video_queue: video_queue.clone(),
@@ -1303,6 +1370,9 @@ pub fn start_session(
             settings,
             cursor_forwarding,
             init_display,
+            last_resize,
+            target_fps_atomic,
+            display_scale_atomic,
             snap_bg.clone(),
             cs_bg,
             stop_bg.clone(),
@@ -1333,6 +1403,12 @@ pub fn start_session(
     Ok(initial_snap)
 }
 
+struct AndroidAttemptOutcome {
+    kind: DisconnectKind,
+    connected_this_attempt: bool,
+    reason: String,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_android_session(
     data_dir: PathBuf,
@@ -1343,6 +1419,9 @@ async fn run_android_session(
     settings: PerHostSettings,
     cursor_forwarding: bool,
     init_display: DisplayRequest,
+    last_resize: Arc<Mutex<Option<DisplayRequest>>>,
+    target_fps_atomic: Arc<AtomicU32>,
+    display_scale_atomic: Arc<AtomicU32>,
     snapshot: Arc<Mutex<SessionSnapshot>>,
     capture_sources: Arc<Mutex<CaptureSourcesSnapshot>>,
     stop: Arc<AtomicBool>,
@@ -1362,7 +1441,170 @@ async fn run_android_session(
     cursor_updates: Arc<Mutex<VecDeque<CursorUpdateEvent>>>,
     conn_slot: Arc<Mutex<Option<iroh::endpoint::Connection>>>,
 ) -> anyhow::Result<()> {
-    let ep = Endpoint::builder(presets::N0)
+    let mut backoff = ReconnectBackoff::default();
+    let mut had_connected = false;
+    let mut last_err: Option<String> = None;
+
+    while !stop.load(Ordering::Relaxed) {
+        let is_reconnect = had_connected;
+        let connect_timeout = if is_reconnect {
+            backoff
+                .remaining_at(Instant::now())
+                .clamp(Duration::from_secs(2), Duration::from_secs(12))
+        } else {
+            Duration::from_secs(12)
+        };
+        let current_display = last_resize
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .unwrap_or(init_display);
+        let eff_fps = target_fps_atomic.load(Ordering::Relaxed);
+        let eff_scale_pct =
+            PerHostSettings::normalize_display_scale_pct(display_scale_atomic.load(Ordering::Relaxed) as u16);
+        let display_req = DisplayRequest {
+            width: current_display.width,
+            height: current_display.height,
+            scale_permille: if eff_scale_pct > 0 {
+                eff_scale_pct * 10
+            } else {
+                current_display.scale_permille
+            },
+            refresh_mhz: if eff_fps > 0 {
+                (eff_fps * 1000).clamp(30_000, 144_000)
+            } else {
+                current_display.refresh_mhz
+            },
+        };
+
+        let outcome = run_android_session_attempt(
+            &data_dir,
+            secret_key.clone(),
+            relay_mode.clone(),
+            &ticket,
+            &codecs,
+            &settings,
+            cursor_forwarding,
+            display_req,
+            connect_timeout,
+            is_reconnect,
+            &snapshot,
+            &capture_sources,
+            &stop,
+            &ctrl_tx,
+            ctrl_rx,
+            mic_rx,
+            file_rx,
+            clip_rx,
+            &file_mgr,
+            &video_queue,
+            &audio_muted,
+            &rumble_queue,
+            &cursor_updates,
+            &conn_slot,
+        )
+        .await;
+
+        if let Ok(mut g) = conn_slot.lock() {
+            *g = None;
+        }
+        if outcome.connected_this_attempt {
+            had_connected = true;
+            backoff.reset();
+        }
+        if stop.load(Ordering::Relaxed) || outcome.kind == DisconnectKind::Terminal {
+            if !outcome.reason.is_empty() && !stop.load(Ordering::Relaxed) {
+                last_err = Some(outcome.reason);
+            }
+            break;
+        }
+        if !had_connected {
+            last_err = Some(outcome.reason);
+            break;
+        }
+
+        let Some(step) = backoff.next_step(Instant::now()) else {
+            if let Ok(mut g) = snapshot.lock() {
+                g.state = "closed".into();
+                g.reconnect_attempt = 0;
+                g.reconnect_remaining_secs = 0;
+                g.status_message = format!("Reconnect timed out after 30s ({})", outcome.reason);
+            }
+            break;
+        };
+
+        tracing::info!(
+            "Android unexpected drop ({}); reconnecting attempt #{} in {:?} ({}s left)",
+            outcome.reason,
+            step.attempt,
+            step.delay,
+            step.remaining_secs
+        );
+        video_queue.reset_for_reconnect();
+        if let Ok(mut g) = snapshot.lock() {
+            g.state = "reconnecting".into();
+            g.reconnect_attempt = step.attempt;
+            g.reconnect_remaining_secs = step.remaining_secs as u32;
+            g.status_message = outcome.reason.clone();
+        }
+
+        let sleep_start = Instant::now();
+        let mut last_shown_rem = step.remaining_secs;
+        while sleep_start.elapsed() < step.delay && !stop.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let rem_now = backoff.remaining_at(Instant::now()).as_secs().max(1);
+            if rem_now != last_shown_rem {
+                last_shown_rem = rem_now;
+                if let Ok(mut g) = snapshot.lock() {
+                    if g.state == "reconnecting" {
+                        g.reconnect_remaining_secs = rem_now as u32;
+                    }
+                }
+            }
+        }
+    }
+
+    video_queue.close();
+    if let Some(err) = last_err {
+        Err(anyhow::anyhow!("{err}"))
+    } else {
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_android_session_attempt(
+    data_dir: &Path,
+    secret_key: SecretKey,
+    relay_mode: RelayMode,
+    ticket: &ConnectionTicket,
+    codecs: &[Codec],
+    settings: &PerHostSettings,
+    cursor_forwarding: bool,
+    init_display: DisplayRequest,
+    connect_timeout: Duration,
+    is_reconnect: bool,
+    snapshot: &Arc<Mutex<SessionSnapshot>>,
+    capture_sources: &Arc<Mutex<CaptureSourcesSnapshot>>,
+    user_stop: &Arc<AtomicBool>,
+    ctrl_tx: &tokio::sync::mpsc::UnboundedSender<ClientMsg>,
+    ctrl_rx: &mut tokio::sync::mpsc::UnboundedReceiver<ClientMsg>,
+    mic_rx: &mut tokio::sync::mpsc::UnboundedReceiver<bool>,
+    file_rx: &mut tokio::sync::mpsc::UnboundedReceiver<(PathBuf, reach_files::FileTransferPurpose)>,
+    clip_rx: &mut tokio::sync::mpsc::UnboundedReceiver<(
+        [u8; 32],
+        Option<[u8; 32]>,
+        reach_files::ClipboardPayload,
+    )>,
+    file_mgr: &Arc<reach_files::FileTransferManager>,
+    video_queue: &Arc<VideoFrameQueue>,
+    audio_muted: &Arc<AtomicBool>,
+    rumble_queue: &Arc<Mutex<VecDeque<GamepadRumbleEvent>>>,
+    cursor_updates: &Arc<Mutex<VecDeque<CursorUpdateEvent>>>,
+    conn_slot: &Arc<Mutex<Option<iroh::endpoint::Connection>>>,
+) -> AndroidAttemptOutcome {
+    let attempt_stop = Arc::new(AtomicBool::new(false));
+    let ep = match Endpoint::builder(presets::N0)
         .relay_mode(relay_mode)
         .secret_key(secret_key)
         .alpns(vec![reach_proto::ALPN.to_vec()])
@@ -1374,27 +1616,88 @@ async fn run_android_session(
                 .build(),
         )
         .bind()
-        .await?;
+        .await
+    {
+        Ok(e) => e,
+        Err(e) => {
+            return AndroidAttemptOutcome {
+                kind: DisconnectKind::UnexpectedDrop,
+                connected_this_attempt: false,
+                reason: format!("bind endpoint: {e:#}"),
+            };
+        }
+    };
     let _ = tokio::time::timeout(Duration::from_secs(3), ep.online()).await;
 
-    let target = endpoint_addr_from_ticket(&ticket)?;
-    let conn = tokio::time::timeout(Duration::from_secs(12), ep.connect(target, reach_proto::ALPN))
-        .await??;
+    let target = match endpoint_addr_from_ticket(ticket) {
+        Ok(t) => t,
+        Err(e) => {
+            ep.close().await;
+            return AndroidAttemptOutcome {
+                kind: DisconnectKind::Terminal,
+                connected_this_attempt: false,
+                reason: format!("{e:#}"),
+            };
+        }
+    };
+    let conn = match tokio::time::timeout(connect_timeout, ep.connect(target, reach_proto::ALPN))
+        .await
+    {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => {
+            ep.close().await;
+            return AndroidAttemptOutcome {
+                kind: DisconnectKind::UnexpectedDrop,
+                connected_this_attempt: false,
+                reason: format!("connect failed: {e}"),
+            };
+        }
+        Err(_) => {
+            ep.close().await;
+            return AndroidAttemptOutcome {
+                kind: DisconnectKind::UnexpectedDrop,
+                connected_this_attempt: false,
+                reason: "connect timed out".into(),
+            };
+        }
+    };
+    if user_stop.load(Ordering::Relaxed) {
+        conn.close(0u32.into(), b"user-cancel");
+        ep.close().await;
+        return AndroidAttemptOutcome {
+            kind: DisconnectKind::Terminal,
+            connected_this_attempt: false,
+            reason: String::new(),
+        };
+    }
+
     if let Ok(mut g) = conn_slot.lock() {
         *g = Some(conn.clone());
     }
     file_mgr.set_allow_incoming(settings.allow_files);
     file_mgr.clipboard().set_enabled(settings.allow_clipboard);
-    let file_accept_task = file_mgr.spawn_accept_loop(conn.clone(), stop.clone());
-    let (mut send_stream, mut recv_stream) = conn.open_bi().await?;
+    let file_accept_task = file_mgr.spawn_accept_loop(conn.clone(), attempt_stop.clone());
+    let (mut send_stream, mut recv_stream) = match conn.open_bi().await {
+        Ok(s) => s,
+        Err(e) => {
+            attempt_stop.store(true, Ordering::Relaxed);
+            file_accept_task.abort();
+            ep.close().await;
+            return AndroidAttemptOutcome {
+                kind: DisconnectKind::UnexpectedDrop,
+                connected_this_attempt: false,
+                reason: format!("open_bi control: {e}"),
+            };
+        }
+    };
 
     let mut current_codec = codecs.first().copied().unwrap_or(Codec::H264);
     let mut wire = Vec::new();
-    encode_frame(
+    let enc_res = encode_frame(
         &ClientMsg::Hello {
             version: PROTOCOL_VERSION,
             caps: ClientCaps {
-                codecs,
+                codecs: codecs.to_vec(),
                 max_width: 7680,
                 max_height: 4320,
                 cursor_forwarding,
@@ -1403,23 +1706,46 @@ async fn run_android_session(
             display: init_display,
         },
         &mut wire,
-    )?;
-    encode_frame(
-        &ClientMsg::SetStreamPrefs {
-            max_bitrate_mbps: settings.max_bitrate_mbps,
-            live_resize: settings.live_resize,
-        },
-        &mut wire,
-    )?;
-    encode_frame(
-        &ClientMsg::SetVideoColorPrefs {
-            target_refresh_mhz: init_display.refresh_mhz,
-            hdr_p010_supported: true,
-            hdr_enabled: settings.hdr_enabled,
-        },
-        &mut wire,
-    )?;
-    send_stream.write_all(&wire).await?;
+    )
+    .and_then(|_| {
+        encode_frame(
+            &ClientMsg::SetStreamPrefs {
+                max_bitrate_mbps: settings.max_bitrate_mbps,
+                live_resize: settings.live_resize,
+            },
+            &mut wire,
+        )
+    })
+    .and_then(|_| {
+        encode_frame(
+            &ClientMsg::SetVideoColorPrefs {
+                target_refresh_mhz: init_display.refresh_mhz,
+                hdr_p010_supported: true,
+                hdr_enabled: settings.hdr_enabled,
+            },
+            &mut wire,
+        )
+    });
+    if let Err(e) = enc_res {
+        attempt_stop.store(true, Ordering::Relaxed);
+        file_accept_task.abort();
+        ep.close().await;
+        return AndroidAttemptOutcome {
+            kind: DisconnectKind::Terminal,
+            connected_this_attempt: false,
+            reason: format!("encode hello: {e:#}"),
+        };
+    }
+    if let Err(e) = send_stream.write_all(&wire).await {
+        attempt_stop.store(true, Ordering::Relaxed);
+        file_accept_task.abort();
+        ep.close().await;
+        return AndroidAttemptOutcome {
+            kind: DisconnectKind::UnexpectedDrop,
+            connected_this_attempt: false,
+            reason: format!("send hello: {e}"),
+        };
+    }
 
     let epoch = Instant::now();
     let mut rtt_us: u64 = 0;
@@ -1432,16 +1758,27 @@ async fn run_android_session(
     let mut current_height = 0u32;
     let mut current_hdr_10bit = false;
     let mut stream_started = false;
+    let mut session_established = false;
     let mut saw_prestart_video = false;
     let mut last_kf_request = Instant::now() - Duration::from_secs(5);
-    let mut audio_out = aaudio::AAudioOutput::new(settings.audio_enabled, audio_muted);
+    let mut audio_out = aaudio::AAudioOutput::new(settings.audio_enabled, audio_muted.clone());
     let mut mic_in: Option<aaudio::AAudioMicInput> = None;
+    let mut outcome_kind = DisconnectKind::UnexpectedDrop;
+    let mut outcome_reason = "Connection lost".to_string();
 
     let mut ping_tick = tokio::time::interval(Duration::from_secs(1));
     let mut stats_tick = tokio::time::interval(Duration::from_secs(1));
+    let mut stop_poll = tokio::time::interval(Duration::from_millis(100));
 
-    while !stop.load(Ordering::Relaxed) {
+    while !attempt_stop.load(Ordering::Relaxed) && !user_stop.load(Ordering::Relaxed) {
         tokio::select! {
+            _ = stop_poll.tick() => {
+                if user_stop.load(Ordering::Relaxed) {
+                    outcome_kind = DisconnectKind::Terminal;
+                    outcome_reason.clear();
+                    break;
+                }
+            }
             _ = ping_tick.tick() => {
                 let _ = ctrl_tx.send(ClientMsg::Ping {
                     client_ts_us: epoch.elapsed().as_micros() as u64,
@@ -1504,6 +1841,7 @@ async fn run_android_session(
                     wire.clear();
                     if encode_frame(&m, &mut wire).is_ok() {
                         if send_stream.write_all(&wire).await.is_err() {
+                            outcome_reason = "Control stream write failed".into();
                             break;
                         }
                     }
@@ -1512,7 +1850,7 @@ async fn run_android_session(
             Some(enable_mic) = mic_rx.recv() => {
                 if enable_mic {
                     if mic_in.is_none() {
-                        match aaudio::AAudioMicInput::start(conn.clone(), epoch, stop.clone()) {
+                        match aaudio::AAudioMicInput::start(conn.clone(), epoch, attempt_stop.clone()) {
                             Ok(started) => {
                                 let lbl = started.mode_label.clone();
                                 mic_in = Some(started);
@@ -1552,7 +1890,7 @@ async fn run_android_session(
                 }
             }
             Some((path, purpose)) = file_rx.recv() => {
-                let mgr_f = Arc::clone(&file_mgr);
+                let mgr_f = Arc::clone(file_mgr);
                 let conn_f = conn.clone();
                 tokio::spawn(async move {
                     if let Err(e) = mgr_f.send_file_with_purpose(&conn_f, path, purpose).await {
@@ -1561,7 +1899,7 @@ async fn run_android_session(
                 });
             }
             Some((canon_h, sec_h, payload)) = clip_rx.recv() => {
-                let mgr_c = Arc::clone(&file_mgr);
+                let mgr_c = Arc::clone(file_mgr);
                 let conn_c = conn.clone();
                 tokio::spawn(async move {
                     if let Err(e) = mgr_c.clipboard().send_payload(&conn_c, canon_h, sec_h, payload).await {
@@ -1576,17 +1914,32 @@ async fn run_android_session(
                         while let Ok(Some(msg)) = dec_ctrl.next::<HostMsg>() {
                             match msg {
                                 HostMsg::Welcome { host_name, .. } => {
+                                    session_established = true;
                                     if let Ok(mut saved) = SavedHostStore::load(data_dir.join("saved_hosts.json")) {
                                         let _ = saved.upsert_from_ticket(ticket.clone(), true);
                                         saved.mark_connected(&ticket.endpoint_id);
                                     }
                                     if let Ok(mut g) = snapshot.lock() {
                                         g.state = "streaming".into();
+                                        g.reconnect_attempt = 0;
+                                        g.reconnect_remaining_secs = 0;
                                         g.host_name = host_name;
-                                        g.status_message = "Connected (dynamic resize active)".into();
+                                        g.status_message = if is_reconnect {
+                                            "Reconnected (dynamic resize active)".into()
+                                        } else {
+                                            "Connected (dynamic resize active)".into()
+                                        };
+                                    }
+                                }
+                                HostMsg::HostNetworkInfo { wol_macs } => {
+                                    if !wol_macs.is_empty() {
+                                        if let Ok(mut saved) = SavedHostStore::load(data_dir.join("saved_hosts.json")) {
+                                            let _ = saved.update_wol_macs(&ticket.endpoint_id, wol_macs);
+                                        }
                                     }
                                 }
                                 HostMsg::StreamStart { codec, width, height, refresh_mhz, .. } => {
+                                    session_established = true;
                                     current_codec = codec;
                                     current_width = width;
                                     current_height = height;
@@ -1604,6 +1957,8 @@ async fn run_android_session(
                                     };
                                     if let Ok(mut g) = snapshot.lock() {
                                         g.state = "streaming".into();
+                                        g.reconnect_attempt = 0;
+                                        g.reconnect_remaining_secs = 0;
                                         g.stream_codec = c_label.into();
                                         g.stream_width = width;
                                         g.stream_height = height;
@@ -1703,23 +2058,35 @@ async fn run_android_session(
                                         g.state = "auth_required".into();
                                         g.host_name = host_name;
                                         g.pairing_open = pairing_open;
-                                        g.status_message = message;
+                                        g.status_message = message.clone();
                                     }
-                                    stop.store(true, Ordering::Relaxed);
+                                    outcome_kind = DisconnectKind::Terminal;
+                                    outcome_reason = message;
+                                    user_stop.store(true, Ordering::Relaxed);
+                                    attempt_stop.store(true, Ordering::Relaxed);
+                                    break;
                                 }
                                 HostMsg::TakenOver => {
                                     if let Ok(mut g) = snapshot.lock() {
                                         g.state = "taken_over".into();
                                         g.status_message = "Session taken over by another device".into();
                                     }
-                                    stop.store(true, Ordering::Relaxed);
+                                    outcome_kind = DisconnectKind::Terminal;
+                                    outcome_reason = "Session taken over by another device".into();
+                                    user_stop.store(true, Ordering::Relaxed);
+                                    attempt_stop.store(true, Ordering::Relaxed);
+                                    break;
                                 }
                                 HostMsg::Error { message } => {
                                     if let Ok(mut g) = snapshot.lock() {
                                         g.state = "error".into();
-                                        g.status_message = message;
+                                        g.status_message = message.clone();
                                     }
-                                    stop.store(true, Ordering::Relaxed);
+                                    outcome_kind = DisconnectKind::Terminal;
+                                    outcome_reason = message;
+                                    user_stop.store(true, Ordering::Relaxed);
+                                    attempt_stop.store(true, Ordering::Relaxed);
+                                    break;
                                 }
                                 HostMsg::GamepadRumble {
                                     pad_id,
@@ -1801,13 +2168,12 @@ async fn run_android_session(
                             }
                         }
                     }
-                    _ => {
-                        if let Ok(mut g) = snapshot.lock() {
-                            if g.state == "streaming" || g.state == "connecting" {
-                                g.state = "closed".into();
-                                g.status_message = "Host closed the session".into();
-                            }
-                        }
+                    Ok(None) => {
+                        outcome_reason = "Control stream closed".into();
+                        break;
+                    }
+                    Err(e) => {
+                        outcome_reason = format!("Control stream lost: {e}");
                         break;
                     }
                 }
@@ -1880,14 +2246,7 @@ async fn run_android_session(
                         }
                     }
                     Err(e) => {
-                        if !stop.load(Ordering::Relaxed) {
-                            if let Ok(mut g) = snapshot.lock() {
-                                if g.state != "auth_required" && g.state != "taken_over" {
-                                    g.state = "closed".into();
-                                    g.status_message = format!("Disconnected: {e}");
-                                }
-                            }
-                        }
+                        outcome_reason = format!("Connection dropped: {e}");
                         break;
                     }
                 }
@@ -1895,15 +2254,20 @@ async fn run_android_session(
         }
     }
 
-    if let Ok(mut g) = conn_slot.lock() {
-        *g = None;
-    }
+    attempt_stop.store(true, Ordering::Relaxed);
     file_accept_task.abort();
-    video_queue.close();
     drop(mic_in);
     drop(audio_out);
     ep.close().await;
-    Ok(())
+
+    if user_stop.load(Ordering::Relaxed) {
+        outcome_kind = DisconnectKind::Terminal;
+    }
+    AndroidAttemptOutcome {
+        kind: outcome_kind,
+        connected_this_attempt: session_established,
+        reason: outcome_reason,
+    }
 }
 
 #[uniffi::export]
@@ -3051,6 +3415,20 @@ mod tests {
         assert_eq!(stable.target_fps, 30);
         assert_eq!(stable.display_scale_pct, 0);
 
+        let with_macs =
+            set_host_wol_macs(saved.endpoint_id.clone(), "aa-bb-cc-dd-ee-ff, 02:22:33:44:55:66".into())
+                .unwrap();
+        assert_eq!(
+            with_macs.wol_macs,
+            vec![
+                "AA:BB:CC:DD:EE:FF".to_string(),
+                "02:22:33:44:55:66".to_string()
+            ]
+        );
+        assert!(set_host_wol_macs(saved.endpoint_id.clone(), "not-a-mac".into()).is_err());
+        let cleared = set_host_wol_macs(saved.endpoint_id.clone(), "".into()).unwrap();
+        assert!(cleared.wol_macs.is_empty());
+
         assert!(remove_saved_host(saved.endpoint_id).unwrap());
         assert!(list_saved_hosts().is_empty());
 
@@ -3140,5 +3518,40 @@ mod tests {
         }
         assert!(q.push(mk(26, false)));
         assert!(q.poll(5).is_none());
+    }
+
+    #[test]
+    fn video_frame_queue_reset_for_reconnect_keeps_open_and_bumps_gen() {
+        let mk = |stream_gen: u32, frame_id: u32, is_keyframe: bool| EncodedVideoFrame {
+            codec: "hevc".into(),
+            width: 1280,
+            height: 720,
+            stream_gen,
+            frame_id,
+            capture_ts_us: frame_id as u64 * 16_666,
+            is_keyframe,
+            is_hdr_10bit: false,
+            data: vec![1, 2, 3],
+        };
+
+        let q = VideoFrameQueue::new();
+        assert!(!q.push(mk(1, 0, true)));
+        let before = q.poll(5).unwrap();
+        assert_eq!(before.stream_gen, 1);
+
+        q.reset_for_reconnect();
+        // P-frame after reconnect must be rejected until a fresh keyframe arrives.
+        assert!(q.push(mk(1, 1, false)));
+        assert!(q.poll(5).is_none());
+
+        // Fresh IDR arrives with stream_gen bumped so MediaCodec cleanly reconfigures.
+        assert!(!q.push(mk(1, 0, true)));
+        assert!(!q.push(mk(1, 1, false)));
+        let after_idr = q.poll(5).unwrap();
+        let after_p = q.poll(5).unwrap();
+        assert_eq!(after_idr.stream_gen, 1001);
+        assert_eq!(after_idr.frame_id, 0);
+        assert_eq!(after_p.stream_gen, 1001);
+        assert_eq!(after_p.frame_id, 1);
     }
 }

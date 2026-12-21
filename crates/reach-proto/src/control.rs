@@ -258,6 +258,8 @@ pub enum HostMsg {
         windows: Vec<HostWindowInfo>,
         active: CaptureTarget,
     },
+    /// Host's LAN hardware MAC address(es) for Wake-on-LAN (e.g. `["AA:BB:CC:DD:EE:FF"]`).
+    HostNetworkInfo { wol_macs: Vec<String> },
 }
 
 #[derive(Debug)]
@@ -631,5 +633,14 @@ mod tests {
         let mut hdec = FrameDecoder::new();
         hdec.push(&wire);
         assert_eq!(hdec.next::<HostMsg>().unwrap(), Some(hmsg));
+
+        let net_msg = HostMsg::HostNetworkInfo {
+            wol_macs: vec!["AA:BB:CC:DD:EE:FF".into()],
+        };
+        wire.clear();
+        encode_frame(&net_msg, &mut wire).unwrap();
+        let mut ndec = FrameDecoder::new();
+        ndec.push(&wire);
+        assert_eq!(ndec.next::<HostMsg>().unwrap(), Some(net_msg));
     }
 }

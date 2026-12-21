@@ -1,4 +1,8 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use reach_net::discovery::LanScanner;
@@ -23,6 +27,18 @@ enum Tab {
     Settings,
 }
 
+struct WakingHostState {
+    endpoint_id: String,
+    host_name: String,
+    ticket: ConnectionTicket,
+    settings: PerHostSettings,
+    started_at: Instant,
+    cancel: Arc<AtomicBool>,
+    status: Arc<Mutex<String>>,
+    ready_to_connect: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
+}
+
 pub struct ReachApp {
     shared: SharedHandle,
     scanner: LanScanner,
@@ -33,6 +49,8 @@ pub struct ReachApp {
     exported_path: Option<PathBuf>,
     show_logs: bool,
     expanded_host_settings: Option<String>,
+    wol_mac_drafts: HashMap<String, String>,
+    waking_host: Option<WakingHostState>,
     update_checked_on_start: bool,
     update_banner_dismissed: bool,
     theme_mode: ThemeMode,
@@ -133,6 +151,8 @@ impl ReachApp {
             exported_path: None,
             show_logs: false,
             expanded_host_settings: None,
+            wol_mac_drafts: HashMap::new(),
+            waking_host: None,
             update_checked_on_start: false,
             update_banner_dismissed: false,
             theme_mode,
@@ -437,8 +457,126 @@ impl ReachApp {
         }
     }
 
+    fn start_wake_host(
+        &mut self,
+        saved: &reach_net::hosts::SavedHost,
+        ticket: ConnectionTicket,
+        ctx: &egui::Context,
+    ) {
+        if let Some(prev) = self.waking_host.take() {
+            prev.cancel.store(true, Ordering::Relaxed);
+        }
+        let macs = saved.wol_macs.clone();
+        if macs.is_empty() {
+            self.clipboard_note = Some(format!(
+                "No Wake-on-LAN MAC address saved for {}. Connect once or enter it in Settings.",
+                saved.name
+            ));
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let status = Arc::new(Mutex::new(format!("Sending Wake-on-LAN to {}...", saved.name)));
+        let ready_to_connect = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+
+        let cancel_bg = cancel.clone();
+        let status_bg = status.clone();
+        let ready_bg = ready_to_connect.clone();
+        let finished_bg = finished.clone();
+        let shared_bg = self.shared.clone();
+        let ctx_bg = ctx.clone();
+        let ticket_bg = ticket.clone();
+        let host_id = saved.endpoint_id.clone();
+        let host_name = saved.name.clone();
+
+        self.clipboard_note = Some(format!("Sending Wake-on-LAN magic packet to {}...", saved.name));
+        self.waking_host = Some(WakingHostState {
+            endpoint_id: saved.endpoint_id.clone(),
+            host_name: saved.name.clone(),
+            ticket,
+            settings: saved.settings.clone(),
+            started_at: Instant::now(),
+            cancel,
+            status,
+            ready_to_connect,
+            finished,
+        });
+
+        std::thread::Builder::new()
+            .name("reach-wol-wake".into())
+            .spawn(move || {
+                if let Err(e) = reach_net::wol::send_wol_magic_packets(&macs, &ticket_bg.addrs) {
+                    if let Ok(mut s) = status_bg.lock() {
+                        *s = format!("Wake-on-LAN failed for {host_name}: {e:#}");
+                    }
+                    finished_bg.store(true, Ordering::Relaxed);
+                    ctx_bg.request_repaint();
+                    return;
+                }
+                let Ok(rt) = tokio::runtime::Runtime::new() else {
+                    if let Ok(mut s) = status_bg.lock() {
+                        *s = format!("Wake-on-LAN runtime error for {host_name}");
+                    }
+                    finished_bg.store(true, Ordering::Relaxed);
+                    ctx_bg.request_repaint();
+                    return;
+                };
+                rt.block_on(async move {
+                    let start = Instant::now();
+                    let total_window = Duration::from_secs(45);
+                    let mut sent_second = false;
+                    while start.elapsed() < total_window && !cancel_bg.load(Ordering::Relaxed) {
+                        if !sent_second && start.elapsed() >= Duration::from_secs(5) {
+                            sent_second = true;
+                            let _ = reach_net::wol::send_wol_magic_packets(&macs, &ticket_bg.addrs);
+                        }
+                        let res = crate::pairing::probe_host_status(ticket_bg.clone()).await;
+                        if cancel_bg.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        if res.online {
+                            if let Ok(mut g) = shared_bg.lock() {
+                                g.host_online_status.insert(
+                                    host_id.clone(),
+                                    HostOnlineState::OnlineRemote {
+                                        busy: res.busy_with_peer,
+                                    },
+                                );
+                            }
+                            if let Ok(mut s) = status_bg.lock() {
+                                *s = format!("{host_name} is awake — connecting...");
+                            }
+                            ready_bg.store(true, Ordering::Relaxed);
+                            finished_bg.store(true, Ordering::Relaxed);
+                            ctx_bg.request_repaint();
+                            return;
+                        }
+                        for _ in 0..12 {
+                            if cancel_bg.load(Ordering::Relaxed) || start.elapsed() >= total_window {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        }
+                    }
+                    if !cancel_bg.load(Ordering::Relaxed) {
+                        if let Ok(mut s) = status_bg.lock() {
+                            *s = format!(
+                                "{host_name} did not respond within 45s — verify Wake-on-LAN in BIOS/NIC"
+                            );
+                        }
+                        finished_bg.store(true, Ordering::Relaxed);
+                        ctx_bg.request_repaint();
+                    }
+                });
+            })
+            .ok();
+    }
+
     fn request_quit(&mut self, ctx: &egui::Context) {
         self.quitting = true;
+        if let Some(w) = self.waking_host.take() {
+            w.cancel.store(true, Ordering::Relaxed);
+        }
         self.stop_hosting();
         self.tray = None;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -551,6 +689,33 @@ impl eframe::App for ReachApp {
         if self.auto_host_pending {
             self.auto_host_pending = false;
             self.start_hosting(&ctx);
+        }
+
+        if let Some(w) = &self.waking_host {
+            let lan_awake_ticket = self
+                .scanner
+                .discovered_hosts()
+                .into_iter()
+                .find(|lh| lh.ticket.endpoint_id == w.endpoint_id)
+                .map(|lh| lh.ticket);
+            if let Some(lan_ticket) = lan_awake_ticket {
+                w.cancel.store(true, Ordering::Relaxed);
+                let finished = self.waking_host.take().unwrap();
+                self.clipboard_note = Some(format!("{} is awake (LAN) — connecting...", finished.host_name));
+                self.connect_with_ticket(lan_ticket, Some(finished.settings), false, &ctx);
+            } else if w.ready_to_connect.load(Ordering::Relaxed) {
+                let finished = self.waking_host.take().unwrap();
+                self.clipboard_note = Some(format!("{} is awake — connecting...", finished.host_name));
+                self.connect_with_ticket(finished.ticket, Some(finished.settings), false, &ctx);
+            } else if w.finished.load(Ordering::Relaxed) {
+                let finished = self.waking_host.take().unwrap();
+                let final_msg = finished.status.lock().ok().map(|s| s.clone());
+                if let Some(msg) = final_msg {
+                    if !msg.is_empty() {
+                        self.clipboard_note = Some(msg);
+                    }
+                }
+            }
         }
 
         let snap = self.shared.lock().unwrap().clone();
@@ -2465,6 +2630,41 @@ impl ReachApp {
                                     );
                                 }
 
+                                let is_online = matches!(
+                                    online,
+                                    HostOnlineState::OnlineLan { .. }
+                                        | HostOnlineState::OnlineRemote { .. }
+                                );
+                                let is_waking_this = self
+                                    .waking_host
+                                    .as_ref()
+                                    .is_some_and(|w| w.endpoint_id == saved.endpoint_id);
+                                if is_waking_this {
+                                    if let Some(w) = &self.waking_host {
+                                        let rem = 45u64.saturating_sub(w.started_at.elapsed().as_secs());
+                                        ui.spinner();
+                                        ui.colored_label(
+                                            p.warning_fg,
+                                            format!("Waking... ({rem}s)"),
+                                        );
+                                        if ui.button("Cancel").clicked() {
+                                            w.cancel.store(true, Ordering::Relaxed);
+                                            self.waking_host = None;
+                                            self.clipboard_note =
+                                                Some(format!("Cancelled Wake-on-LAN for {}", saved.name));
+                                        }
+                                    }
+                                } else if !is_online && !saved.wol_macs.is_empty() {
+                                    let wake_enabled =
+                                        !snap.streaming_client && self.waking_host.is_none();
+                                    if ui
+                                        .add_enabled(wake_enabled, egui::Button::new("Wake PC"))
+                                        .clicked()
+                                    {
+                                        self.start_wake_host(saved, ticket.clone(), ctx);
+                                    }
+                                }
+
                                 let is_open =
                                     self.expanded_host_settings.as_deref() == Some(&saved.endpoint_id);
                                 if ui
@@ -2614,6 +2814,51 @@ impl ReachApp {
                                         &mut edited.allow_clipboard,
                                         "Allow clipboard sync (text & image)",
                                     );
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label("Wake-on-LAN MAC(s):");
+                                        let draft = self
+                                            .wol_mac_drafts
+                                            .entry(saved.endpoint_id.clone())
+                                            .or_insert_with(|| saved.wol_macs.join(", "));
+                                        ui.add(
+                                            egui::TextEdit::singleline(draft)
+                                                .hint_text("Auto-detected on connect (AA:BB:CC:DD:EE:FF)")
+                                                .desired_width(240.0),
+                                        );
+                                        if ui.button("Save MAC").clicked() {
+                                            let trimmed = draft.trim().to_string();
+                                            let parsed = reach_net::wol::parse_mac_csv(&trimmed);
+                                            if !trimmed.is_empty() && parsed.is_empty() {
+                                                self.clipboard_note = Some(
+                                                    "Invalid MAC address — use AA:BB:CC:DD:EE:FF".into(),
+                                                );
+                                            } else if let Ok(mut store) = SavedHostStore::load(
+                                                crate::identity::saved_hosts_path(),
+                                            ) {
+                                                let _ = store.update_wol_macs(
+                                                    &saved.endpoint_id,
+                                                    parsed.clone(),
+                                                );
+                                                *draft = parsed.join(", ");
+                                                if let Ok(mut g) = self.shared.lock() {
+                                                    g.saved_hosts = store.hosts().to_vec();
+                                                }
+                                                self.clipboard_note = Some(if parsed.is_empty() {
+                                                    format!(
+                                                        "Cleared Wake-on-LAN MACs for {}",
+                                                        saved.name
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "Saved {} Wake-on-LAN MAC(s) for {}",
+                                                        parsed.len(),
+                                                        saved.name
+                                                    )
+                                                });
+                                            }
+                                        }
+                                    });
                                 });
                                 if edited != prev {
                                     if let Ok(mut store) =

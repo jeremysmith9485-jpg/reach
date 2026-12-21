@@ -1427,9 +1427,80 @@ fun SessionScreen(
                 }
             }
 
-            val showConnectingCard = snap == null ||
-                snap.state != "streaming" ||
-                !hasRenderedVideo
+            val isReconnecting = snap?.state == "reconnecting"
+            val showConnectingCard = !isReconnecting && (
+                snap == null ||
+                    snap.state != "streaming" ||
+                    !hasRenderedVideo
+                )
+
+            if (isReconnecting && snap != null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.48f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = ext.glassSurface),
+                        border = BorderStroke(1.dp, ext.warning.copy(alpha = 0.7f)),
+                        shape = MaterialTheme.shapes.large,
+                        modifier = Modifier
+                            .padding(24.dp)
+                            .widthIn(max = 440.dp)
+                            .fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(20.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(22.dp),
+                                    strokeWidth = 2.5.dp,
+                                    color = ext.warning,
+                                )
+                                Column {
+                                    Text(
+                                        text = "Reconnecting to $hostName",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = ext.onGlass,
+                                    )
+                                    Text(
+                                        text = "Attempt #${snap.reconnectAttempt} · ${snap.reconnectRemainingSecs}s remaining",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = ext.warning,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                }
+                            }
+                            if (snap.statusMessage.isNotBlank()) {
+                                Text(
+                                    text = snap.statusMessage,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 12.sp,
+                                    color = ext.onGlassMuted,
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    releaseLatchedModifiers()
+                                    stopSession()
+                                    onDisconnect()
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp),
+                            ) {
+                                Text("Cancel & Disconnect")
+                            }
+                        }
+                    }
+                }
+            }
 
             if (showConnectingCard) {
                 Card(
@@ -1494,6 +1565,17 @@ fun SessionScreen(
                                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                             ) {
                                 Text("Host Requires Pairing — Pair This Device")
+                            }
+                        } else if (snap?.state in listOf("closed", "error", "taken_over") || startError != null) {
+                            OutlinedButton(
+                                onClick = {
+                                    releaseLatchedModifiers()
+                                    stopSession()
+                                    onDisconnect()
+                                },
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                            ) {
+                                Text("Disconnect")
                             }
                         }
                     }

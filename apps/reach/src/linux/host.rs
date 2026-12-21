@@ -236,6 +236,50 @@ fn request_repaint(ctx: Option<&egui::Context>) {
     }
 }
 
+/// Enumerate physical Ethernet/Wi-Fi MAC addresses via `/sys/class/net` (active interfaces first).
+pub fn collect_local_wol_macs() -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
+        return Vec::new();
+    };
+    let mut candidates: Vec<(bool, String)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == "lo"
+            || [
+                "docker",
+                "veth",
+                "br-",
+                "virbr",
+                "tailscale",
+                "wg",
+                "zt",
+                "tun",
+                "tap",
+                "cni",
+                "flannel",
+                "podman",
+            ]
+            .iter()
+            .any(|p| name.starts_with(p))
+        {
+            continue;
+        }
+        let base = entry.path();
+        let if_type = std::fs::read_to_string(base.join("type")).unwrap_or_default();
+        if if_type.trim() != "1" {
+            continue;
+        }
+        let addr = std::fs::read_to_string(base.join("address")).unwrap_or_default();
+        let oper = std::fs::read_to_string(base.join("operstate")).unwrap_or_default();
+        let is_up = oper.trim().eq_ignore_ascii_case("up");
+        if let Some(mac) = reach_net::wol::parse_mac(&addr) {
+            candidates.push((is_up, reach_net::wol::format_mac(mac)));
+        }
+    }
+    candidates.sort_by_key(|(is_up, _)| !*is_up);
+    reach_net::wol::normalize_mac_list(candidates.into_iter().map(|(_, m)| m))
+}
+
 struct ActiveSessionSlot {
     peer_id: String,
     stop: Arc<AtomicBool>,
@@ -724,6 +768,10 @@ async fn handle_session(
         version: reach_proto::PROTOCOL_VERSION,
         host_name: identity::device_name(),
     });
+    let wol_macs = collect_local_wol_macs();
+    if !wol_macs.is_empty() {
+        let _ = msg_tx.send(HostMsg::HostNetworkInfo { wol_macs });
+    }
 
     let writer_stop = sess_stop.clone();
     let writer_task = tokio::spawn(async move {

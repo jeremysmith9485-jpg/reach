@@ -391,6 +391,34 @@ pub fn render_quick_menu_overlay(d: &QuickMenuOverlayData) -> OverlaySurface {
     render_card_lines(&lines, accent, 64)
 }
 
+/// Rasterize a crisp translucent reconnecting banner (`RGBA8`) shown over the last video frame.
+pub fn render_reconnecting_overlay(
+    host_name: &str,
+    attempt: u32,
+    remaining_secs: u64,
+    detail: &str,
+) -> OverlaySurface {
+    let accent = [235u8, 175, 55, 255];
+    let title = format!("CONNECTION LOST  ·  RECONNECTING TO {}", host_name.to_uppercase());
+    let status = format!("Attempt #{attempt}  ·  {remaining_secs}s left  ·  Press Esc or close to cancel");
+    let trimmed = detail.trim();
+    if trimmed.is_empty() {
+        let lines = [
+            (title.as_str(), [248u8, 250, 252, 255]),
+            (status.as_str(), [245u8, 200, 96, 255]),
+        ];
+        render_card_lines(&lines, accent, 58)
+    } else {
+        let short_detail: String = trimmed.chars().take(72).collect();
+        let lines = [
+            (title.as_str(), [248u8, 250, 252, 255]),
+            (status.as_str(), [245u8, 200, 96, 255]),
+            (short_detail.as_str(), [186u8, 204, 226, 255]),
+        ];
+        render_card_lines(&lines, accent, 62)
+    }
+}
+
 /// Rasterize a compact transient corner toast (`RGBA8`) for file arrivals & mode toggles.
 pub fn render_toast_overlay(title: &str, detail: &str, accent: [u8; 4]) -> OverlaySurface {
     let header = format!("REACH  ·  {title}");
@@ -655,6 +683,10 @@ mod tests {
         );
         assert!(toast.width >= 300 && toast.height >= 36);
         assert_eq!(toast.rgba.len(), (toast.width * toast.height * 4) as usize);
+
+        let reconn = render_reconnecting_overlay("RYZEN-PC", 2, 27, "connection lost");
+        assert!(reconn.width >= 350 && reconn.height >= 48);
+        assert_eq!(reconn.rgba.len(), (reconn.width * reconn.height * 4) as usize);
     }
 
     #[test]

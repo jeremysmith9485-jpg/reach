@@ -17,12 +17,13 @@ use reach_files::{
 };
 use reach_input::{evdev_to_hid, HID_LEFT_META, HID_RIGHT_META};
 use reach_media::presenter_assets::{
-    render_quick_menu_overlay, render_stats_overlay, render_toast_overlay, OverlaySurface,
-    QuickMenuOverlayData, StatsOverlayData,
+    render_quick_menu_overlay, render_reconnecting_overlay, render_stats_overlay,
+    render_toast_overlay, OverlaySurface, QuickMenuOverlayData, StatsOverlayData,
 };
 use reach_media::{nvdec, DecodedFrame, ExternalNv12SlotDesc, VideoDecoder};
 use reach_net::fec::Reassembler;
-use reach_net::hosts::{PerHostSettings, PresentationMode};
+use reach_net::hosts::{PerHostSettings, PresentationMode, SavedHostStore};
+use reach_net::reconnect::{DisconnectKind, ReconnectBackoff};
 use reach_net::ticket::ConnectionTicket;
 use reach_proto::control::{
     encode_frame, CaptureTarget, ClientCaps, ClientMsg, Codec, ColorTransfer, DisplayRequest,
@@ -147,6 +148,12 @@ enum NetToWayland {
     HostMsg(HostMsg),
     Status(String),
     Toast(String, String, [u8; 4]),
+    Reconnecting {
+        attempt: u32,
+        remaining_secs: u64,
+        detail: String,
+    },
+    Reconnected,
     Closed(String),
 }
 
@@ -339,6 +346,7 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         overlay_enabled: default_show_hud,
         quick_menu_open: false,
         toast: None,
+        reconnecting: None,
         last_completed_transfer_id: 0,
         overlay_dirty: true,
         overlay_surface: None,
@@ -392,6 +400,7 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         rel_history: VecDeque::with_capacity(16),
         rel_rem: (0.0, 0.0),
         last_resize_sent: None,
+        latest_display_req: Arc::new(std::sync::Mutex::new(None)),
         last_size_change: None,
         latest_frame: None,
         offline_rel: OfflineRelStats::default(),
@@ -482,6 +491,8 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
                 refresh_mhz: app.effective_refresh_mhz(),
             };
             app.last_resize_sent = Some(initial_display);
+            let latest_display_req = Arc::new(std::sync::Mutex::new(Some(initial_display)));
+            app.latest_display_req = latest_display_req.clone();
             let stop_c = stop_flag.clone();
             let muted_c = audio_muted;
             let mic_c = mic_enabled;
@@ -503,6 +514,7 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
                         ticket,
                         prefs,
                         initial_display,
+                        latest_display_req,
                         to_wl_tx.clone(),
                         rx,
                         wake_c,
@@ -592,6 +604,42 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
                     app.show_toast(&title, &detail, accent);
                     got_frame = true;
                 }
+                NetToWayland::Reconnecting { attempt, remaining_secs, detail } => {
+                    let was_reconn = app.reconnecting.is_some();
+                    app.reconnecting = Some((attempt, remaining_secs, detail));
+                    if !was_reconn {
+                        app.left_button_down = false;
+                        app.set_pointer_lock(false, &qh);
+                        app.rel_history.clear();
+                        app.rel_rem = (0.0, 0.0);
+                    }
+                    let host_lbl = if app.base_host_name.is_empty() {
+                        "Host"
+                    } else {
+                        &app.base_host_name
+                    };
+                    app.window.set_title(&format!(
+                        "Reach — {host_lbl} | RECONNECTING #{attempt} ({remaining_secs}s)"
+                    ));
+                    app.overlay_dirty = true;
+                    got_frame = true;
+                }
+                NetToWayland::Reconnected => {
+                    app.reconnecting = None;
+                    app.show_toast("Connection", "Reconnected", [56, 200, 140, 255]);
+                    if !app.base_host_name.is_empty() {
+                        if app.remote_active_label.is_empty() {
+                            app.window.set_title(&format!("Reach — {}", app.base_host_name));
+                        } else {
+                            app.window.set_title(&format!(
+                                "Reach — {} [{}]",
+                                app.base_host_name, app.remote_active_label
+                            ));
+                        }
+                    }
+                    app.overlay_dirty = true;
+                    got_frame = true;
+                }
                 NetToWayland::Closed(why) => {
                     tracing::info!("stream ended: {why}");
                     if let Ok(mut g) = shared.lock() {
@@ -667,6 +715,9 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
                     };
                     if app.last_resize_sent != Some(req) {
                         app.last_resize_sent = Some(req);
+                        if let Ok(mut g) = app.latest_display_req.lock() {
+                            *g = Some(req);
+                        }
                         app.send_ctrl(ClientMsg::Resize(req));
                     }
                 }
@@ -728,15 +779,33 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
     Ok(())
 }
 
+struct ActiveWlTxTarget {
+    conn: iroh::endpoint::Connection,
+    ctrl_tx: tokio::sync::mpsc::UnboundedSender<ClientMsg>,
+    ext_offer_tx: mpsc::Sender<(u64, Vec<ExternalNv12SlotDesc>, mpsc::Receiver<usize>)>,
+    file_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::net_cfg::OutboundFileRequest>>,
+    pull_mgr: Option<Arc<reach_files::FileTransferManager>>,
+    pull_rt: tokio::runtime::Handle,
+}
+
+type ActiveWlTxSlot = Arc<std::sync::Mutex<Option<ActiveWlTxTarget>>>;
+
+struct WlAttemptOutcome {
+    kind: DisconnectKind,
+    connected_this_attempt: bool,
+    reason: String,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_net_client(
     ticket: ConnectionTicket,
     prefs: PerHostSettings,
     initial_display: DisplayRequest,
+    latest_display_req: Arc<std::sync::Mutex<Option<DisplayRequest>>>,
     to_wl: mpsc::Sender<NetToWayland>,
     from_wl: mpsc::Receiver<WaylandToNet>,
     mut wake: UnixStream,
-    stop: Arc<AtomicBool>,
+    user_stop: Arc<AtomicBool>,
     audio_muted: Arc<AtomicBool>,
     mic_enabled: Arc<AtomicBool>,
     window_focused: Arc<AtomicBool>,
@@ -758,133 +827,46 @@ async fn run_net_client(
         supported.push(Codec::H264);
     }
     let codecs = prefs.codec.apply_to_supported(&supported);
-    tracing::info!("Linux client advertising codecs: {codecs:?} ({})", prefs.presentation.short_tag());
+    tracing::info!(
+        "Linux client advertising codecs: {codecs:?} ({})",
+        prefs.presentation.short_tag()
+    );
 
-    let client_key = crate::identity::client_secret_key_for_target(&ticket.endpoint_id, false);
-    let (builder, relay_label) = crate::net_cfg::endpoint_builder(false);
-    tracing::info!("Linux client relay mode: {relay_label}");
-    let ep = builder
-        .secret_key(client_key)
-        .alpns(vec![reach_proto::ALPN.to_vec()])
-        .bind()
-        .await
-        .context("bind client iroh endpoint")?;
-    let _ = tokio::time::timeout(Duration::from_secs(3), ep.online()).await;
-
-    let ticket_for_auth = ticket.clone();
-    let id: EndpointId = ticket.endpoint_id.parse().context("parse host endpoint_id")?;
-    let mut t_addrs: Vec<TransportAddr> = ticket.addrs.into_iter().map(TransportAddr::Ip).collect();
-    if let Some(r) = ticket.relay_url.and_then(|s| s.parse::<RelayUrl>().ok()) {
-        t_addrs.push(TransportAddr::Relay(r));
-    }
-    let target = if t_addrs.is_empty() {
-        EndpointAddr::from(id)
-    } else {
-        EndpointAddr::from_parts(id, t_addrs)
-    };
-
-    let conn = ep.connect(target, reach_proto::ALPN).await.context("connect to host")?;
-    let _ = to_wl.send(NetToWayland::Status(format!("Connected to {}", ticket.host_name)));
-
-    let net_file_mgr = shared.lock().ok().and_then(|g| g.file_mgr.clone());
-    let (file_bridge, client_file_tx) = match net_file_mgr.clone() {
-        Some(mgr) => {
-            mgr.set_allow_incoming(prefs.allow_files);
-            mgr.clipboard().set_enabled(prefs.allow_clipboard);
-            let (tx, bridge) = crate::net_cfg::FileSessionBridge::start(
-                mgr,
-                conn.clone(),
-                stop.clone(),
-                Some(egui_ctx.clone()),
-                true,
-            );
-            if let Ok(mut g) = shared.lock() {
-                g.client_file_tx = Some(tx.clone());
-            }
-            (Some(bridge), Some(tx))
-        }
-        None => (None, None),
-    };
-
-    let (mut send_stream, mut recv_stream) = conn.open_bi().await.context("open_bi control")?;
-
-    let initial_refresh_mhz = if prefs.target_fps > 0 {
-        (prefs.target_fps * 1000).clamp(30_000, 144_000)
-    } else {
-        initial_display.refresh_mhz
-    };
-    let hello = ClientMsg::Hello {
-        version: reach_proto::PROTOCOL_VERSION,
-        caps: ClientCaps {
-            codecs: codecs.clone(),
-            max_width: 7680,
-            max_height: 4320,
-            cursor_forwarding: true,
-            relative_mouse: true,
-        },
-        display: DisplayRequest {
-            width: initial_display.width.max(640),
-            height: initial_display.height.max(480),
-            scale_permille: initial_display.scale_permille.max(500),
-            refresh_mhz: initial_refresh_mhz,
-        },
-    };
-    let mut wire = Vec::new();
-    encode_frame(&hello, &mut wire)?;
-    encode_frame(
-        &ClientMsg::SetStreamPrefs {
-            max_bitrate_mbps: prefs.max_bitrate_mbps,
-            live_resize: prefs.live_resize,
-        },
-        &mut wire,
-    )?;
-    encode_frame(
-        &ClientMsg::SetVideoColorPrefs {
-            target_refresh_mhz: initial_refresh_mhz,
-            hdr_p010_supported: true,
-            hdr_enabled: prefs.hdr_enabled,
-        },
-        &mut wire,
-    )?;
-    send_stream.write_all(&wire).await?;
-
-    let epoch = Instant::now();
-    let rtt_ms = Arc::new(AtomicU64::new(0));
-    let fec_recovered = Arc::new(AtomicU64::new(0));
-    let fec_lost = Arc::new(AtomicU64::new(0));
-    let (ext_offer_tx, ext_offer_rx) =
-        mpsc::channel::<(u64, Vec<ExternalNv12SlotDesc>, mpsc::Receiver<usize>)>();
-
-    // Outbound input/control thread (blocking on mpsc::Receiver -> tokio channel).
-    let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<ClientMsg>();
-    let input_stop = stop.clone();
-    let conn_in = conn.clone();
-    let ctrl_tx_clone = ctrl_tx.clone();
-    let ext_offer_tx_in = ext_offer_tx.clone();
-    let file_tx_in = client_file_tx;
-    let pull_mgr = net_file_mgr;
-    let pull_rt = tokio::runtime::Handle::current();
-    std::thread::Builder::new()
+    let active_tx: ActiveWlTxSlot = Arc::new(std::sync::Mutex::new(None));
+    let input_stop = user_stop.clone();
+    let active_tx_in = active_tx.clone();
+    let input_thread = std::thread::Builder::new()
         .name("reach-client-input-tx".into())
         .spawn(move || {
             let mut dgram = Vec::with_capacity(256);
             while !input_stop.load(Ordering::Relaxed) {
                 match from_wl.recv_timeout(Duration::from_millis(50)) {
                     Ok(WaylandToNet::Ctrl(m)) => {
-                        let _ = ctrl_tx_clone.send(m);
+                        if let Ok(g) = active_tx_in.lock() {
+                            if let Some(t) = g.as_ref() {
+                                let _ = t.ctrl_tx.send(m);
+                            }
+                        }
                     }
                     Ok(WaylandToNet::MouseAbs(m)) => {
                         dgram.clear();
                         m.encode(&mut dgram);
-                        let _ = conn_in.send_datagram(Bytes::copy_from_slice(&dgram));
+                        let conn_opt = active_tx_in.lock().ok().and_then(|g| g.as_ref().map(|t| t.conn.clone()));
+                        if let Some(conn) = conn_opt {
+                            let _ = conn.send_datagram(Bytes::copy_from_slice(&dgram));
+                        }
                     }
                     Ok(WaylandToNet::MouseRel(m)) => {
                         dgram.clear();
                         m.encode(&mut dgram);
-                        let _ = conn_in.send_datagram(Bytes::copy_from_slice(&dgram));
+                        let conn_opt = active_tx_in.lock().ok().and_then(|g| g.as_ref().map(|t| t.conn.clone()));
+                        if let Some(conn) = conn_opt {
+                            let _ = conn.send_datagram(Bytes::copy_from_slice(&dgram));
+                        }
                     }
                     Ok(WaylandToNet::DropFiles(paths)) => {
-                        if let Some(ftx) = &file_tx_in {
+                        let ftx = active_tx_in.lock().ok().and_then(|g| g.as_ref().and_then(|t| t.file_tx.clone()));
+                        if let Some(ftx) = ftx {
                             for path in paths {
                                 let _ = ftx.send(crate::net_cfg::OutboundFileRequest {
                                     path,
@@ -899,8 +881,11 @@ async fn run_net_client(
                         mime_type,
                         mut pipe,
                     }) => {
-                        if let Some(mgr) = pull_mgr.clone() {
-                            let conn_p = conn_in.clone();
+                        let pulled = active_tx_in.lock().ok().and_then(|g| {
+                            let t = g.as_ref()?;
+                            Some((t.pull_mgr.clone()?, t.conn.clone(), t.pull_rt.clone()))
+                        });
+                        if let Some((mgr, conn_p, pull_rt)) = pulled {
                             let cache_dir = mgr.clip_cache_dir();
                             pull_rt.spawn(async move {
                                 let mut local_paths = Vec::with_capacity(files.len());
@@ -940,10 +925,18 @@ async fn run_net_client(
                         }
                     }
                     Ok(WaylandToNet::OfferExternalNv12 { generation, slots, free_slot_rx }) => {
-                        if let Err(mpsc::SendError((_gen, rejected, _rx))) =
-                            ext_offer_tx_in.send((generation, slots, free_slot_rx))
-                        {
-                            close_external_slot_fds(rejected);
+                        let ext_tx = active_tx_in
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.as_ref().map(|t| t.ext_offer_tx.clone()));
+                        if let Some(ext_tx) = ext_tx {
+                            if let Err(mpsc::SendError((_gen, rejected, _rx))) =
+                                ext_tx.send((generation, slots, free_slot_rx))
+                            {
+                                close_external_slot_fds(rejected);
+                            }
+                        } else {
+                            close_external_slot_fds(slots);
                         }
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -955,8 +948,345 @@ async fn run_net_client(
             }
         })?;
 
+    let mut backoff = ReconnectBackoff::default();
+    let mut had_connected = false;
+    let mut last_err: Option<String> = None;
+
+    while !user_stop.load(Ordering::Relaxed) {
+        let is_reconnect = had_connected;
+        let connect_timeout = if is_reconnect {
+            backoff
+                .remaining_at(Instant::now())
+                .clamp(Duration::from_secs(2), Duration::from_secs(8))
+        } else {
+            Duration::from_secs(8)
+        };
+        let outcome = run_net_attempt(
+            &ticket,
+            &prefs,
+            &codecs,
+            initial_display,
+            &latest_display_req,
+            is_reconnect,
+            connect_timeout,
+            active_tx.clone(),
+            to_wl.clone(),
+            wake.try_clone()?,
+            user_stop.clone(),
+            audio_muted.clone(),
+            mic_enabled.clone(),
+            window_focused.clone(),
+            shared.clone(),
+            egui_ctx.clone(),
+        )
+        .await;
+
+        if let Ok(mut g) = active_tx.lock() {
+            *g = None;
+        }
+        if outcome.connected_this_attempt {
+            had_connected = true;
+            backoff.reset();
+        }
+        if user_stop.load(Ordering::Relaxed) || outcome.kind == DisconnectKind::Terminal {
+            if !outcome.reason.is_empty() && !user_stop.load(Ordering::Relaxed) {
+                last_err = Some(outcome.reason);
+            }
+            break;
+        }
+        if !had_connected {
+            last_err = Some(outcome.reason);
+            break;
+        }
+
+        let Some(step) = backoff.next_step(Instant::now()) else {
+            last_err = Some(format!(
+                "Reconnect timed out after 30s ({})",
+                outcome.reason
+            ));
+            break;
+        };
+
+        tracing::info!(
+            "Linux viewer unexpected drop ({}); reconnecting attempt #{} in {:?} ({}s left)",
+            outcome.reason,
+            step.attempt,
+            step.delay,
+            step.remaining_secs
+        );
+        if let Ok(mut g) = shared.lock() {
+            g.client_status_line = format!(
+                "Reconnecting to {} (attempt #{}, {}s left)...",
+                ticket.host_name, step.attempt, step.remaining_secs
+            );
+        }
+        let _ = to_wl.send(NetToWayland::Reconnecting {
+            attempt: step.attempt,
+            remaining_secs: step.remaining_secs,
+            detail: outcome.reason.clone(),
+        });
+        wake_up(&mut wake);
+        egui_ctx.request_repaint();
+
+        let sleep_start = Instant::now();
+        let mut last_shown_rem = step.remaining_secs;
+        while sleep_start.elapsed() < step.delay && !user_stop.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let rem_now = backoff.remaining_at(Instant::now()).as_secs().max(1);
+            if rem_now != last_shown_rem {
+                last_shown_rem = rem_now;
+                let _ = to_wl.send(NetToWayland::Reconnecting {
+                    attempt: step.attempt,
+                    remaining_secs: rem_now,
+                    detail: outcome.reason.clone(),
+                });
+                wake_up(&mut wake);
+                egui_ctx.request_repaint();
+            }
+        }
+    }
+
+    user_stop.store(true, Ordering::Relaxed);
+    let _ = input_thread.join();
+    if let Some(err) = last_err {
+        Err(anyhow::anyhow!("{err}"))
+    } else {
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_net_attempt(
+    ticket: &ConnectionTicket,
+    prefs: &PerHostSettings,
+    codecs: &[Codec],
+    initial_display: DisplayRequest,
+    latest_display_req: &Arc<std::sync::Mutex<Option<DisplayRequest>>>,
+    is_reconnect: bool,
+    connect_timeout: Duration,
+    active_tx: ActiveWlTxSlot,
+    to_wl: mpsc::Sender<NetToWayland>,
+    mut wake: UnixStream,
+    user_stop: Arc<AtomicBool>,
+    audio_muted: Arc<AtomicBool>,
+    mic_enabled: Arc<AtomicBool>,
+    window_focused: Arc<AtomicBool>,
+    shared: SharedHandle,
+    egui_ctx: egui::Context,
+) -> WlAttemptOutcome {
+    let wake_up = |w: &mut UnixStream| {
+        let _ = w.write_all(&[1]);
+    };
+    let attempt_stop = Arc::new(AtomicBool::new(false));
+
+    let client_key = crate::identity::client_secret_key_for_target(&ticket.endpoint_id, false);
+    let (builder, relay_label) = crate::net_cfg::endpoint_builder(false);
+    tracing::info!("Linux client relay mode: {relay_label}");
+    let ep = match builder
+        .secret_key(client_key)
+        .alpns(vec![reach_proto::ALPN.to_vec()])
+        .bind()
+        .await
+    {
+        Ok(e) => e,
+        Err(e) => {
+            return WlAttemptOutcome {
+                kind: DisconnectKind::UnexpectedDrop,
+                connected_this_attempt: false,
+                reason: format!("bind client iroh endpoint: {e:#}"),
+            };
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(3), ep.online()).await;
+
+    let ticket_for_auth = ticket.clone();
+    let id: EndpointId = match ticket.endpoint_id.parse() {
+        Ok(id) => id,
+        Err(e) => {
+            ep.close().await;
+            return WlAttemptOutcome {
+                kind: DisconnectKind::Terminal,
+                connected_this_attempt: false,
+                reason: format!("parse host endpoint_id: {e:#}"),
+            };
+        }
+    };
+    let mut t_addrs: Vec<TransportAddr> =
+        ticket.addrs.iter().copied().map(TransportAddr::Ip).collect();
+    if let Some(r) = ticket.relay_url.as_ref().and_then(|s| s.parse::<RelayUrl>().ok()) {
+        t_addrs.push(TransportAddr::Relay(r));
+    }
+    let target = if t_addrs.is_empty() {
+        EndpointAddr::from(id)
+    } else {
+        EndpointAddr::from_parts(id, t_addrs)
+    };
+
+    let conn = match tokio::time::timeout(
+        connect_timeout,
+        ep.connect(target, reach_proto::ALPN),
+    )
+    .await
+    {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => {
+            ep.close().await;
+            return WlAttemptOutcome {
+                kind: DisconnectKind::UnexpectedDrop,
+                connected_this_attempt: false,
+                reason: format!("connect failed: {e}"),
+            };
+        }
+        Err(_) => {
+            ep.close().await;
+            return WlAttemptOutcome {
+                kind: DisconnectKind::UnexpectedDrop,
+                connected_this_attempt: false,
+                reason: "connect timed out".into(),
+            };
+        }
+    };
+    if user_stop.load(Ordering::Relaxed) {
+        conn.close(0u32.into(), b"user-cancel");
+        ep.close().await;
+        return WlAttemptOutcome {
+            kind: DisconnectKind::Terminal,
+            connected_this_attempt: false,
+            reason: String::new(),
+        };
+    }
+
+    if !is_reconnect {
+        let _ = to_wl.send(NetToWayland::Status(format!("Connected to {}", ticket.host_name)));
+    }
+
+    let net_file_mgr = shared.lock().ok().and_then(|g| g.file_mgr.clone());
+    let (file_bridge, client_file_tx) = match net_file_mgr.clone() {
+        Some(mgr) => {
+            mgr.set_allow_incoming(prefs.allow_files);
+            mgr.clipboard().set_enabled(prefs.allow_clipboard);
+            let (tx, bridge) = crate::net_cfg::FileSessionBridge::start(
+                mgr,
+                conn.clone(),
+                attempt_stop.clone(),
+                Some(egui_ctx.clone()),
+                true,
+            );
+            if let Ok(mut g) = shared.lock() {
+                g.client_file_tx = Some(tx.clone());
+            }
+            (Some(bridge), Some(tx))
+        }
+        None => (None, None),
+    };
+
+    let (mut send_stream, mut recv_stream) = match conn.open_bi().await {
+        Ok(s) => s,
+        Err(e) => {
+            if let Some(fb) = file_bridge {
+                fb.stop();
+            }
+            ep.close().await;
+            return WlAttemptOutcome {
+                kind: DisconnectKind::UnexpectedDrop,
+                connected_this_attempt: false,
+                reason: format!("open_bi control: {e}"),
+            };
+        }
+    };
+
+    let current_display = latest_display_req
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .unwrap_or(initial_display);
+    let initial_refresh_mhz = if prefs.target_fps > 0 {
+        (prefs.target_fps * 1000).clamp(30_000, 144_000)
+    } else {
+        current_display.refresh_mhz
+    };
+    let hello = ClientMsg::Hello {
+        version: reach_proto::PROTOCOL_VERSION,
+        caps: ClientCaps {
+            codecs: codecs.to_vec(),
+            max_width: 7680,
+            max_height: 4320,
+            cursor_forwarding: true,
+            relative_mouse: true,
+        },
+        display: DisplayRequest {
+            width: current_display.width.max(640),
+            height: current_display.height.max(480),
+            scale_permille: current_display.scale_permille.max(500),
+            refresh_mhz: initial_refresh_mhz,
+        },
+    };
+    let mut wire = Vec::new();
+    let enc_res = encode_frame(&hello, &mut wire)
+        .and_then(|_| {
+            encode_frame(
+                &ClientMsg::SetStreamPrefs {
+                    max_bitrate_mbps: prefs.max_bitrate_mbps,
+                    live_resize: prefs.live_resize,
+                },
+                &mut wire,
+            )
+        })
+        .and_then(|_| {
+            encode_frame(
+                &ClientMsg::SetVideoColorPrefs {
+                    target_refresh_mhz: initial_refresh_mhz,
+                    hdr_p010_supported: true,
+                    hdr_enabled: prefs.hdr_enabled,
+                },
+                &mut wire,
+            )
+        });
+    if let Err(e) = enc_res {
+        if let Some(fb) = file_bridge {
+            fb.stop();
+        }
+        ep.close().await;
+        return WlAttemptOutcome {
+            kind: DisconnectKind::Terminal,
+            connected_this_attempt: false,
+            reason: format!("encode hello: {e:#}"),
+        };
+    }
+    if let Err(e) = send_stream.write_all(&wire).await {
+        if let Some(fb) = file_bridge {
+            fb.stop();
+        }
+        ep.close().await;
+        return WlAttemptOutcome {
+            kind: DisconnectKind::UnexpectedDrop,
+            connected_this_attempt: false,
+            reason: format!("send hello: {e}"),
+        };
+    }
+
+    let epoch = Instant::now();
+    let rtt_ms = Arc::new(AtomicU64::new(0));
+    let fec_recovered = Arc::new(AtomicU64::new(0));
+    let fec_lost = Arc::new(AtomicU64::new(0));
+    let (ext_offer_tx, ext_offer_rx) =
+        mpsc::channel::<(u64, Vec<ExternalNv12SlotDesc>, mpsc::Receiver<usize>)>();
+
+    let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<ClientMsg>();
+    if let Ok(mut g) = active_tx.lock() {
+        *g = Some(ActiveWlTxTarget {
+            conn: conn.clone(),
+            ctrl_tx: ctrl_tx.clone(),
+            ext_offer_tx,
+            file_tx: client_file_tx,
+            pull_mgr: net_file_mgr,
+            pull_rt: tokio::runtime::Handle::current(),
+        });
+    }
+
     // Control stream writer + periodic Ping.
-    let writer_stop = stop.clone();
+    let writer_stop = attempt_stop.clone();
+    let writer_user_stop = user_stop.clone();
     let ctrl_tx_ping = ctrl_tx.clone();
     tokio::spawn(async move {
         let mut wire = Vec::with_capacity(512);
@@ -978,7 +1308,7 @@ async fn run_net_client(
                     }
                 }
             }
-            if writer_stop.load(Ordering::Relaxed) {
+            if writer_stop.load(Ordering::Relaxed) || writer_user_stop.load(Ordering::Relaxed) {
                 break;
             }
         }
@@ -989,14 +1319,14 @@ async fn run_net_client(
         conn.clone(),
         epoch,
         mic_enabled.clone(),
-        stop.clone(),
+        attempt_stop.clone(),
     );
     let host_mic_status = Arc::new(std::sync::Mutex::new(String::new()));
     let gamepad_mgr = super::gamepad::LinuxGamepadManager::start(
         ctrl_tx.clone(),
         conn.clone(),
         window_focused,
-        stop.clone(),
+        attempt_stop.clone(),
     );
     let initial_audio_label = if prefs.audio_enabled {
         "Audio init...".to_string()
@@ -1008,7 +1338,8 @@ async fn run_net_client(
     // Video decode pipeline on dedicated thread fed by datagrams.
     let (frame_tx, frame_rx) = mpsc::sync_channel::<(Vec<u8>, u64, bool)>(6);
     let (codec_tx, codec_rx) = mpsc::channel::<(Codec, u32, u32)>();
-    let dec_stop = stop.clone();
+    let dec_stop = attempt_stop.clone();
+    let dec_user_stop = user_stop.clone();
     let to_wl_dec = to_wl.clone();
     let shared_dec = shared.clone();
     let ctx_dec = egui_ctx.clone();
@@ -1018,8 +1349,24 @@ async fn run_net_client(
     let audio_label_dec = audio_label_slot.clone();
     let ctrl_kf = ctrl_tx.clone();
     let conn_dec = conn.clone();
-    let mut wake_dec = wake.try_clone()?;
-    std::thread::Builder::new()
+    let mut wake_dec = match wake.try_clone() {
+        Ok(w) => w,
+        Err(e) => {
+            attempt_stop.store(true, Ordering::Relaxed);
+            drop(mic_input);
+            drop(gamepad_mgr);
+            if let Some(fb) = file_bridge {
+                fb.stop();
+            }
+            ep.close().await;
+            return WlAttemptOutcome {
+                kind: DisconnectKind::UnexpectedDrop,
+                connected_this_attempt: false,
+                reason: format!("clone wake fd: {e}"),
+            };
+        }
+    };
+    let dec_thread = std::thread::Builder::new()
         .name("reach-client-decode".into())
         .spawn(move || {
             let mut decoder: Option<Box<dyn VideoDecoder>> = None;
@@ -1032,7 +1379,7 @@ async fn run_net_client(
             let mut fps = 0u64;
             let mut last_rep = Instant::now();
             let mut last_kf_req = Instant::now() - Duration::from_secs(1);
-            while !dec_stop.load(Ordering::Relaxed) {
+            while !dec_stop.load(Ordering::Relaxed) && !dec_user_stop.load(Ordering::Relaxed) {
                 while let Ok((new_c, w, h)) = codec_rx.try_recv() {
                     last_dims = (w, h);
                     if decoder.as_ref().map(|d| d.codec()) != Some(new_c) {
@@ -1046,6 +1393,8 @@ async fn run_net_client(
                             }
                             Err(e) => {
                                 tracing::error!("failed to init decoder for {new_c:?}: {e:#}");
+                                dec_user_stop.store(true, Ordering::Relaxed);
+                                dec_stop.store(true, Ordering::Relaxed);
                                 let _ = to_wl_dec.send(NetToWayland::Closed(format!("{e:#}")));
                                 wake_up(&mut wake_dec);
                                 return;
@@ -1178,7 +1527,7 @@ async fn run_net_client(
             while let Ok((_g, slots, _rx)) = ext_offer_rx.try_recv() {
                 close_external_slot_fds(slots);
             }
-        })?;
+        });
 
     // Control reader + datagram reader.
     let mut dec_ctrl = FrameDecoder::new();
@@ -1188,13 +1537,24 @@ async fn run_net_client(
     let mut need_kf = false;
     let mut last_lost_kf = Instant::now() - Duration::from_secs(1);
     let mut audio_stats_tick = tokio::time::interval(Duration::from_millis(500));
+    let mut stop_poll = tokio::time::interval(Duration::from_millis(100));
+    let mut outcome_kind = DisconnectKind::UnexpectedDrop;
+    let mut outcome_reason = "Connection lost".to_string();
+    let mut session_established = false;
 
     let audio_muted_net = audio_muted;
     if let Ok(mut g) = shared.lock() {
         g.client_ctrl_tx = Some(ctrl_tx.clone());
     }
-    while !stop.load(Ordering::Relaxed) {
+    while !attempt_stop.load(Ordering::Relaxed) && !user_stop.load(Ordering::Relaxed) {
         tokio::select! {
+            _ = stop_poll.tick() => {
+                if user_stop.load(Ordering::Relaxed) {
+                    outcome_kind = DisconnectKind::Terminal;
+                    outcome_reason.clear();
+                    break;
+                }
+            }
             _ = audio_stats_tick.tick() => {
                 let mic_suffix = if mic_enabled.load(Ordering::Relaxed) {
                     let local_m = mic_input.status_label();
@@ -1225,6 +1585,17 @@ async fn run_net_client(
                         while let Ok(Some(msg)) = dec_ctrl.next::<HostMsg>() {
                             match &msg {
                                 HostMsg::Welcome { .. } => {
+                                    if !session_established {
+                                        session_established = true;
+                                        let _ = to_wl.send(NetToWayland::Status(format!(
+                                            "Connected to {}",
+                                            ticket.host_name
+                                        )));
+                                        if is_reconnect {
+                                            let _ = to_wl.send(NetToWayland::Reconnected);
+                                            wake_up(&mut wake);
+                                        }
+                                    }
                                     if audio_out.is_none() {
                                         tracing::info!("opening PipeWire audio output (enabled={})", prefs.audio_enabled);
                                         let opened = super::pipewire_audio::PipeWireAudioOutput::open(
@@ -1237,7 +1608,28 @@ async fn run_net_client(
                                         audio_out = Some(opened);
                                     }
                                 }
+                                HostMsg::HostNetworkInfo { wol_macs } => {
+                                    if !wol_macs.is_empty() {
+                                        let store_path = crate::identity::saved_hosts_path();
+                                        if let Ok(mut store) = SavedHostStore::load(&store_path) {
+                                            if store.update_wol_macs(&ticket.endpoint_id, wol_macs.clone()).unwrap_or(false) {
+                                                let updated = store.hosts().to_vec();
+                                                if let Ok(mut g) = shared.lock() {
+                                                    g.saved_hosts = updated;
+                                                }
+                                                egui_ctx.request_repaint();
+                                            }
+                                        }
+                                    }
+                                }
                                 HostMsg::StreamStart { codec, width, height, .. } => {
+                                    if !session_established {
+                                        session_established = true;
+                                        if is_reconnect {
+                                            let _ = to_wl.send(NetToWayland::Reconnected);
+                                            wake_up(&mut wake);
+                                        }
+                                    }
                                     let _ = codec_tx.send((*codec, *width, *height));
                                 }
                                 HostMsg::Pong { client_ts_us, .. } => {
@@ -1245,9 +1637,13 @@ async fn run_net_client(
                                     rtt_ms.store(now_us.saturating_sub(*client_ts_us), Ordering::Relaxed);
                                 }
                                 HostMsg::TakenOver => {
-                                    let _ = to_wl.send(NetToWayland::Closed("taken over by another device".into()));
+                                    outcome_kind = DisconnectKind::Terminal;
+                                    outcome_reason = "taken over by another device".into();
+                                    user_stop.store(true, Ordering::Relaxed);
+                                    attempt_stop.store(true, Ordering::Relaxed);
+                                    let _ = to_wl.send(NetToWayland::Closed(outcome_reason.clone()));
                                     wake_up(&mut wake);
-                                    stop.store(true, Ordering::Relaxed);
+                                    break;
                                 }
                                 HostMsg::AuthRequired { host_name, pairing_open, message } => {
                                     tracing::info!("host requires pairing: {message}");
@@ -1262,14 +1658,22 @@ async fn run_net_client(
                                         g.client_status_line = format!("Pairing required: {message}");
                                     }
                                     egui_ctx.request_repaint();
-                                    let _ = to_wl.send(NetToWayland::Closed(format!("Pairing required: {message}")));
+                                    outcome_kind = DisconnectKind::Terminal;
+                                    outcome_reason = format!("Pairing required: {message}");
+                                    user_stop.store(true, Ordering::Relaxed);
+                                    attempt_stop.store(true, Ordering::Relaxed);
+                                    let _ = to_wl.send(NetToWayland::Closed(outcome_reason.clone()));
                                     wake_up(&mut wake);
-                                    stop.store(true, Ordering::Relaxed);
+                                    break;
                                 }
                                 HostMsg::Error { message } => {
+                                    outcome_kind = DisconnectKind::Terminal;
+                                    outcome_reason = message.clone();
+                                    user_stop.store(true, Ordering::Relaxed);
+                                    attempt_stop.store(true, Ordering::Relaxed);
                                     let _ = to_wl.send(NetToWayland::Closed(message.clone()));
                                     wake_up(&mut wake);
-                                    stop.store(true, Ordering::Relaxed);
+                                    break;
                                 }
                                 HostMsg::GamepadRumble {
                                     pad_id,
@@ -1308,7 +1712,14 @@ async fn run_net_client(
                             wake_up(&mut wake);
                         }
                     }
-                    _ => break,
+                    Ok(None) => {
+                        outcome_reason = "Control stream closed".into();
+                        break;
+                    }
+                    Err(e) => {
+                        outcome_reason = format!("Control stream lost: {e}");
+                        break;
+                    }
                 }
             }
             d = conn.read_datagram() => {
@@ -1371,8 +1782,7 @@ async fn run_net_client(
                         }
                     }
                     Err(e) => {
-                        let _ = to_wl.send(NetToWayland::Closed(format!("{e}")));
-                        wake_up(&mut wake);
+                        outcome_reason = format!("Connection dropped: {e}");
                         break;
                     }
                 }
@@ -1380,6 +1790,14 @@ async fn run_net_client(
         }
     }
 
+    attempt_stop.store(true, Ordering::Relaxed);
+    drop(frame_tx);
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Ok(t) = dec_thread {
+            let _ = t.join();
+        }
+    })
+    .await;
     drop(mic_input);
     drop(gamepad_mgr);
     if let Some(fb) = file_bridge {
@@ -1391,7 +1809,15 @@ async fn run_net_client(
         g.clear_remote_capture_sources();
     }
     ep.close().await;
-    Ok(())
+
+    if user_stop.load(Ordering::Relaxed) {
+        outcome_kind = DisconnectKind::Terminal;
+    }
+    WlAttemptOutcome {
+        kind: outcome_kind,
+        connected_this_attempt: session_established,
+        reason: outcome_reason,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1439,6 +1865,7 @@ struct App {
     overlay_enabled: bool,
     quick_menu_open: bool,
     toast: Option<(String, String, [u8; 4], Instant)>,
+    reconnecting: Option<(u32, u64, String)>,
     last_completed_transfer_id: u64,
     overlay_dirty: bool,
     overlay_surface: Option<OverlaySurface>,
@@ -1492,6 +1919,7 @@ struct App {
     rel_history: VecDeque<(i16, i16)>,
     rel_rem: (f64, f64),
     last_resize_sent: Option<DisplayRequest>,
+    latest_display_req: Arc<std::sync::Mutex<Option<DisplayRequest>>>,
     last_size_change: Option<Instant>,
     latest_frame: Option<DecodedFrame>,
     offline_rel: OfflineRelStats,
@@ -2064,11 +2492,20 @@ impl App {
                 }
                 DecodedFrame::Bgra(_) => "BGRA GPU",
             };
-            let want_overlay =
-                self.quick_menu_open || self.overlay_enabled || self.toast.is_some();
+            let want_overlay = self.reconnecting.is_some()
+                || self.quick_menu_open
+                || self.overlay_enabled
+                || self.toast.is_some();
             let mut ov_dirty = self.overlay_dirty;
             if want_overlay && (self.overlay_dirty || self.overlay_surface.is_none()) {
-                let surface = if self.quick_menu_open {
+                let surface = if let Some((attempt, rem, detail)) = &self.reconnecting {
+                    let host_lbl = if self.base_host_name.is_empty() {
+                        "Host"
+                    } else {
+                        &self.base_host_name
+                    };
+                    render_reconnecting_overlay(host_lbl, *attempt, *rem, detail)
+                } else if self.quick_menu_open {
                     let qdata = self.build_quick_menu_data();
                     render_quick_menu_overlay(&qdata)
                 } else if self.overlay_enabled {
@@ -2705,6 +3142,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                     _ => {}
                 }
 
+                if app.is_live && down && app.reconnecting.is_some() && key == KEY_ESC && !(app.held_ctrl && app.held_alt) {
+                    app.exit = true;
+                    return;
+                }
                 if app.is_live && down && app.quick_menu_open && !(app.held_ctrl && app.held_alt) {
                     match key {
                         KEY_H | KEY_ESC => {
