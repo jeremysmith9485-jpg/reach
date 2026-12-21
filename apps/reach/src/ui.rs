@@ -2559,6 +2559,7 @@ impl ReachApp {
                         ))
                         .clicked()
                     {
+                        #[cfg_attr(not(windows), allow(unused_mut))]
                         let mut dlg = rfd::FileDialog::new().set_title("Choose app or game launcher");
                         #[cfg(windows)]
                         {

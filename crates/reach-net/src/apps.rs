@@ -270,9 +270,10 @@ fn slugify_id(name: &str) -> String {
 
 /// Produce a readable default label from an executable path (e.g. `My_Game.exe` -> `My Game`).
 pub fn clean_display_name_from_path(path: &Path) -> String {
-    let raw = path
-        .file_name()
-        .and_then(|s| s.to_str())
+    let raw_full = path.to_string_lossy();
+    let raw = raw_full
+        .rsplit(['/', '\\'])
+        .find(|s| !s.is_empty())
         .unwrap_or("App")
         .trim();
     let mut stem = raw.to_string();
