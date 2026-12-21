@@ -1407,31 +1407,101 @@ impl ReachApp {
                             format!("Trusted Devices ({})", snap.trusted_peers.len()),
                             |ui| {
                                 for peer in &snap.trusted_peers {
-                                    ui.horizontal(|ui| {
-                                        ui.label(format!(
-                                            "{} ({})",
-                                            peer.name,
-                                            short_id(&peer.endpoint_id)
-                                        ));
-                                        if ui
-                                            .add(theme::filled_button(
-                                                "Revoke",
-                                                p.danger_fill,
-                                                p.danger_on_fill,
-                                            ))
-                                            .clicked()
-                                        {
-                                            if let Some(ctrl) = &self.linux_host_ctrl {
-                                                let _ = ctrl
-                                                    .revoke_peer(&peer.endpoint_id, &self.shared);
-                                            } else {
-                                                let _ = crate::linux::host::revoke_peer_offline(
-                                                    &peer.endpoint_id,
-                                                    &self.shared,
+                                    let mut perms = peer.permissions;
+                                    let mut perms_changed = false;
+                                    theme::elevated_row_frame(p).show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.strong(&peer.name);
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "({})",
+                                                    short_id(&peer.endpoint_id)
+                                                ))
+                                                .monospace()
+                                                .color(p.text_secondary),
+                                            );
+                                            if !perms.allow_input {
+                                                theme::status_pill(
+                                                    ui,
+                                                    egui::Color32::from_rgb(58, 38, 12),
+                                                    egui::Color32::from_rgb(251, 191, 36),
+                                                    egui::Color32::from_rgb(251, 191, 36),
+                                                    "VIEW-ONLY",
                                                 );
                                             }
-                                        }
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .add(theme::filled_button(
+                                                            "Revoke",
+                                                            p.danger_fill,
+                                                            p.danger_on_fill,
+                                                        ))
+                                                        .clicked()
+                                                    {
+                                                        if let Some(ctrl) = &self.linux_host_ctrl {
+                                                            let _ = ctrl.revoke_peer(
+                                                                &peer.endpoint_id,
+                                                                &self.shared,
+                                                            );
+                                                        } else {
+                                                            let _ =
+                                                                crate::linux::host::revoke_peer_offline(
+                                                                    &peer.endpoint_id,
+                                                                    &self.shared,
+                                                                );
+                                                        }
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        ui.horizontal_wrapped(|ui| {
+                                            let mut vo = !perms.allow_input;
+                                            if ui.checkbox(&mut vo, "View-Only").changed() {
+                                                perms.allow_input = !vo;
+                                                perms_changed = true;
+                                            }
+                                            if ui.checkbox(&mut perms.allow_files, "Files").changed() {
+                                                perms_changed = true;
+                                            }
+                                            if ui
+                                                .checkbox(&mut perms.allow_clipboard, "Clipboard")
+                                                .changed()
+                                            {
+                                                perms_changed = true;
+                                            }
+                                            if ui
+                                                .checkbox(
+                                                    &mut perms.allow_mic_gamepads,
+                                                    "Mic & Gamepads",
+                                                )
+                                                .changed()
+                                            {
+                                                perms_changed = true;
+                                            }
+                                        });
                                     });
+                                    if perms_changed {
+                                        let res = if let Some(ctrl) = &self.linux_host_ctrl {
+                                            ctrl.update_peer_permissions(
+                                                &peer.endpoint_id,
+                                                perms,
+                                                &self.shared,
+                                            )
+                                        } else {
+                                            crate::linux::host::update_peer_permissions_offline(
+                                                &peer.endpoint_id,
+                                                perms,
+                                                &self.shared,
+                                            )
+                                        };
+                                        if let Err(e) = res {
+                                            self.clipboard_note =
+                                                Some(format!("Permission update failed: {e:#}"));
+                                        }
+                                    }
+                                    ui.add_space(4.0);
                                 }
                             },
                         );
@@ -1893,6 +1963,8 @@ impl ReachApp {
                         );
                     } else {
                         for peer in &snap.trusted_peers {
+                            let mut perms = peer.permissions;
+                            let mut perms_changed = false;
                             theme::elevated_row_frame(p).show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.strong(&peer.name);
@@ -1904,6 +1976,15 @@ impl ReachApp {
                                         .monospace()
                                         .color(p.text_secondary),
                                     );
+                                    if !perms.allow_input {
+                                        theme::status_pill(
+                                            ui,
+                                            egui::Color32::from_rgb(58, 38, 12),
+                                            egui::Color32::from_rgb(251, 191, 36),
+                                            egui::Color32::from_rgb(251, 191, 36),
+                                            "VIEW-ONLY",
+                                        );
+                                    }
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
@@ -1937,7 +2018,48 @@ impl ReachApp {
                                         },
                                     );
                                 });
+                                ui.horizontal_wrapped(|ui| {
+                                    let mut vo = !perms.allow_input;
+                                    if ui.checkbox(&mut vo, "View-Only").changed() {
+                                        perms.allow_input = !vo;
+                                        perms_changed = true;
+                                    }
+                                    if ui.checkbox(&mut perms.allow_files, "Files").changed() {
+                                        perms_changed = true;
+                                    }
+                                    if ui
+                                        .checkbox(&mut perms.allow_clipboard, "Clipboard")
+                                        .changed()
+                                    {
+                                        perms_changed = true;
+                                    }
+                                    if ui
+                                        .checkbox(&mut perms.allow_mic_gamepads, "Mic & Gamepads")
+                                        .changed()
+                                    {
+                                        perms_changed = true;
+                                    }
+                                });
                             });
+                            if perms_changed {
+                                let res = if let Some(hc) = &self.host_ctrl {
+                                    hc.update_peer_permissions(
+                                        &peer.endpoint_id,
+                                        perms,
+                                        &self.shared,
+                                    )
+                                } else {
+                                    crate::win::host::update_peer_permissions_offline(
+                                        &peer.endpoint_id,
+                                        perms,
+                                        &self.shared,
+                                    )
+                                };
+                                if let Err(e) = res {
+                                    self.clipboard_note =
+                                        Some(format!("Permission update failed: {e:#}"));
+                                }
+                            }
                             ui.add_space(4.0);
                         }
                     }

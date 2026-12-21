@@ -95,6 +95,7 @@ import uniffi.reach_android.sendClipboardText
 import uniffi.reach_android.sendFileFromPath
 import uniffi.reach_android.setAllowClipboardSync
 import uniffi.reach_android.setAllowIncomingFiles
+import uniffi.reach_android.setAndroidTrustedPeerPermissions
 import uniffi.reach_android.setDiagnosticSection
 import uniffi.reach_android.startAndroidHostPairing
 import java.io.File
@@ -728,27 +729,105 @@ fun HostTab(
                 icon = Icons.Rounded.Security,
             ) {
                 trustedPeers.forEach { peer ->
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 4.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
+                            .padding(vertical = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(peer.name, style = MaterialTheme.typography.titleSmall)
-                            Text(peer.shortId, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                scope.launch {
-                                    trustedPeers = withContext(Dispatchers.IO) { revokeAndroidTrustedPeer(peer.endpointId) }
-                                    onStatusMessage("Revoked ${peer.name}")
-                                }
-                            },
-                            modifier = Modifier.heightIn(min = 48.dp),
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text("Revoke")
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(peer.name, style = MaterialTheme.typography.titleSmall)
+                                Text(peer.shortId, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    scope.launch {
+                                        trustedPeers = withContext(Dispatchers.IO) { revokeAndroidTrustedPeer(peer.endpointId) }
+                                        onStatusMessage("Revoked ${peer.name}")
+                                    }
+                                },
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) {
+                                Text("Revoke")
+                            }
+                        }
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            FilterChip(
+                                selected = !peer.allowInput,
+                                onClick = {
+                                    scope.launch {
+                                        trustedPeers = withContext(Dispatchers.IO) {
+                                            setAndroidTrustedPeerPermissions(
+                                                peer.endpointId,
+                                                !peer.allowInput,
+                                                peer.allowFiles,
+                                                peer.allowClipboard,
+                                                peer.allowMicGamepads,
+                                            )
+                                        }
+                                    }
+                                },
+                                label = { Text("View-Only") },
+                            )
+                            FilterChip(
+                                selected = peer.allowFiles,
+                                onClick = {
+                                    scope.launch {
+                                        trustedPeers = withContext(Dispatchers.IO) {
+                                            setAndroidTrustedPeerPermissions(
+                                                peer.endpointId,
+                                                peer.allowInput,
+                                                !peer.allowFiles,
+                                                peer.allowClipboard,
+                                                peer.allowMicGamepads,
+                                            )
+                                        }
+                                    }
+                                },
+                                label = { Text("Files") },
+                            )
+                            FilterChip(
+                                selected = peer.allowClipboard,
+                                onClick = {
+                                    scope.launch {
+                                        trustedPeers = withContext(Dispatchers.IO) {
+                                            setAndroidTrustedPeerPermissions(
+                                                peer.endpointId,
+                                                peer.allowInput,
+                                                peer.allowFiles,
+                                                !peer.allowClipboard,
+                                                peer.allowMicGamepads,
+                                            )
+                                        }
+                                    }
+                                },
+                                label = { Text("Clipboard") },
+                            )
+                            FilterChip(
+                                selected = peer.allowMicGamepads,
+                                onClick = {
+                                    scope.launch {
+                                        trustedPeers = withContext(Dispatchers.IO) {
+                                            setAndroidTrustedPeerPermissions(
+                                                peer.endpointId,
+                                                peer.allowInput,
+                                                peer.allowFiles,
+                                                peer.allowClipboard,
+                                                !peer.allowMicGamepads,
+                                            )
+                                        }
+                                    }
+                                },
+                                label = { Text("Mic/Pads") },
+                            )
                         }
                     }
                 }

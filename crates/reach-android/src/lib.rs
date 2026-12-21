@@ -174,6 +174,10 @@ pub struct AndroidTrustedPeerInfo {
     pub name: String,
     pub paired_at_unix: u64,
     pub last_seen_unix: u64,
+    pub allow_input: bool,
+    pub allow_files: bool,
+    pub allow_clipboard: bool,
+    pub allow_mic_gamepads: bool,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -273,6 +277,10 @@ pub struct SessionSnapshot {
     pub mic_status: String,
     pub reconnect_attempt: u32,
     pub reconnect_remaining_secs: u32,
+    pub host_allow_input: bool,
+    pub host_allow_files: bool,
+    pub host_allow_clipboard: bool,
+    pub host_allow_mic_gamepads: bool,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -341,6 +349,10 @@ impl Default for SessionSnapshot {
             mic_status: String::new(),
             reconnect_attempt: 0,
             reconnect_remaining_secs: 0,
+            host_allow_input: true,
+            host_allow_files: true,
+            host_allow_clipboard: true,
+            host_allow_mic_gamepads: true,
         }
     }
 }
@@ -1957,6 +1969,31 @@ async fn run_android_session_attempt(
                                         }
                                     }
                                 }
+                                HostMsg::SessionPermissions {
+                                    allow_input,
+                                    allow_files,
+                                    allow_clipboard,
+                                    allow_mic_gamepads,
+                                } => {
+                                    file_mgr.set_allow_incoming(settings.allow_files && allow_files);
+                                    file_mgr
+                                        .clipboard()
+                                        .set_enabled(settings.allow_clipboard && allow_clipboard);
+                                    if !allow_mic_gamepads {
+                                        drop(mic_in.take());
+                                    }
+                                    if let Ok(mut g) = snapshot.lock() {
+                                        g.host_allow_input = allow_input;
+                                        g.host_allow_files = allow_files;
+                                        g.host_allow_clipboard = allow_clipboard;
+                                        g.host_allow_mic_gamepads = allow_mic_gamepads;
+                                        if !allow_mic_gamepads {
+                                            g.mic_enabled = false;
+                                            g.mic_active = false;
+                                            g.mic_status = "Mic disabled by host".into();
+                                        }
+                                    }
+                                }
                                 HostMsg::StreamStart { codec, width, height, refresh_mhz, .. } => {
                                     session_established = true;
                                     current_codec = codec;
@@ -3226,6 +3263,23 @@ pub fn revoke_android_trusted_peer(
     endpoint_id: String,
 ) -> Result<Vec<AndroidTrustedPeerInfo>, ReachCoreError> {
     host::revoke_trusted_peer(endpoint_id)
+}
+
+#[uniffi::export]
+pub fn set_android_trusted_peer_permissions(
+    endpoint_id: String,
+    allow_input: bool,
+    allow_files: bool,
+    allow_clipboard: bool,
+    allow_mic_gamepads: bool,
+) -> Result<Vec<AndroidTrustedPeerInfo>, ReachCoreError> {
+    host::set_trusted_peer_permissions(
+        endpoint_id,
+        allow_input,
+        allow_files,
+        allow_clipboard,
+        allow_mic_gamepads,
+    )
 }
 
 #[uniffi::export]

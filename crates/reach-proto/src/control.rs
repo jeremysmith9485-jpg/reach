@@ -262,6 +262,13 @@ pub enum HostMsg {
     },
     /// Host's LAN hardware MAC address(es) for Wake-on-LAN (e.g. `["AA:BB:CC:DD:EE:FF"]`).
     HostNetworkInfo { wol_macs: Vec<String> },
+    /// Effective per-device permissions enforced by the host (sent on connect and on live updates).
+    SessionPermissions {
+        allow_input: bool,
+        allow_files: bool,
+        allow_clipboard: bool,
+        allow_mic_gamepads: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -663,5 +670,20 @@ mod tests {
             out.push(m);
         }
         assert_eq!(out, msgs);
+    }
+
+    #[test]
+    fn session_permissions_roundtrip() {
+        let msg = HostMsg::SessionPermissions {
+            allow_input: false,
+            allow_files: true,
+            allow_clipboard: false,
+            allow_mic_gamepads: false,
+        };
+        let mut wire = Vec::new();
+        encode_frame(&msg, &mut wire).unwrap();
+        let mut dec = FrameDecoder::new();
+        dec.push(&wire);
+        assert_eq!(dec.next::<HostMsg>().unwrap(), Some(msg));
     }
 }

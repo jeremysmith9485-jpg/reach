@@ -16,8 +16,8 @@ use reach_media::audio::{peak_dbfs, AudioOpusDecoder};
 use reach_media::presenter_assets::{
     compute_aspect_fit_rect, map_window_point_to_overlay, render_clickable_quick_menu,
     render_corner_pill_overlay, render_reconnecting_overlay, render_stats_overlay,
-    render_toast_overlay, OverlayPlacement, QuickMenuAction, QuickMenuLayout, QuickMenuOverlayData,
-    StatsOverlayData, CORNER_PILL_HEIGHT, CORNER_PILL_WIDTH,
+    render_toast_overlay, render_view_only_badge_overlay, OverlayPlacement, QuickMenuAction,
+    QuickMenuLayout, QuickMenuOverlayData, StatsOverlayData, CORNER_PILL_HEIGHT, CORNER_PILL_WIDTH,
 };
 use reach_media::{create_decoder_with_d3d11_hdr, supported_client_codecs, DecodedFrame};
 use reach_net::fec::Reassembler;
@@ -103,6 +103,12 @@ enum HostEvent {
         detail: String,
     },
     Reconnected,
+    SessionPermissions {
+        allow_input: bool,
+        allow_files: bool,
+        allow_clipboard: bool,
+        allow_mic_gamepads: bool,
+    },
 }
 
 type SessionConnSlot = Arc<Mutex<Option<(iroh::endpoint::Connection, tokio::runtime::Handle)>>>;
@@ -406,6 +412,10 @@ struct WindowState {
     is_local_loopback: bool,
     live_resize: bool,
     forward_input: bool,
+    host_allow_input: bool,
+    host_allow_files: bool,
+    host_allow_clipboard: bool,
+    host_allow_mic_gamepads: bool,
     forward_all_kb: bool,
     focused: bool,
     mute_speakers: bool,
@@ -461,6 +471,7 @@ impl WindowState {
         let color_lbl = self.presenter.color_path_label();
         let lock_tag = if self.pointer_lock.locked { " [LOCKED]" } else { "" };
         let fw_tag = if self.forward_all_kb { " [FW-ALL]" } else { "" };
+        let vo_tag = if !self.host_allow_input { " [VIEW-ONLY]" } else { "" };
         let target_tag = if self.remote_active_label.is_empty() {
             String::new()
         } else {
@@ -472,7 +483,7 @@ impl WindowState {
             .map(|(attempt, rem, _)| format!(" | RECONNECTING #{attempt} ({rem}s)"))
             .unwrap_or_default();
         let new_title = format!(
-            "{}{} | {} | {} | {} fps ({}Hz){} | {}{}{}{}{}  (Ctrl+Alt+H menu)",
+            "{}{} | {} | {} | {} fps ({}Hz){} | {}{}{}{}{}{}  (Ctrl+Alt+H menu)",
             snap.base_title,
             target_tag,
             mode_lbl,
@@ -480,9 +491,16 @@ impl WindowState {
             snap.fps,
             snap.stream_refresh_hz,
             if snap.stream_hdr { " HDR10" } else { "" },
-            if self.forward_input { "Input:ON" } else { "Input:OFF" },
+            if !self.host_allow_input {
+                "VIEW-ONLY"
+            } else if self.forward_input {
+                "Input:ON"
+            } else {
+                "Input:OFF"
+            },
             lock_tag,
             fw_tag,
+            vo_tag,
             if self.mute_speakers { " [Muted]" } else { "" },
             reconn_tag,
         );
@@ -499,6 +517,7 @@ impl WindowState {
             || self.quick_menu_open
             || self.show_overlay
             || self.toast.is_some()
+            || !self.host_allow_input
             || show_pill;
         if want_overlay && need_ov {
             let path_label = if let Some(err) = &snap.error {
@@ -592,6 +611,7 @@ impl WindowState {
                     inbox_label,
                     active_transfers,
                     is_local_loopback: self.is_local_loopback,
+                    view_only: !self.host_allow_input,
                     hovered: self.quick_menu_hovered,
                 };
                 let (surf, layout) = render_clickable_quick_menu(&qdata);
@@ -648,6 +668,8 @@ impl WindowState {
                 render_stats_overlay(&ov_data)
             } else if let Some((title, detail, accent, _)) = &self.toast {
                 render_toast_overlay(title, detail, *accent)
+            } else if !self.host_allow_input {
+                render_view_only_badge_overlay()
             } else if show_pill {
                 render_corner_pill_overlay(self.corner_pill_hovered)
             } else {
@@ -1100,6 +1122,10 @@ fn run_d3d11_window(
         is_local_loopback,
         live_resize: prefs.live_resize,
         forward_input: !is_local_loopback,
+        host_allow_input: true,
+        host_allow_files: true,
+        host_allow_clipboard: true,
+        host_allow_mic_gamepads: true,
         forward_all_kb: false,
         focused: true,
         mute_speakers: mute_initial,
@@ -1226,7 +1252,11 @@ extern "system" fn viewer_wnd_proc(
                         HostEvent::MouseMode(mode) => {
                             st.pointer_lock.host_mode = mode;
                             if !st.is_local_loopback {
-                                st.pointer_lock.sync_lock(hwnd, st.forward_input, st.focused);
+                                st.pointer_lock.sync_lock(
+                                    hwnd,
+                                    st.forward_input && st.host_allow_input,
+                                    st.focused,
+                                );
                             }
                             if !st.pointer_lock.locked {
                                 st.rel_history.clear();
@@ -1292,6 +1322,45 @@ extern "system" fn viewer_wnd_proc(
                         }
                         HostEvent::Reconnected => {
                             st.show_toast("Connection", "Reconnected", [56, 200, 140, 255]);
+                            st.sync_overlay_and_title(true);
+                            st.present_now();
+                        }
+                        HostEvent::SessionPermissions {
+                            allow_input,
+                            allow_files,
+                            allow_clipboard,
+                            allow_mic_gamepads,
+                        } => {
+                            let prev_input = st.host_allow_input;
+                            st.host_allow_input = allow_input;
+                            st.host_allow_files = allow_files;
+                            st.host_allow_clipboard = allow_clipboard;
+                            st.host_allow_mic_gamepads = allow_mic_gamepads;
+                            if !allow_input {
+                                st.left_btn_down = false;
+                                st.forward_all_kb = false;
+                                st.ll_hook.uninstall();
+                                st.pointer_lock.release();
+                                st.rel_history.clear();
+                                st.release_held();
+                                st.cursor_cache.apply_now(false, !st.is_local_loopback);
+                            }
+                            if prev_input != allow_input {
+                                if !allow_input {
+                                    st.show_toast(
+                                        "View-Only",
+                                        "Host disabled remote input for this device",
+                                        [251, 191, 36, 255],
+                                    );
+                                } else {
+                                    st.show_toast(
+                                        "Permissions",
+                                        "Remote input restored by host",
+                                        [56, 200, 140, 255],
+                                    );
+                                }
+                            }
+                            st.mark_overlay_dirty();
                             st.sync_overlay_and_title(true);
                             st.present_now();
                         }
@@ -1527,7 +1596,8 @@ extern "system" fn viewer_wnd_proc(
             WM_SETFOCUS => {
                 st.focused = true;
                 if !st.is_local_loopback {
-                    st.pointer_lock.sync_lock(hwnd, st.forward_input, true);
+                    st.pointer_lock
+                        .sync_lock(hwnd, st.forward_input && st.host_allow_input, true);
                 }
                 LRESULT(0)
             }
@@ -1543,7 +1613,12 @@ extern "system" fn viewer_wnd_proc(
                 LRESULT(0)
             }
             WM_INPUT => {
-                if st.focused && st.forward_input && st.pointer_lock.locked && !st.is_local_loopback {
+                if st.focused
+                    && st.forward_input
+                    && st.host_allow_input
+                    && st.pointer_lock.locked
+                    && !st.is_local_loopback
+                {
                     if let Some((dx, dy)) = parse_raw_mouse_delta(lparam) {
                         if let Some(rel) = st.rel_history.push_delta(dx, dy) {
                             let _ = st.to_net.send(ToNet::MouseRel(rel));
@@ -1606,7 +1681,7 @@ extern "system" fn viewer_wnd_proc(
                         st.tracking_leave = true;
                     }
                 }
-                if st.forward_input && !st.pointer_lock.locked {
+                if st.forward_input && st.host_allow_input && !st.pointer_lock.locked {
                     let (nx, ny) = st.map_point_norm(x, y);
                     st.abs_seq = st.abs_seq.wrapping_add(1);
                     let _ = st.to_net.send(ToNet::MouseAbs(MouseAbs {
@@ -1621,6 +1696,7 @@ extern "system" fn viewer_wnd_proc(
                 st.tracking_leave = false;
                 if !st.is_local_loopback
                     && st.forward_input
+                    && st.host_allow_input
                     && !st.pointer_lock.locked
                     && st.left_btn_down
                     && st.drag_out_probe_last.elapsed() >= Duration::from_millis(250)
@@ -1683,7 +1759,7 @@ extern "system" fn viewer_wnd_proc(
                 } else if msg == WM_LBUTTONUP {
                     st.left_btn_down = false;
                 }
-                if st.forward_input {
+                if st.forward_input && st.host_allow_input {
                     let (btn, down) = match msg {
                         WM_LBUTTONDOWN => (MouseButton::Left, true),
                         WM_LBUTTONUP => (MouseButton::Left, false),
@@ -1706,7 +1782,7 @@ extern "system" fn viewer_wnd_proc(
                 if st.quick_menu_open {
                     return LRESULT(0);
                 }
-                if st.forward_input {
+                if st.forward_input && st.host_allow_input {
                     let dy = ((wparam.0 >> 16) as u16 as i16) as i32;
                     if dy != 0 {
                         let _ = st.to_net.send(ToNet::Ctrl(ClientMsg::Scroll { dx: 0, dy }));
@@ -1718,7 +1794,7 @@ extern "system" fn viewer_wnd_proc(
                 if st.quick_menu_open {
                     return LRESULT(0);
                 }
-                if st.forward_input {
+                if st.forward_input && st.host_allow_input {
                     let dx = ((wparam.0 >> 16) as u16 as i16) as i32;
                     if dx != 0 {
                         let _ = st.to_net.send(ToNet::Ctrl(ClientMsg::Scroll { dx, dy: 0 }));
@@ -1790,7 +1866,11 @@ extern "system" fn viewer_wnd_proc(
                             st.quick_menu_open = false;
                             let next = st.pointer_lock.cycle_policy();
                             let _ = st.to_net.send(ToNet::Ctrl(ClientMsg::SetMouseModePolicy(next)));
-                            st.pointer_lock.sync_lock(hwnd, st.forward_input, st.focused);
+                            st.pointer_lock.sync_lock(
+                                hwnd,
+                                st.forward_input && st.host_allow_input,
+                                st.focused,
+                            );
                             if !st.pointer_lock.locked {
                                 st.rel_history.clear();
                                 st.cursor_cache
@@ -1948,7 +2028,11 @@ extern "system" fn viewer_wnd_proc(
                             // Ctrl+Alt+M -> Cycle mouse mode (Auto / ForceRelative / ForceAbsolute)
                             let next = st.pointer_lock.cycle_policy();
                             let _ = st.to_net.send(ToNet::Ctrl(ClientMsg::SetMouseModePolicy(next)));
-                            st.pointer_lock.sync_lock(hwnd, st.forward_input, st.focused);
+                            st.pointer_lock.sync_lock(
+                                hwnd,
+                                st.forward_input && st.host_allow_input,
+                                st.focused,
+                            );
                             if !st.pointer_lock.locked {
                                 st.rel_history.clear();
                                 st.cursor_cache
@@ -1960,6 +2044,15 @@ extern "system" fn viewer_wnd_proc(
                             true
                         }
                         0x4B if !st.is_local_loopback => {
+                            if !st.host_allow_input {
+                                st.show_toast(
+                                    "View-Only",
+                                    "Host disabled remote input for this device",
+                                    [251, 191, 36, 255],
+                                );
+                                st.present_now();
+                                return LRESULT(0);
+                            }
                             // Ctrl+Alt+K -> Toggle Forward-All keyboard hook (Win / Alt+Tab)
                             if st.forward_all_kb {
                                 st.forward_all_kb = false;
@@ -2090,7 +2183,7 @@ extern "system" fn viewer_wnd_proc(
                 if st.quick_menu_open {
                     return LRESULT(0);
                 }
-                if st.forward_input && !repeat {
+                if st.forward_input && st.host_allow_input && !repeat {
                     if let Some(hid) = win_scancode_to_hid(sc, ext) {
                         if down {
                             st.held_keys.insert(hid);
@@ -2879,6 +2972,25 @@ async fn run_viewer_attempt(
                                             }
                                         }
                                     }
+                                }
+                                HostMsg::SessionPermissions {
+                                    allow_input,
+                                    allow_files,
+                                    allow_clipboard,
+                                    allow_mic_gamepads,
+                                } => {
+                                    if let Some(mgr) = shared.lock().ok().and_then(|g| g.file_mgr.clone()) {
+                                        mgr.set_allow_incoming(prefs.allow_files && allow_files);
+                                        mgr.clipboard()
+                                            .set_enabled(prefs.allow_clipboard && allow_clipboard);
+                                    }
+                                    let _ = host_ev_tx.send(HostEvent::SessionPermissions {
+                                        allow_input,
+                                        allow_files,
+                                        allow_clipboard,
+                                        allow_mic_gamepads,
+                                    });
+                                    post_host_event(&hwnd_raw);
                                 }
                                 HostMsg::StreamStart { codec, width, height, refresh_mhz, .. } => {
                                     if !session_established {

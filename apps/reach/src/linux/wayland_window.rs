@@ -19,8 +19,9 @@ use reach_input::{evdev_to_hid, HID_LEFT_META, HID_RIGHT_META};
 use reach_media::presenter_assets::{
     blend_overlay_into_bgra, map_window_point_to_overlay, render_clickable_quick_menu,
     render_corner_pill_overlay, render_reconnecting_overlay, render_stats_overlay,
-    render_toast_overlay, OverlayPlacement, OverlaySurface, QuickMenuAction, QuickMenuLayout,
-    QuickMenuOverlayData, StatsOverlayData, CORNER_PILL_HEIGHT, CORNER_PILL_WIDTH,
+    render_toast_overlay, render_view_only_badge_overlay, OverlayPlacement, OverlaySurface,
+    QuickMenuAction, QuickMenuLayout, QuickMenuOverlayData, StatsOverlayData, CORNER_PILL_HEIGHT,
+    CORNER_PILL_WIDTH,
 };
 use reach_media::{nvdec, DecodedFrame, ExternalNv12SlotDesc, VideoDecoder};
 use reach_net::fec::Reassembler;
@@ -404,6 +405,10 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         held_ctrl: false,
         held_alt: false,
         forward_super: false,
+        host_allow_input: true,
+        host_allow_files: true,
+        host_allow_clipboard: true,
+        host_allow_mic_gamepads: true,
         policy: MouseModePolicy::Auto,
         abs_seq: 0,
         rel_seq: 0,
@@ -1930,6 +1935,10 @@ struct App {
     held_ctrl: bool,
     held_alt: bool,
     forward_super: bool,
+    host_allow_input: bool,
+    host_allow_files: bool,
+    host_allow_clipboard: bool,
+    host_allow_mic_gamepads: bool,
     policy: MouseModePolicy,
     abs_seq: u32,
     rel_seq: u32,
@@ -2108,13 +2117,75 @@ impl App {
                 self.apply_cursor();
             }
             HostMsg::MouseMode(mode) => {
-                let want = match self.policy {
-                    MouseModePolicy::Auto => mode == MouseMode::Relative,
-                    MouseModePolicy::ForceAbsolute => false,
-                    MouseModePolicy::ForceRelative => true,
-                };
-                self.set_pointer_lock(want, qh);
+                if self.host_allow_input {
+                    let want = match self.policy {
+                        MouseModePolicy::Auto => mode == MouseMode::Relative,
+                        MouseModePolicy::ForceAbsolute => false,
+                        MouseModePolicy::ForceRelative => true,
+                    };
+                    self.set_pointer_lock(want, qh);
+                }
                 self.overlay_dirty = true;
+            }
+            HostMsg::SessionPermissions {
+                allow_input,
+                allow_files,
+                allow_clipboard,
+                allow_mic_gamepads,
+            } => {
+                let prev_input = self.host_allow_input;
+                self.host_allow_input = allow_input;
+                self.host_allow_files = allow_files;
+                self.host_allow_clipboard = allow_clipboard;
+                self.host_allow_mic_gamepads = allow_mic_gamepads;
+                if let Some(mgr) = self.shared.lock().ok().and_then(|g| g.file_mgr.clone()) {
+                    mgr.set_allow_incoming(allow_files);
+                    mgr.clipboard().set_enabled(allow_clipboard);
+                }
+                if !allow_input {
+                    self.left_button_down = false;
+                    self.forward_super = false;
+                    self.set_pointer_lock(false, qh);
+                    self.rel_history.clear();
+                    self.rel_rem = (0.0, 0.0);
+                    self.send_ctrl(ClientMsg::ReleaseAll);
+                }
+                if !allow_mic_gamepads {
+                    self.mic_enabled.store(false, Ordering::Release);
+                }
+                let host_lbl = if self.base_host_name.is_empty() {
+                    "Host"
+                } else {
+                    &self.base_host_name
+                };
+                let vo_tag = if !allow_input { " [VIEW-ONLY]" } else { "" };
+                if self.remote_active_label.is_empty() {
+                    self.window.set_title(&format!("Reach — {host_lbl}{vo_tag}"));
+                } else {
+                    self.window.set_title(&format!(
+                        "Reach — {host_lbl} [{}]{vo_tag}",
+                        self.remote_active_label
+                    ));
+                }
+                if prev_input != allow_input {
+                    if !allow_input {
+                        self.show_toast(
+                            "View-Only",
+                            "Host disabled remote input for this device",
+                            [251, 191, 36, 255],
+                        );
+                    } else {
+                        self.show_toast(
+                            "Permissions",
+                            "Remote input restored by host",
+                            [56, 200, 140, 255],
+                        );
+                    }
+                }
+                self.overlay_dirty = true;
+                if self.is_live {
+                    self.draw_live(qh);
+                }
             }
             HostMsg::ResizeFrozen(frozen) => {
                 tracing::info!("host resize_frozen={frozen}");
@@ -2668,6 +2739,7 @@ impl App {
             inbox_label,
             active_transfers,
             is_local_loopback: !self.is_live,
+            view_only: !self.host_allow_input,
             hovered: self.quick_menu_hovered,
         }
     }
@@ -2744,6 +2816,7 @@ impl App {
                 || self.quick_menu_open
                 || self.overlay_enabled
                 || self.toast.is_some()
+                || !self.host_allow_input
                 || show_pill;
             let mut ov_dirty = self.overlay_dirty;
             if want_overlay && (self.overlay_dirty || self.overlay_surface.is_none()) {
@@ -2764,6 +2837,8 @@ impl App {
                     render_stats_overlay(&data)
                 } else if let Some((title, detail, accent, _)) = &self.toast {
                     render_toast_overlay(title, detail, *accent)
+                } else if !self.host_allow_input {
+                    render_view_only_badge_overlay()
                 } else if show_pill {
                     render_corner_pill_overlay(self.corner_pill_hovered)
                 } else {
@@ -2843,6 +2918,7 @@ impl App {
             || self.quick_menu_open
             || self.overlay_enabled
             || self.toast.is_some()
+            || !self.host_allow_input
             || show_pill;
         if want_overlay && (self.overlay_dirty || self.overlay_surface.is_none()) {
             let surface = if let Some((attempt, rem, detail)) = &self.reconnecting {
@@ -2862,6 +2938,8 @@ impl App {
                 render_stats_overlay(&data)
             } else if let Some((title, detail, accent, _)) = &self.toast {
                 render_toast_overlay(title, detail, *accent)
+            } else if !self.host_allow_input {
+                render_view_only_badge_overlay()
             } else {
                 render_corner_pill_overlay(self.corner_pill_hovered)
             };
@@ -3302,16 +3380,18 @@ impl PointerHandler for App {
                     if !self.pointer_lock_wanted {
                         self.offline_abs_events += 1;
                         if self.is_live {
-                            let (x_norm, y_norm) =
-                                self.norm_from_surface(ev.position.0, ev.position.1);
-                            self.last_abs_norm = (x_norm, y_norm);
-                            self.abs_seq = self.abs_seq.wrapping_add(1);
-                            if let Some(tx) = &self.to_net {
-                                let _ = tx.send(WaylandToNet::MouseAbs(MouseAbs {
-                                    seq: self.abs_seq,
-                                    x: x_norm,
-                                    y: y_norm,
-                                }));
+                            if self.host_allow_input {
+                                let (x_norm, y_norm) =
+                                    self.norm_from_surface(ev.position.0, ev.position.1);
+                                self.last_abs_norm = (x_norm, y_norm);
+                                self.abs_seq = self.abs_seq.wrapping_add(1);
+                                if let Some(tx) = &self.to_net {
+                                    let _ = tx.send(WaylandToNet::MouseAbs(MouseAbs {
+                                        seq: self.abs_seq,
+                                        x: x_norm,
+                                        y: y_norm,
+                                    }));
+                                }
                             }
                         } else if self.last_offline_report.elapsed() >= Duration::from_secs(1) {
                             self.last_offline_report = Instant::now();
@@ -3391,7 +3471,9 @@ impl PointerHandler for App {
                         _ => None,
                     };
                     if let Some(b) = btn {
-                        self.send_ctrl(ClientMsg::Button { button: b, down });
+                        if self.host_allow_input {
+                            self.send_ctrl(ClientMsg::Button { button: b, down });
+                        }
                     }
                 }
                 PointerEventKind::Axis { ref horizontal, ref vertical, .. } => {
@@ -3409,7 +3491,9 @@ impl PointerHandler for App {
                         (horizontal.absolute * 12.0) as i32
                     };
                     if dx != 0 || dy != 0 {
-                        self.send_ctrl(ClientMsg::Scroll { dx, dy });
+                        if self.host_allow_input {
+                            self.send_ctrl(ClientMsg::Scroll { dx, dy });
+                        }
                     }
                 }
             }
@@ -3443,6 +3527,9 @@ impl RelativePointerHandler for App {
             return;
         }
         if self.is_live {
+            if !self.host_allow_input {
+                return;
+            }
             self.rel_rem.0 += ev.delta_unaccel.0;
             self.rel_rem.1 += ev.delta_unaccel.1;
             let dx = self.rel_rem.0.trunc() as i16;
@@ -3830,7 +3917,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                 }
 
                 if app.is_live {
-                    if app.quick_menu_open {
+                    if app.quick_menu_open || !app.host_allow_input {
                         return;
                     }
                     if let Some(usage) = evdev_to_hid(key) {

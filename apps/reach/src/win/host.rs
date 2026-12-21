@@ -13,7 +13,7 @@ use reach_net::discovery::LanBroadcaster;
 use reach_net::fec::{FrameMeta, Packetizer, PacketizerConfig};
 use reach_net::ticket::ConnectionTicket;
 use reach_net::trust::{
-    now_unix_secs, short_id, PairingSession, PairingTicket, TrustedPeerStore,
+    now_unix_secs, short_id, PairingSession, PairingTicket, PeerPermissions, TrustedPeerStore,
 };
 use reach_proto::control::{
     encode_frame, CaptureTarget, ClientCaps, ClientMsg, Codec, ColorTransfer, DisplayRequest,
@@ -46,6 +46,7 @@ pub struct HostAuth {
     pub active_peer_id: Option<String>,
     pub active_cancel: Option<Arc<AtomicBool>>,
     pub active_tx: Option<mpsc::UnboundedSender<HostMsg>>,
+    pub active_perms: Option<Arc<Mutex<PeerPermissions>>>,
 }
 
 pub type HostAuthHandle = Arc<Mutex<HostAuth>>;
@@ -60,6 +61,7 @@ impl HostAuth {
             active_peer_id: None,
             active_cancel: None,
             active_tx: None,
+            active_perms: None,
         }
     }
 }
@@ -162,6 +164,7 @@ impl HostController {
         let cancel = if kick { a.active_cancel.take() } else { None };
         if kick {
             a.active_peer_id = None;
+            a.active_perms = None;
         }
         drop(a);
 
@@ -184,6 +187,47 @@ impl HostController {
         Ok(())
     }
 
+    pub fn update_peer_permissions(
+        &self,
+        endpoint_id: &str,
+        perms: PeerPermissions,
+        shared: &SharedHandle,
+    ) -> Result<()> {
+        let mut a = self.auth.lock().unwrap();
+        let _ = a.store.set_permissions(endpoint_id, perms)?;
+        let peers = a.store.peers().to_vec();
+        let live_tx = if a.active_peer_id.as_deref() == Some(endpoint_id) {
+            if let Some(ap) = &a.active_perms {
+                *ap.lock().unwrap() = perms;
+            }
+            a.active_tx.clone()
+        } else {
+            None
+        };
+        drop(a);
+
+        if let Some(tx) = live_tx {
+            let _ = tx.send(HostMsg::SessionPermissions {
+                allow_input: perms.allow_input,
+                allow_files: perms.allow_files,
+                allow_clipboard: perms.allow_clipboard,
+                allow_mic_gamepads: perms.allow_mic_gamepads,
+            });
+        }
+        if let Ok(mut g) = shared.lock() {
+            g.trusted_peers = peers;
+        }
+        tracing::info!(
+            "updated permissions for {}: input={} files={} clip={} mic_gp={}",
+            short_id(endpoint_id),
+            perms.allow_input,
+            perms.allow_files,
+            perms.allow_clipboard,
+            perms.allow_mic_gamepads
+        );
+        Ok(())
+    }
+
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
@@ -200,6 +244,28 @@ pub fn revoke_peer_offline(endpoint_id: &str, shared: &SharedHandle) -> Result<(
         g.trusted_peers = peers;
     }
     tracing::info!("revoked trusted peer (offline) {}", short_id(endpoint_id));
+    Ok(())
+}
+
+pub fn update_peer_permissions_offline(
+    endpoint_id: &str,
+    perms: PeerPermissions,
+    shared: &SharedHandle,
+) -> Result<()> {
+    let mut store = TrustedPeerStore::load(identity::trusted_peers_path(false))?;
+    let _ = store.set_permissions(endpoint_id, perms)?;
+    let peers = store.peers().to_vec();
+    if let Ok(mut g) = shared.lock() {
+        g.trusted_peers = peers;
+    }
+    tracing::info!(
+        "updated permissions (offline) for {}: input={} files={} clip={} mic_gp={}",
+        short_id(endpoint_id),
+        perms.allow_input,
+        perms.allow_files,
+        perms.allow_clipboard,
+        perms.allow_mic_gamepads
+    );
     Ok(())
 }
 
@@ -494,6 +560,7 @@ async fn run_host(
         a.active_peer_id = None;
         a.active_tx = None;
         a.active_cancel = None;
+        a.active_perms = None;
     }
     ep.close().await;
     if is_service {
@@ -654,6 +721,13 @@ async fn handle_incoming_conn(
         a.store.touch_last_seen(&peer_id);
     }
 
+    let initial_perms = if is_loopback {
+        PeerPermissions::full_access()
+    } else {
+        auth.lock().unwrap().store.permissions_for(&peer_id)
+    };
+    let active_perms = Arc::new(Mutex::new(initial_perms));
+
     // Case 4: Authorized session takeover — hold slot mutex so previous session drains & releases
     // WGC/AMF/WASAPI/SoloGuard completely before new session starts!
     let (sess_stop, taken_over, msg_tx, msg_rx, done_tx) = {
@@ -684,6 +758,7 @@ async fn handle_incoming_conn(
             a.active_peer_id = Some(peer_id);
             a.active_cancel = Some(sess_stop.clone());
             a.active_tx = Some(msg_tx.clone());
+            a.active_perms = Some(active_perms.clone());
         }
         (sess_stop, taken_over, msg_tx, msg_rx, done_tx)
     };
@@ -703,6 +778,7 @@ async fn handle_incoming_conn(
         stop_master,
         msg_tx,
         msg_rx,
+        active_perms,
         egui_ctx.clone(),
         is_service,
         is_loopback,
@@ -727,6 +803,7 @@ async fn handle_incoming_conn(
             a.active_peer_id = None;
             a.active_cancel = None;
             a.active_tx = None;
+            a.active_perms = None;
         }
     }
     if is_service {
@@ -895,6 +972,7 @@ async fn handle_session(
     master_stop: Arc<AtomicBool>,
     msg_tx: mpsc::UnboundedSender<HostMsg>,
     mut msg_rx: mpsc::UnboundedReceiver<HostMsg>,
+    active_perms: Arc<Mutex<PeerPermissions>>,
     egui_ctx: Option<egui::Context>,
     is_service: bool,
     is_loopback: bool,
@@ -1007,9 +1085,16 @@ async fn handle_session(
         (dev, is_virt, None, None)
     };
 
+    let initial_perms = *active_perms.lock().unwrap();
     let _ = msg_tx.send(HostMsg::Welcome {
         version: reach_proto::PROTOCOL_VERSION,
         host_name: host_computer_name(),
+    });
+    let _ = msg_tx.send(HostMsg::SessionPermissions {
+        allow_input: initial_perms.allow_input,
+        allow_files: initial_perms.allow_files,
+        allow_clipboard: initial_perms.allow_clipboard,
+        allow_mic_gamepads: initial_perms.allow_mic_gamepads,
     });
     let wol_macs = collect_local_wol_macs();
     if !wol_macs.is_empty() {
@@ -1086,13 +1171,12 @@ async fn handle_session(
     let requested_target: Arc<Mutex<Option<CaptureTarget>>> = Arc::new(Mutex::new(None));
     let list_sources_now = Arc::new(AtomicBool::new(false));
     let capture_cursor = Arc::new(AtomicBool::new(!caps.cursor_forwarding));
-    let (file_bridge, dnd_bridge) = match shared
-        .lock()
-        .ok()
-        .and_then(|g| g.file_mgr.clone())
-    {
+    let session_file_mgr = shared.lock().ok().and_then(|g| g.file_mgr.clone());
+    let (file_bridge, dnd_bridge) = match session_file_mgr.clone() {
         Some(mgr) => {
-            mgr.clipboard().set_enabled(settings.allow_clipboard);
+            mgr.set_allow_incoming(initial_perms.allow_files);
+            mgr.clipboard()
+                .set_enabled(settings.allow_clipboard && initial_perms.allow_clipboard);
             let (tx, bridge) = crate::net_cfg::FileSessionBridge::start(
                 Arc::clone(&mgr),
                 conn.clone(),
@@ -1129,6 +1213,7 @@ async fn handle_session(
         let shared_dgram = shared.clone();
         let ctx_dgram = egui_ctx.clone();
         let active_input_rect_dgram = active_input_rect.clone();
+        let active_perms_dgram = active_perms.clone();
         let sess_stop = sess_stop.clone();
         let master_stop = master_stop.clone();
         tokio::spawn(async move {
@@ -1136,60 +1221,72 @@ async fn handle_session(
             let mut last_mic_stats = Instant::now();
             while !sess_stop.load(Ordering::Relaxed) && !master_stop.load(Ordering::Relaxed) {
                 let Ok(d) = conn.read_datagram().await else { break };
+                let perms = *active_perms_dgram.lock().unwrap();
                 if is_service && last_desktop_attach.elapsed() > Duration::from_secs(1) {
                     last_desktop_attach = Instant::now();
                     crate::win::service::attach_to_input_desktop();
                 }
                 match datagram::kind_of(&d) {
                     Ok(DatagramKind::MouseAbs) => {
-                        if let Ok(m) = MouseAbs::decode(&d) {
-                            let mon_rect = *active_input_rect_dgram.lock().unwrap();
-                            injector.lock().unwrap().inject_abs(m, mon_rect);
+                        if perms.allow_input {
+                            if let Ok(m) = MouseAbs::decode(&d) {
+                                let mon_rect = *active_input_rect_dgram.lock().unwrap();
+                                injector.lock().unwrap().inject_abs(m, mon_rect);
+                            }
                         }
                     }
                     Ok(DatagramKind::MouseRel) => {
-                        if let Ok(m) = MouseRel::decode(&d) {
-                            injector.lock().unwrap().inject_rel(&m);
+                        if perms.allow_input {
+                            if let Ok(m) = MouseRel::decode(&d) {
+                                injector.lock().unwrap().inject_rel(&m);
+                            }
                         }
                     }
                     Ok(DatagramKind::GamepadState) => {
-                        if let Some(gp) = &gamepad_dgram {
-                            if let Ok(m) = GamepadStateDatagram::decode(&d) {
-                                let report = GamepadReport {
-                                    buttons: m.buttons,
-                                    left_trigger: m.left_trigger,
-                                    right_trigger: m.right_trigger,
-                                    thumb_lx: m.thumb_lx,
-                                    thumb_ly: m.thumb_ly,
-                                    thumb_rx: m.thumb_rx,
-                                    thumb_ry: m.thumb_ry,
-                                };
-                                let _ = gp.lock().unwrap().submit_datagram(m.pad_id, m.seq, report);
+                        if perms.allow_mic_gamepads {
+                            if let Some(gp) = &gamepad_dgram {
+                                if let Ok(m) = GamepadStateDatagram::decode(&d) {
+                                    let report = GamepadReport {
+                                        buttons: m.buttons,
+                                        left_trigger: m.left_trigger,
+                                        right_trigger: m.right_trigger,
+                                        thumb_lx: m.thumb_lx,
+                                        thumb_ly: m.thumb_ly,
+                                        thumb_rx: m.thumb_rx,
+                                        thumb_ry: m.thumb_ry,
+                                    };
+                                    let _ = gp
+                                        .lock()
+                                        .unwrap()
+                                        .submit_datagram(m.pad_id, m.seq, report);
+                                }
                             }
                         }
                     }
                     Ok(DatagramKind::MicAudio) => {
-                        if let Ok((hdr, opus_bytes)) = MicAudioHeader::decode(&d) {
-                            let rep = {
-                                let mut g = mic_dgram.lock().unwrap();
-                                if let Some(router) = g.as_mut() {
-                                    router.on_datagram(hdr.seq, opus_bytes);
-                                    if last_mic_stats.elapsed() >= Duration::from_secs(1) {
-                                        last_mic_stats = Instant::now();
-                                        Some(router.status_line())
+                        if perms.allow_mic_gamepads {
+                            if let Ok((hdr, opus_bytes)) = MicAudioHeader::decode(&d) {
+                                let rep = {
+                                    let mut g = mic_dgram.lock().unwrap();
+                                    if let Some(router) = g.as_mut() {
+                                        router.on_datagram(hdr.seq, opus_bytes);
+                                        if last_mic_stats.elapsed() >= Duration::from_secs(1) {
+                                            last_mic_stats = Instant::now();
+                                            Some(router.status_line())
+                                        } else {
+                                            None
+                                        }
                                     } else {
                                         None
                                     }
-                                } else {
-                                    None
+                                };
+                                if let Some(line) = rep {
+                                    reach_log::set_section("Live Host Virtual Mic", &line);
+                                    if let Ok(mut sg) = shared_dgram.lock() {
+                                        sg.host_mic_stats = line;
+                                    }
+                                    request_repaint(ctx_dgram.as_ref());
                                 }
-                            };
-                            if let Some(line) = rep {
-                                reach_log::set_section("Live Host Virtual Mic", &line);
-                                if let Ok(mut sg) = shared_dgram.lock() {
-                                    sg.host_mic_stats = line;
-                                }
-                                request_repaint(ctx_dgram.as_ref());
                             }
                         }
                     }
@@ -1231,6 +1328,7 @@ async fn handle_session(
         let requested_target_ctrl = requested_target.clone();
         let list_sources_ctrl = list_sources_now.clone();
         let capture_cursor_ctrl = capture_cursor.clone();
+        let active_perms_ctrl = active_perms.clone();
         let dnd_ctrl = dnd_bridge.clone();
         tokio::spawn(async move {
             let mut buf = [0u8; 8192];
@@ -1241,6 +1339,7 @@ async fn handle_session(
                 };
                 decoder.push(&buf[..n]);
                 while let Ok(Some(msg)) = decoder.next::<ClientMsg>() {
+                    let perms = *active_perms_ctrl.lock().unwrap();
                     match msg {
                         ClientMsg::Hello { .. }
                         | ClientMsg::PairRequest { .. }
@@ -1291,6 +1390,9 @@ async fn handle_session(
                             }
                         }
                         ClientMsg::Key { usage, down } => {
+                            if !perms.allow_input {
+                                continue;
+                            }
                             let send_sas = {
                                 let mut g = injector.lock().unwrap();
                                 let chord = is_service && g.is_ctrl_alt_del_chord(usage, down);
@@ -1305,6 +1407,9 @@ async fn handle_session(
                             }
                         }
                         ClientMsg::Button { button, down } => {
+                            if !perms.allow_input {
+                                continue;
+                            }
                             let ibeam = if !down && button == reach_proto::control::MouseButton::Left {
                                 crate::win::input::is_cursor_ibeam()
                             } else {
@@ -1316,9 +1421,15 @@ async fn handle_session(
                             }
                         }
                         ClientMsg::Scroll { dx, dy } => {
+                            if !perms.allow_input {
+                                continue;
+                            }
                             injector.lock().unwrap().inject_scroll(dx, dy);
                         }
                         ClientMsg::Text(text) => {
+                            if !perms.allow_input {
+                                continue;
+                            }
                             injector.lock().unwrap().inject_text(&text);
                         }
                         ClientMsg::ReleaseAll => {
@@ -1328,6 +1439,14 @@ async fn handle_session(
                             }
                         }
                         ClientMsg::GamepadConnect { pad_id, name } => {
+                            if !perms.allow_mic_gamepads {
+                                let _ = msg_tx.send(HostMsg::GamepadStatus {
+                                    pad_id,
+                                    connected: false,
+                                    backend: "Disabled for this device".into(),
+                                });
+                                continue;
+                            }
                             if let Some(gp) = &gamepad_ctrl {
                                 let mut router = gp.lock().unwrap();
                                 let res = router.connect(pad_id, &name);
@@ -1373,7 +1492,7 @@ async fn handle_session(
                             }
                         }
                         ClientMsg::MicEnable { enabled, .. } => {
-                            if enabled && allow_client_mic {
+                            if enabled && allow_client_mic && perms.allow_mic_gamepads {
                                 let dev_pref = shared_ctrl
                                     .lock()
                                     .ok()
@@ -1420,6 +1539,8 @@ async fn handle_session(
                                 }
                                 let msg = if !allow_client_mic && enabled {
                                     "Client microphone disabled in Host Settings"
+                                } else if !perms.allow_mic_gamepads && enabled {
+                                    "Microphone disabled for this device"
                                 } else {
                                     "Mic off"
                                 };
@@ -1445,55 +1566,67 @@ async fn handle_session(
                             });
                         }
                         ClientMsg::DragInEnter { offer_id, files, x_norm, y_norm } => {
-                            if let Some(dnd) = &dnd_ctrl {
-                                let r = *active_input_rect_ctrl.lock().unwrap();
-                                dnd.on_drag_in_enter(
-                                    offer_id,
-                                    files,
-                                    x_norm,
-                                    y_norm,
-                                    (r.left, r.top, r.right, r.bottom),
-                                );
+                            if perms.allow_input && perms.allow_files {
+                                if let Some(dnd) = &dnd_ctrl {
+                                    let r = *active_input_rect_ctrl.lock().unwrap();
+                                    dnd.on_drag_in_enter(
+                                        offer_id,
+                                        files,
+                                        x_norm,
+                                        y_norm,
+                                        (r.left, r.top, r.right, r.bottom),
+                                    );
+                                }
                             }
                         }
                         ClientMsg::DragInMove { x_norm, y_norm } => {
-                            if let Some(dnd) = &dnd_ctrl {
-                                let r = *active_input_rect_ctrl.lock().unwrap();
-                                dnd.on_drag_in_move(
-                                    x_norm,
-                                    y_norm,
-                                    (r.left, r.top, r.right, r.bottom),
-                                );
+                            if perms.allow_input && perms.allow_files {
+                                if let Some(dnd) = &dnd_ctrl {
+                                    let r = *active_input_rect_ctrl.lock().unwrap();
+                                    dnd.on_drag_in_move(
+                                        x_norm,
+                                        y_norm,
+                                        (r.left, r.top, r.right, r.bottom),
+                                    );
+                                }
                             }
                         }
                         ClientMsg::DragInDrop { x_norm, y_norm } => {
-                            if let Some(dnd) = &dnd_ctrl {
-                                let r = *active_input_rect_ctrl.lock().unwrap();
-                                dnd.on_drag_in_drop(
-                                    x_norm,
-                                    y_norm,
-                                    (r.left, r.top, r.right, r.bottom),
-                                );
+                            if perms.allow_input && perms.allow_files {
+                                if let Some(dnd) = &dnd_ctrl {
+                                    let r = *active_input_rect_ctrl.lock().unwrap();
+                                    dnd.on_drag_in_drop(
+                                        x_norm,
+                                        y_norm,
+                                        (r.left, r.top, r.right, r.bottom),
+                                    );
+                                }
                             }
                         }
                         ClientMsg::DragInLeave => {
-                            if let Some(dnd) = &dnd_ctrl {
-                                dnd.on_drag_in_leave();
+                            if perms.allow_input && perms.allow_files {
+                                if let Some(dnd) = &dnd_ctrl {
+                                    dnd.on_drag_in_leave();
+                                }
                             }
                         }
                         ClientMsg::DragOutProbe { x_norm, y_norm } => {
-                            if let Some(dnd) = &dnd_ctrl {
-                                let r = *active_input_rect_ctrl.lock().unwrap();
-                                dnd.on_drag_out_probe(
-                                    x_norm,
-                                    y_norm,
-                                    (r.left, r.top, r.right, r.bottom),
-                                );
+                            if perms.allow_input && perms.allow_files {
+                                if let Some(dnd) = &dnd_ctrl {
+                                    let r = *active_input_rect_ctrl.lock().unwrap();
+                                    dnd.on_drag_out_probe(
+                                        x_norm,
+                                        y_norm,
+                                        (r.left, r.top, r.right, r.bottom),
+                                    );
+                                }
                             }
                         }
                         ClientMsg::DragOutCancel => {
-                            if let Some(dnd) = &dnd_ctrl {
-                                dnd.on_drag_out_cancel();
+                            if perms.allow_input && perms.allow_files {
+                                if let Some(dnd) = &dnd_ctrl {
+                                    dnd.on_drag_out_cancel();
+                                }
                             }
                         }
                         ClientMsg::Goodbye => {
@@ -1612,9 +1745,52 @@ async fn handle_session(
             })?
     };
 
+    let mut prev_perms = initial_perms;
     while !sess_stop.load(Ordering::Relaxed) && !master_stop.load(Ordering::Relaxed) {
         if conn.close_reason().is_some() {
             break;
+        }
+        let cur_perms = *active_perms.lock().unwrap();
+        if cur_perms != prev_perms {
+            if prev_perms.allow_input && !cur_perms.allow_input {
+                injector.lock().unwrap().release_all();
+                if let Some(dnd) = &dnd_bridge {
+                    dnd.on_drag_in_leave();
+                    dnd.on_drag_out_cancel();
+                }
+            }
+            if prev_perms.allow_mic_gamepads && !cur_perms.allow_mic_gamepads {
+                *mic_router.lock().unwrap() = None;
+                if let Some(gp) = &gamepad_router {
+                    gp.lock().unwrap().disconnect_all();
+                }
+                if let Ok(mut g) = shared.lock() {
+                    g.host_mic_stats.clear();
+                    g.host_gamepad_count = 0;
+                }
+                let _ = msg_tx.send(HostMsg::MicStatus {
+                    active: false,
+                    device_name: String::new(),
+                    message: "Microphone disabled for this device".into(),
+                });
+                request_repaint(egui_ctx.as_ref());
+            }
+            if cur_perms.allow_files != prev_perms.allow_files
+                || cur_perms.allow_clipboard != prev_perms.allow_clipboard
+            {
+                if let Some(mgr) = &session_file_mgr {
+                    mgr.set_allow_incoming(cur_perms.allow_files);
+                    mgr.clipboard()
+                        .set_enabled(settings.allow_clipboard && cur_perms.allow_clipboard);
+                }
+                if !cur_perms.allow_files {
+                    if let Some(dnd) = &dnd_bridge {
+                        dnd.on_drag_in_leave();
+                        dnd.on_drag_out_cancel();
+                    }
+                }
+            }
+            prev_perms = cur_perms;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

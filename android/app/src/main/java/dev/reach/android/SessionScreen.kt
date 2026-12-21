@@ -296,6 +296,8 @@ fun SessionScreen(
     var kbOpenedManually by remember(ticketCode) { mutableStateOf(false) }
     var inputViewRef by remember { mutableStateOf<ReachInputOverlayView?>(null) }
     var gamepadCount by remember(ticketCode) { mutableIntStateOf(0) }
+    val isViewOnly = snapshot?.hostAllowInput == false
+    val allowMicGamepads = snapshot?.hostAllowMicGamepads != false
     var virtualGamepadRequested by remember(ticketCode) { mutableStateOf(false) }
     var virtualGamepadVisible by remember(ticketCode) { mutableStateOf(false) }
     var virtualGamepadOpacity by remember {
@@ -820,6 +822,28 @@ fun SessionScreen(
                     style = MaterialTheme.typography.titleLarge,
                     color = MaterialTheme.colorScheme.onSurface,
                 )
+
+                if (isViewOnly || snapshot?.hostAllowFiles == false || snapshot?.hostAllowClipboard == false || !allowMicGamepads) {
+                    val restricted = buildList {
+                        if (isViewOnly) add("View-Only")
+                        if (snapshot?.hostAllowFiles == false) add("Files off")
+                        if (snapshot?.hostAllowClipboard == false) add("Clipboard off")
+                        if (!allowMicGamepads) add("Mic & Gamepads off")
+                    }.joinToString(" • ")
+                    Surface(
+                        color = ext.warning.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, ext.warning.copy(alpha = 0.6f)),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            "Host permissions: $restricted",
+                            color = ext.warning,
+                            style = MaterialTheme.typography.labelMedium,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        )
+                    }
+                }
 
                 // Accessible Zoom Controls (+ / - / Reset 1x)
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1412,7 +1436,7 @@ fun SessionScreen(
                 },
             )
 
-            if (virtualGamepadVisible && snapshot?.state == "streaming") {
+            if (virtualGamepadVisible && !isViewOnly && allowMicGamepads && snapshot?.state == "streaming") {
                 AndroidView(
                     modifier = Modifier.fillMaxSize(),
                     factory = { ctx ->
@@ -1483,6 +1507,21 @@ fun SessionScreen(
                                     color = dotColor,
                                     maxLines = 1,
                                 )
+                            }
+                            if (isViewOnly) {
+                                Surface(
+                                    color = ext.warning.copy(alpha = 0.2f),
+                                    border = BorderStroke(1.dp, ext.warning),
+                                    shape = RoundedCornerShape(6.dp),
+                                ) {
+                                    Text(
+                                        "View-Only",
+                                        color = ext.warning,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                }
                             }
                         }
 
@@ -1604,8 +1643,16 @@ fun SessionScreen(
                         Box(
                             modifier = Modifier
                                 .size(8.dp)
-                                .background(if (badge == "DIRECT") ext.online else ext.warning, CircleShape),
+                                .background(if (isViewOnly) ext.warning else if (badge == "DIRECT") ext.online else ext.warning, CircleShape),
                         )
+                        if (isViewOnly) {
+                            Text(
+                                "View-Only",
+                                color = ext.warning,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
                         Icon(
                             Icons.Rounded.Tune,
                             contentDescription = null,

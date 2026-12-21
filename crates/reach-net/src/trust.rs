@@ -30,12 +30,52 @@ pub fn short_id(endpoint_id: &str) -> String {
     format!("{}...{}", &trimmed[..8], &trimmed[trimmed.len() - 4..])
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Per-device host permission toggles persisted with each trusted peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerPermissions {
+    #[serde(default = "default_true")]
+    pub allow_input: bool,
+    #[serde(default = "default_true")]
+    pub allow_files: bool,
+    #[serde(default = "default_true")]
+    pub allow_clipboard: bool,
+    #[serde(default = "default_true")]
+    pub allow_mic_gamepads: bool,
+}
+
+impl Default for PeerPermissions {
+    fn default() -> Self {
+        Self::full_access()
+    }
+}
+
+impl PeerPermissions {
+    pub const fn full_access() -> Self {
+        Self {
+            allow_input: true,
+            allow_files: true,
+            allow_clipboard: true,
+            allow_mic_gamepads: true,
+        }
+    }
+
+    pub const fn is_view_only(&self) -> bool {
+        !self.allow_input
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustedPeer {
     pub endpoint_id: String,
     pub name: String,
     pub paired_at_unix: u64,
     pub last_seen_unix: u64,
+    #[serde(default)]
+    pub permissions: PeerPermissions,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -94,6 +134,32 @@ impl TrustedPeerStore {
         !needle.is_empty() && self.peers.iter().any(|p| p.endpoint_id == needle)
     }
 
+    pub fn get(&self, endpoint_id: &str) -> Option<&TrustedPeer> {
+        let needle = endpoint_id.trim();
+        self.peers.iter().find(|p| p.endpoint_id == needle)
+    }
+
+    pub fn permissions_for(&self, endpoint_id: &str) -> PeerPermissions {
+        self.get(endpoint_id)
+            .map(|p| p.permissions)
+            .unwrap_or_default()
+    }
+
+    pub fn set_permissions(
+        &mut self,
+        endpoint_id: &str,
+        perms: PeerPermissions,
+    ) -> Result<Option<TrustedPeer>> {
+        let needle = endpoint_id.trim();
+        let Some(existing) = self.peers.iter_mut().find(|p| p.endpoint_id == needle) else {
+            return Ok(None);
+        };
+        existing.permissions = perms;
+        let updated = existing.clone();
+        self.save()?;
+        Ok(Some(updated))
+    }
+
     pub fn save(&self) -> Result<()> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)
@@ -138,6 +204,7 @@ impl TrustedPeerStore {
                 name: clean_name,
                 paired_at_unix: now,
                 last_seen_unix: now,
+                permissions: PeerPermissions::full_access(),
             };
             self.peers.push(p.clone());
             p
@@ -409,5 +476,66 @@ mod tests {
         assert!(size >= 21);
         assert_eq!(modules.len(), size * size);
         assert!(modules.iter().any(|&m| m));
+    }
+
+    #[test]
+    fn legacy_trusted_peers_json_defaults_to_full_access() {
+        let path = temp_store_path("legacy-perms");
+        let _ = std::fs::remove_file(&path);
+        let legacy = r#"{
+  "version": 1,
+  "peers": [
+    {
+      "endpoint_id": "legacy_peer_01",
+      "name": "Old Tablet",
+      "paired_at_unix": 1700000000,
+      "last_seen_unix": 1700000100
+    }
+  ]
+}"#;
+        std::fs::write(&path, legacy).unwrap();
+        let store = TrustedPeerStore::load(&path).unwrap();
+        let perms = store.permissions_for("legacy_peer_01");
+        assert_eq!(perms, PeerPermissions::full_access());
+        assert!(!perms.is_view_only());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn peer_permissions_persist_and_survive_retrust() {
+        let path = temp_store_path("perms-persist");
+        let _ = std::fs::remove_file(&path);
+
+        let mut store = TrustedPeerStore::load(&path).unwrap();
+        store
+            .trust_peer("peer_perm_01".into(), "Viewer".into())
+            .unwrap();
+        let restricted = PeerPermissions {
+            allow_input: false,
+            allow_files: true,
+            allow_clipboard: false,
+            allow_mic_gamepads: false,
+        };
+        assert!(store
+            .set_permissions("peer_perm_01", restricted)
+            .unwrap()
+            .is_some());
+        assert!(store
+            .set_permissions("missing_peer", restricted)
+            .unwrap()
+            .is_none());
+
+        let mut reloaded = TrustedPeerStore::load(&path).unwrap();
+        assert_eq!(reloaded.permissions_for("peer_perm_01"), restricted);
+        assert!(reloaded.permissions_for("peer_perm_01").is_view_only());
+
+        // Re-trusting updates name/last_seen without silently wiping restrictions.
+        reloaded
+            .trust_peer("peer_perm_01".into(), "Living Room".into())
+            .unwrap();
+        assert_eq!(reloaded.get("peer_perm_01").unwrap().name, "Living Room");
+        assert_eq!(reloaded.permissions_for("peer_perm_01"), restricted);
+
+        let _ = std::fs::remove_file(&path);
     }
 }

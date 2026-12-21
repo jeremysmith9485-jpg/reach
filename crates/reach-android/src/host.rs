@@ -14,7 +14,9 @@ use reach_net::abr::{AbrConfig, AbrController};
 use reach_net::discovery::LanBroadcaster;
 use reach_net::fec::{FrameMeta, Packetizer, PacketizerConfig};
 use reach_net::ticket::ConnectionTicket;
-use reach_net::trust::{now_unix_secs, short_id, PairingSession, PairingTicket, TrustedPeerStore};
+use reach_net::trust::{
+    now_unix_secs, short_id, PairingSession, PairingTicket, PeerPermissions, TrustedPeerStore,
+};
 use reach_proto::control::{
     encode_frame, ClientMsg, Codec, FrameDecoder, HostMsg, MouseButton, MouseMode,
 };
@@ -268,6 +270,7 @@ struct AndroidHostAuth {
     active_peer_id: Option<String>,
     active_tx: Option<mpsc::UnboundedSender<HostMsg>>,
     active_cancel: Option<Arc<AtomicBool>>,
+    active_perms: Option<Arc<Mutex<PeerPermissions>>>,
 }
 
 struct ActiveSessionSlot {
@@ -365,6 +368,7 @@ pub fn start_host(
         active_peer_id: None,
         active_tx: None,
         active_cancel: None,
+        active_perms: None,
     }));
 
     let mut init_snap = default_snapshot();
@@ -581,6 +585,10 @@ pub fn list_trusted_peers() -> Vec<AndroidTrustedPeerInfo> {
                 name: p.name.clone(),
                 paired_at_unix: p.paired_at_unix,
                 last_seen_unix: p.last_seen_unix,
+                allow_input: p.permissions.allow_input,
+                allow_files: p.permissions.allow_files,
+                allow_clipboard: p.permissions.allow_clipboard,
+                allow_mic_gamepads: p.permissions.allow_mic_gamepads,
             })
             .collect())
     })
@@ -597,6 +605,7 @@ pub fn revoke_trusted_peer(endpoint_id: String) -> Result<Vec<AndroidTrustedPeer
         let cancel = if kick { a.active_cancel.take() } else { None };
         if kick {
             a.active_peer_id = None;
+            a.active_perms = None;
         }
         drop(a);
 
@@ -612,6 +621,57 @@ pub fn revoke_trusted_peer(endpoint_id: String) -> Result<Vec<AndroidTrustedPeer
         with_core_state(|state| {
             let mut store = TrustedPeerStore::load(state.data_dir.join("trusted_peers.json"))?;
             store.revoke(&endpoint_id)?;
+            Ok(())
+        })?;
+    }
+    drop(slot);
+    Ok(list_trusted_peers())
+}
+
+pub fn set_trusted_peer_permissions(
+    endpoint_id: String,
+    allow_input: bool,
+    allow_files: bool,
+    allow_clipboard: bool,
+    allow_mic_gamepads: bool,
+) -> Result<Vec<AndroidTrustedPeerInfo>, ReachCoreError> {
+    let perms = PeerPermissions {
+        allow_input,
+        allow_files,
+        allow_clipboard,
+        allow_mic_gamepads,
+    };
+    let file_mgr = with_core_state(|state| Ok(Arc::clone(&state.file_mgr))).ok();
+    let slot = host_slot().lock().unwrap();
+    if let Some(ctrl) = slot.as_ref() {
+        let mut a = ctrl.auth.lock().unwrap();
+        let _ = a.store.set_permissions(&endpoint_id, perms)?;
+        let live_tx = if a.active_peer_id.as_deref() == Some(endpoint_id.as_str()) {
+            if let Some(ap) = &a.active_perms {
+                *ap.lock().unwrap() = perms;
+            }
+            a.active_tx.clone()
+        } else {
+            None
+        };
+        drop(a);
+
+        if let Some(tx) = live_tx {
+            if let Some(mgr) = file_mgr {
+                mgr.set_allow_incoming(perms.allow_files);
+                mgr.clipboard().set_enabled(perms.allow_clipboard);
+            }
+            let _ = tx.send(HostMsg::SessionPermissions {
+                allow_input: perms.allow_input,
+                allow_files: perms.allow_files,
+                allow_clipboard: perms.allow_clipboard,
+                allow_mic_gamepads: perms.allow_mic_gamepads,
+            });
+        }
+    } else {
+        with_core_state(|state| {
+            let mut store = TrustedPeerStore::load(state.data_dir.join("trusted_peers.json"))?;
+            let _ = store.set_permissions(&endpoint_id, perms)?;
             Ok(())
         })?;
     }
@@ -1065,11 +1125,15 @@ async fn handle_incoming_conn(
     drop(slot);
     let _done_guard = DoneGuard(Some(done_tx));
 
+    let initial_perms = auth.lock().unwrap().store.permissions_for(&peer_id);
+    let active_perms = Arc::new(Mutex::new(initial_perms));
+
     {
         let mut a = auth.lock().unwrap();
         a.active_peer_id = Some(peer_id.clone());
         a.active_tx = Some(msg_tx.clone());
         a.active_cancel = Some(sess_stop.clone());
+        a.active_perms = Some(active_perms.clone());
     }
 
     let negotiated = choose_android_host_codec(&host_codecs, &caps.codecs);
@@ -1078,6 +1142,14 @@ async fn handle_incoming_conn(
         version: PROTOCOL_VERSION,
         host_name: device_name,
     });
+    let _ = msg_tx.send(HostMsg::SessionPermissions {
+        allow_input: initial_perms.allow_input,
+        allow_files: initial_perms.allow_files,
+        allow_clipboard: initial_perms.allow_clipboard,
+        allow_mic_gamepads: initial_perms.allow_mic_gamepads,
+    });
+    file_mgr.set_allow_incoming(initial_perms.allow_files);
+    file_mgr.clipboard().set_enabled(initial_perms.allow_clipboard);
     // Android host keeps its fixed device aspect ratio; tell clients to scale/letterbox cleanly.
     let _ = msg_tx.send(HostMsg::MouseMode(MouseMode::Absolute));
     let _ = msg_tx.send(HostMsg::ResizeFrozen(true));
@@ -1183,6 +1255,7 @@ async fn handle_incoming_conn(
         let master_stop = stop_master.clone();
         let queue = Arc::clone(&queue);
         let snap_dgram = Arc::clone(&snapshot);
+        let perms_dgram = active_perms.clone();
         tokio::spawn(async move {
             let mut last_abs_seq = 0u32;
             let mut last_rel_seq = 0u32;
@@ -1190,6 +1263,9 @@ async fn handle_incoming_conn(
                 let Ok(dgram) = conn.read_datagram().await else {
                     break;
                 };
+                if !perms_dgram.lock().unwrap().allow_input {
+                    continue;
+                }
                 if let Some(ev) = process_input_datagram(&dgram, &mut last_abs_seq, &mut last_rel_seq) {
                     queue.push(ev);
                     if let Ok(mut s) = snap_dgram.lock() {
@@ -1227,6 +1303,9 @@ async fn handle_incoming_conn(
                     break;
                 }
                 other => {
+                    if !active_perms.lock().unwrap().allow_input {
+                        continue;
+                    }
                     if let Some(ev) = process_control_input(&other, &mut shift_down) {
                         queue.push(ev);
                         if let Ok(mut s) = snapshot.lock() {
@@ -1274,6 +1353,7 @@ async fn handle_incoming_conn(
             a.active_peer_id = None;
             a.active_tx = None;
             a.active_cancel = None;
+            a.active_perms = None;
         }
     }
     if let Ok(mut s) = snapshot.lock() {

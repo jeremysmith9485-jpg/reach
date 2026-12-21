@@ -349,6 +349,7 @@ pub struct QuickMenuOverlayData {
     pub inbox_label: String,
     pub active_transfers: usize,
     pub is_local_loopback: bool,
+    pub view_only: bool,
     pub hovered: Option<QuickMenuAction>,
 }
 
@@ -754,6 +755,34 @@ pub fn render_corner_pill_overlay(hovered: bool) -> OverlaySurface {
     }
 }
 
+/// Rasterize a compact amber `VIEW-ONLY` badge (`106x28`, top-left) when host input is disabled.
+pub fn render_view_only_badge_overlay() -> OverlaySurface {
+    let width = 106u32;
+    let height = 28u32;
+    let mut rgba = vec![0u8; (width * height * 4) as usize];
+    let amber = [251u8, 191, 36, 255];
+    fill_rounded_rect(
+        &mut rgba,
+        width,
+        height,
+        0,
+        0,
+        width,
+        height,
+        height / 2,
+        [46, 30, 10, 224],
+        Some(amber),
+    );
+    draw_dot(&mut rgba, width, height, 14.0, height as f32 * 0.5, 4.0, amber);
+    draw_text(&mut rgba, width, height, 25, (height - 8) / 2, "VIEW-ONLY", [254, 243, 199, 255]);
+    OverlaySurface {
+        width,
+        height,
+        rgba,
+        placement: OverlayPlacement::TopLeft,
+    }
+}
+
 /// Rasterize the sleek, centered clickable in-session overlay (`Ctrl+Alt+H`) and its button hit-boxes.
 pub fn render_clickable_quick_menu(d: &QuickMenuOverlayData) -> (OverlaySurface, QuickMenuLayout) {
     let width = 600u32;
@@ -801,7 +830,7 @@ pub fn render_clickable_quick_menu(d: &QuickMenuOverlayData) -> (OverlaySurface,
     draw_dot(&mut rgba, width, height, (pad + 6) as f32, 29.0, 5.0, accent);
     let host_short = truncate_ascii(
         if d.host_name.is_empty() { "Remote PC" } else { &d.host_name },
-        20,
+        if d.view_only { 14 } else { 20 },
     );
     let path_tag = if d.rtt_ms > 0.05 {
         format!("{} {:.1}ms", d.path_label, d.rtt_ms)
@@ -811,7 +840,8 @@ pub fn render_clickable_quick_menu(d: &QuickMenuOverlayData) -> (OverlaySurface,
     let hdr_title = format!("REACH  {host_short}");
     draw_text(&mut rgba, width, height, pad + 18, 25, &hdr_title, [241, 245, 249, 255]);
     let badge_x = pad + 18 + hdr_title.chars().count() as u32 * 8 + 12;
-    let badge_w = ((path_tag.chars().count() as u32) * 8 + 14).min(466u32.saturating_sub(badge_x));
+    let badge_max_x = if d.view_only { 374u32 } else { 466u32 };
+    let badge_w = ((path_tag.chars().count() as u32) * 8 + 14).min(badge_max_x.saturating_sub(badge_x));
     if badge_w >= 40 {
         let badge_bg = if d.is_direct {
             [16, 52, 40, 235]
@@ -820,6 +850,13 @@ pub fn render_clickable_quick_menu(d: &QuickMenuOverlayData) -> (OverlaySurface,
         };
         fill_rounded_rect(&mut rgba, width, height, badge_x, 19, badge_w, 20, 6, badge_bg, Some(accent));
         draw_text_centered(&mut rgba, width, height, badge_x, 19, badge_w, 20, &path_tag, accent);
+    }
+    if d.view_only {
+        let vo_w = 86u32;
+        let vo_x = width - pad - 106 - 8 - vo_w;
+        let amber = [251u8, 191, 36, 255];
+        fill_rounded_rect(&mut rgba, width, height, vo_x, 19, vo_w, 20, 6, [58, 38, 12, 240], Some(amber));
+        draw_text_centered(&mut rgba, width, height, vo_x, 19, vo_w, 20, "VIEW-ONLY", [254, 243, 199, 255]);
     }
     draw_button(
         &mut rgba,
@@ -915,7 +952,7 @@ pub fn render_clickable_quick_menu(d: &QuickMenuOverlayData) -> (OverlaySurface,
     let r3_items = [
         (aud_lbl, !d.audio_muted, false, QuickMenuAction::ToggleAudio),
         (mic_lbl, d.mic_enabled && d.mic_supported, !d.mic_supported, QuickMenuAction::ToggleMic),
-        (key_lbl, d.forward_keys, d.is_local_loopback, QuickMenuAction::ToggleForwardKeys),
+        (key_lbl, d.forward_keys, d.is_local_loopback || d.view_only, QuickMenuAction::ToggleForwardKeys),
     ];
     for (i, (lbl, act, dis, action)) in r3_items.iter().enumerate() {
         let bx = ctrl_x + i as u32 * (w3 + gap);
@@ -942,10 +979,10 @@ pub fn render_clickable_quick_menu(d: &QuickMenuOverlayData) -> (OverlaySurface,
     let r4 = 174u32;
     draw_text(&mut rgba, width, height, label_x, r4 + 11, "MOUSE MODE", label_fg);
     let r4_items = [
-        ("Auto", d.mouse_policy == 0, d.is_local_loopback, QuickMenuAction::SetMousePolicy(0)),
-        ("Absolute", d.mouse_policy == 1, d.is_local_loopback, QuickMenuAction::SetMousePolicy(1)),
-        ("Relative", d.mouse_policy == 2, d.is_local_loopback, QuickMenuAction::SetMousePolicy(2)),
-        ("Unlock", d.mouse_locked, false, QuickMenuAction::UnlockMouse),
+        ("Auto", d.mouse_policy == 0, d.is_local_loopback || d.view_only, QuickMenuAction::SetMousePolicy(0)),
+        ("Absolute", d.mouse_policy == 1, d.is_local_loopback || d.view_only, QuickMenuAction::SetMousePolicy(1)),
+        ("Relative", d.mouse_policy == 2, d.is_local_loopback || d.view_only, QuickMenuAction::SetMousePolicy(2)),
+        ("Unlock", d.mouse_locked, d.view_only, QuickMenuAction::UnlockMouse),
     ];
     for (i, (lbl, act, dis, action)) in r4_items.iter().enumerate() {
         let bx = ctrl_x + i as u32 * (w4 + gap);
@@ -1431,6 +1468,7 @@ mod tests {
             inbox_label: "Reach Inbox".into(),
             active_transfers: 1,
             is_local_loopback: false,
+            view_only: false,
             hovered: Some(QuickMenuAction::Disconnect),
         });
         assert_eq!(qm.placement, OverlayPlacement::Center);
@@ -1525,6 +1563,7 @@ mod tests {
             inbox_label: "Reach Inbox".into(),
             active_transfers: 0,
             is_local_loopback: false,
+            view_only: false,
             hovered: None,
         });
         assert_eq!(layout.width, surf.width);
@@ -1553,6 +1592,20 @@ mod tests {
         assert_eq!(idle.placement, OverlayPlacement::TopRight);
         assert_eq!(hover.placement, OverlayPlacement::TopRight);
         assert_ne!(idle.rgba, hover.rgba);
+    }
+
+    #[test]
+    fn view_only_badge_overlay_renders_top_left_amber_pill() {
+        let badge = render_view_only_badge_overlay();
+        assert_eq!(badge.width, 106);
+        assert_eq!(badge.height, 28);
+        assert_eq!(badge.placement, OverlayPlacement::TopLeft);
+        assert_eq!(badge.rgba.len(), (badge.width * badge.height * 4) as usize);
+        let has_amber = badge
+            .rgba
+            .chunks_exact(4)
+            .any(|px| px[0] >= 240 && px[1] >= 180 && px[2] <= 60 && px[3] == 255);
+        assert!(has_amber, "view-only badge should render amber accent pixels");
     }
 
     #[test]
