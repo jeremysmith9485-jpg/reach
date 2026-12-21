@@ -175,6 +175,29 @@ pub fn compute_aspect_fit_rect(
     }
 }
 
+/// Map a window-space pointer coordinate `(x, y)` inside `(win_w, win_h)` into normalized
+/// remote desktop coordinates `(0..=65535, 0..=65535)` respecting aspect-fit letterboxing.
+pub fn map_window_point_to_video_norm(
+    x: f64,
+    y: f64,
+    win_w: u32,
+    win_h: u32,
+    src_w: u32,
+    src_h: u32,
+    preserve_aspect: bool,
+) -> (u16, u16) {
+    let r = compute_aspect_fit_rect(src_w, src_h, win_w, win_h, preserve_aspect);
+    let fw = win_w.max(1) as f64;
+    let fh = win_h.max(1) as f64;
+    let left = r[0] as f64 * fw;
+    let top = r[1] as f64 * fh;
+    let w = ((r[2] - r[0]) as f64 * fw).max(1.0);
+    let h = ((r[3] - r[1]) as f64 * fh).max(1.0);
+    let nx = ((x - left) / w).clamp(0.0, 1.0);
+    let ny = ((y - top) / h).clamp(0.0, 1.0);
+    ((nx * 65535.0) as u16, (ny * 65535.0) as u16)
+}
+
 /// Compile and validate [`PRESENTER_WGSL`] into Vulkan SPIR-V 1.3 words `(vertex_spv, fragment_spv)`.
 pub fn compile_presenter_spirv() -> Result<(Vec<u32>, Vec<u32>)> {
     let module = naga::front::wgsl::parse_str(PRESENTER_WGSL)
@@ -1637,5 +1660,22 @@ mod tests {
         assert_eq!(pillarbox[1], 0.0);
         assert_eq!(pillarbox[3], 1.0);
         assert!(pillarbox[0] > 0.1 && pillarbox[2] < 0.9);
+    }
+
+    #[test]
+    fn video_norm_mapping_accounts_for_letterbox_and_pillarbox() {
+        // Exact aspect match -> center maps to midpoint, corners to 0 / 65535.
+        assert_eq!(map_window_point_to_video_norm(0.0, 0.0, 1920, 1080, 1920, 1080, true), (0, 0));
+        assert_eq!(
+            map_window_point_to_video_norm(1920.0, 1080.0, 1920, 1080, 1920, 1080, true),
+            (65535, 65535)
+        );
+
+        // 16:9 (1920x1080) inside tall 16:18 (1920x2160) -> top bar 540px, video 540..1620, bottom bar 540px.
+        assert_eq!(map_window_point_to_video_norm(960.0, 200.0, 1920, 2160, 1920, 1080, true), (32767, 0));
+        assert_eq!(map_window_point_to_video_norm(960.0, 540.0, 1920, 2160, 1920, 1080, true), (32767, 0));
+        assert_eq!(map_window_point_to_video_norm(960.0, 1080.0, 1920, 2160, 1920, 1080, true), (32767, 32767));
+        assert_eq!(map_window_point_to_video_norm(960.0, 1620.0, 1920, 2160, 1920, 1080, true), (32767, 65535));
+        assert_eq!(map_window_point_to_video_norm(960.0, 2000.0, 1920, 2160, 1920, 1080, true), (32767, 65535));
     }
 }

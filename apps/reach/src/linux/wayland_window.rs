@@ -17,7 +17,8 @@ use reach_files::{
 };
 use reach_input::{evdev_to_hid, HID_LEFT_META, HID_RIGHT_META};
 use reach_media::presenter_assets::{
-    blend_overlay_into_bgra, map_window_point_to_overlay, render_clickable_quick_menu,
+    blend_overlay_into_bgra, map_window_point_to_overlay, map_window_point_to_video_norm,
+    render_clickable_quick_menu,
     render_corner_pill_overlay, render_reconnecting_overlay, render_stats_overlay,
     render_toast_overlay, render_view_only_badge_overlay, OverlayPlacement, OverlaySurface,
     QuickMenuAction, QuickMenuLayout, QuickMenuOverlayData, StatsOverlayData, CORNER_PILL_HEIGHT,
@@ -396,6 +397,7 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         stream_refresh_hz: 60,
         stream_bit_depth: 8,
         stream_hdr: false,
+        stream_dims: (0, 0),
         base_host_name: String::new(),
         remote_monitors: Vec::new(),
         remote_windows: Vec::new(),
@@ -1965,6 +1967,7 @@ struct App {
     stream_refresh_hz: u32,
     stream_bit_depth: u8,
     stream_hdr: bool,
+    stream_dims: (u32, u32),
     base_host_name: String,
     remote_monitors: Vec<HostMonitorInfo>,
     remote_windows: Vec<HostWindowInfo>,
@@ -2054,6 +2057,18 @@ impl App {
     }
 
     fn norm_from_surface(&self, x: f64, y: f64) -> (u16, u16) {
+        if self.is_live && self.vulkan.is_some() && self.stream_dims.0 > 0 && self.stream_dims.1 > 0
+        {
+            return map_window_point_to_video_norm(
+                x,
+                y,
+                self.logical.0.max(1),
+                self.logical.1.max(1),
+                self.stream_dims.0,
+                self.stream_dims.1,
+                true,
+            );
+        }
         let nx = (x / self.logical.0.max(1) as f64).clamp(0.0, 1.0);
         let ny = (y / self.logical.1.max(1) as f64).clamp(0.0, 1.0);
         ((nx * 65535.0) as u16, (ny * 65535.0) as u16)
@@ -2118,7 +2133,10 @@ impl App {
                 }
                 self.egui_ctx.request_repaint();
             }
-            HostMsg::StreamStart { refresh_mhz, .. } => {
+            HostMsg::StreamStart { width, height, refresh_mhz, .. } => {
+                if width > 0 && height > 0 {
+                    self.stream_dims = (width, height);
+                }
                 self.stream_refresh_hz = (refresh_mhz / 1000).clamp(30, 144);
                 self.overlay_dirty = true;
             }
@@ -2900,6 +2918,10 @@ impl App {
             };
 
             let (phys_w, phys_h) = self.physical();
+            let (fw, fh) = (frame.width(), frame.height());
+            if fw > 0 && fh > 0 {
+                self.stream_dims = (fw, fh);
+            }
             if let Some(vp) = &self.viewport {
                 vp.set_destination(self.logical.0 as i32, self.logical.1 as i32);
                 let _ = self.conn.flush();
@@ -2908,7 +2930,7 @@ impl App {
                 frame,
                 phys_w,
                 phys_h,
-                self.resize_frozen,
+                true,
                 ov_ref,
                 ov_dirty,
             );

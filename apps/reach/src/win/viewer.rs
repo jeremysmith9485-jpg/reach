@@ -728,7 +728,7 @@ impl WindowState {
     }
 
     fn preserve_aspect(&self) -> bool {
-        self.vs.lock().map(|g| g.resize_frozen).unwrap_or(false)
+        true
     }
 
     fn video_rect_px(&self) -> (f32, f32, f32, f32) {

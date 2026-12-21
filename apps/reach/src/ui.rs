@@ -1782,7 +1782,7 @@ impl ReachApp {
                         theme::elevated_row_frame(p).show(ui, |ui| {
                             ui.colored_label(
                                 p.warning_fg,
-                                "Virtual display live-resize returned SETMODE_ACCESS_DENIED because an older ReachVDD driver is still installed.",
+                                "Older ReachVDD v1 driver detected — live resolution resizing is blocked (SETMODE_ACCESS_DENIED) until updated.",
                             );
                             if ui.button("Update Virtual Display Driver Now (Admin UAC)").clicked() {
                                 match crate::win::vdd::launch_driver_install_uac() {

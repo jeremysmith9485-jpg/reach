@@ -222,6 +222,31 @@ pub fn is_vdd_device_present() -> bool {
     !virtual_gdi_device_names().is_empty()
 }
 
+/// Pure check for the legacy ReachVDD v1 driver marker (`SETMODE_ACCESS_DENIED`).
+/// ReachVDD v2 removed the admin-only restriction on `SETMODE` so normal `Reach.exe`
+/// sessions can live-resize the virtual display without elevation.
+pub fn dll_bytes_have_legacy_setmode_guard(bytes: &[u8]) -> bool {
+    const MARKER: &[u8] = b"SETMODE_ACCESS_DENIED";
+    bytes.windows(MARKER.len()).any(|w| w == MARKER)
+}
+
+/// Returns `true` when the currently installed `ReachVDD.dll` under System32 is the
+/// legacy v1 build that rejects non-admin live-resize (`SETMODE_ACCESS_DENIED`).
+pub fn is_installed_vdd_legacy_v1() -> bool {
+    let sys_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let dll_path = sys_root
+        .join("System32")
+        .join("drivers")
+        .join("UMDF")
+        .join("ReachVDD.dll");
+    let Ok(bytes) = std::fs::read(&dll_path) else {
+        return false;
+    };
+    dll_bytes_have_legacy_setmode_guard(&bytes)
+}
+
 /// Shift positions so the leftmost/topmost monitor sits at `(0, 0)` if none already does.
 fn normalize_origin(positions: &mut [(i32, i32)]) {
     if positions.is_empty() || positions.iter().any(|&(x, y)| x == 0 && y == 0) {
@@ -1029,5 +1054,16 @@ mod tests {
         assert_eq!((rec175.recommended_pct, rec175.current_pct, rec175.max_pct), (175, 150, 250));
         assert_eq!(compute_target_scale_rel(rec175, 1000), (-3, 100));
         assert_eq!(compute_target_scale_rel(rec175, 2500), (3, 250));
+    }
+
+    #[test]
+    fn detects_legacy_vdd_setmode_guard_marker() {
+        assert!(dll_bytes_have_legacy_setmode_guard(
+            b"prefix\0ERROR SETMODE_ACCESS_DENIED\0suffix"
+        ));
+        assert!(!dll_bytes_have_legacy_setmode_guard(
+            b"prefix\0ERROR SETMODE_INVALID\0OK SETMODE\0suffix"
+        ));
+        assert!(!dll_bytes_have_legacy_setmode_guard(b""));
     }
 }

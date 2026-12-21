@@ -16,6 +16,7 @@ pub fn refresh_system_sections(shared: &SharedHandle) {
     let elevated = vdd::is_process_elevated();
     let monitors = vdd::list_monitors();
     let vdd_present = vdd::is_vdd_device_present();
+    let vdd_legacy_v1 = vdd_present && vdd::is_installed_vdd_legacy_v1();
     let pipe_ok = vdd::pipe_command("PING").map(|r| r.contains("PONG")).unwrap_or(false);
     let enc_probe = probe_windows_encoders(false);
     let amf_ok = enc_probe.amf_ok;
@@ -79,6 +80,16 @@ pub fn refresh_system_sections(shared: &SharedHandle) {
     let mut lines = vec![
         format!("Process Elevated (Admin): {elevated}"),
         format!("ReachVDD Device Present: {vdd_present}"),
+        format!(
+            "ReachVDD Driver Revision: {}",
+            if !vdd_present {
+                "Not installed"
+            } else if vdd_legacy_v1 {
+                "Legacy v1 (UPDATE REQUIRED — live resize blocked by SETMODE_ACCESS_DENIED)"
+            } else {
+                "v2 (non-admin live resize supported)"
+            }
+        ),
         format!("ReachVDD Pipe Responsive: {pipe_ok}"),
         format!("AMD AMF Runtime (amfrt64.dll): {amf_ok}"),
         format!("Active Monitors ({}):", monitors.len()),
@@ -116,6 +127,7 @@ pub fn refresh_system_sections(shared: &SharedHandle) {
     if let Ok(mut g) = shared.lock() {
         g.is_elevated = elevated;
         g.vdd_installed = vdd_present;
+        g.vdd_needs_update = vdd_legacy_v1;
         g.vdd_pipe_ok = pipe_ok;
         g.d3d11_presenter_status = d3d_probe.summary;
         g.win_encoder_status = enc_probe.summary_line;
