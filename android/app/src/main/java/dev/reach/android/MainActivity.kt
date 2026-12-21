@@ -1333,6 +1333,15 @@ private fun SettingsTab(
     var cursorMode by remember {
         mutableStateOf(ReachThemePrefs.loadCursorMode(context))
     }
+    var orientationLock by remember {
+        mutableStateOf(ReachThemePrefs.loadOrientationLock(context))
+    }
+    var resolutionPreset by remember {
+        mutableStateOf(ReachThemePrefs.loadResolutionPreset(context))
+    }
+    var macroHaptics by remember {
+        mutableStateOf(ReachThemePrefs.loadMacroHaptics(context))
+    }
     var virtualGamepadOpacity by remember {
         mutableFloatStateOf(ReachThemePrefs.loadVirtualGamepadOpacity(context))
     }
@@ -1451,6 +1460,65 @@ private fun SettingsTab(
                 onCheckedChange = { next ->
                     autoHideToolbar = next
                     ReachThemePrefs.saveAutoHideToolbar(context, next)
+                },
+            )
+            Spacer(Modifier.height(10.dp))
+            Text("Stream Orientation Lock", style = MaterialTheme.typography.titleSmall)
+            Spacer(Modifier.height(6.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OrientationLockMode.entries.forEach { mode ->
+                    FilterChip(
+                        selected = orientationLock == mode,
+                        onClick = {
+                            orientationLock = mode
+                            ReachThemePrefs.saveOrientationLock(context, mode)
+                        },
+                        label = { Text(mode.label) },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    )
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+            Text(
+                orientationLock.subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(10.dp))
+            Text("Resolution Preset", style = MaterialTheme.typography.titleSmall)
+            Spacer(Modifier.height(6.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                ResolutionPreset.entries.forEach { preset ->
+                    FilterChip(
+                        selected = resolutionPreset == preset,
+                        onClick = {
+                            resolutionPreset = preset
+                            ReachThemePrefs.saveResolutionPreset(context, preset)
+                        },
+                        label = { Text(preset.label) },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    )
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+            Text(
+                resolutionPreset.subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            ReachToggleRow(
+                title = "Macro Tap Haptics",
+                subtitle = "Vibrate subtly when tapping one-tap shortcut macros",
+                checked = macroHaptics,
+                onCheckedChange = { next ->
+                    macroHaptics = next
+                    ReachThemePrefs.saveMacroHaptics(context, next)
                 },
             )
         }
@@ -1596,9 +1664,15 @@ private fun SettingsTab(
             subtitle = "Automatic virtual display sizing on rotate, split-screen, or DeX",
             icon = Icons.Rounded.AspectRatio,
         ) {
-            val target = remember(previewW, previewH, densityDpi, refreshHz) {
+            val target = remember(previewW, previewH, densityDpi, refreshHz, resolutionPreset) {
                 if (previewW > 0 && previewH > 0) {
-                    computeAndroidDisplayTarget(previewW.toUInt(), previewH.toUInt(), densityDpi.toUInt(), refreshHz)
+                    val pv = computePresetViewport(previewW, previewH, densityDpi, resolutionPreset)
+                    computeAndroidDisplayTarget(
+                        pv.widthPx.toUInt(),
+                        pv.heightPx.toUInt(),
+                        pv.effectiveDensityDpi.toUInt(),
+                        refreshHz,
+                    )
                 } else {
                     null
                 }

@@ -69,6 +69,9 @@ class ReachInputOverlayView(context: Context) : View(context) {
         set(value) {
             if (field != value) {
                 field = value
+                if (value) {
+                    hostCursorVisible = true
+                }
                 invalidate()
             }
         }

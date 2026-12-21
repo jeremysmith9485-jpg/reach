@@ -448,6 +448,10 @@ impl WgcCapturer {
         })
     }
 
+    pub fn set_capture_cursor(&mut self, capture_cursor: bool) {
+        let _ = self.session.SetIsCursorCaptureEnabled(capture_cursor);
+    }
+
     pub fn acquire(&mut self, timeout_ms: u32) -> Result<Option<CapturedFrame>> {
         if let Some(hwnd) = self.window_hwnd {
             if !is_window_alive(hwnd) {
@@ -813,6 +817,12 @@ impl Capturer {
         match self {
             Self::Wgc(w) => &w.adapter_name,
             Self::Dda(d) => &d.adapter_name,
+        }
+    }
+
+    pub fn set_capture_cursor(&mut self, capture_cursor: bool) {
+        if let Self::Wgc(w) = self {
+            w.set_capture_cursor(capture_cursor);
         }
     }
 

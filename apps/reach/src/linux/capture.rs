@@ -541,6 +541,10 @@ impl WaylandCapturer {
             && self.state.dmabuf.is_some()
     }
 
+    pub fn set_overlay_cursor(&mut self, overlay_cursor: bool) {
+        self.overlay_cursor = overlay_cursor;
+    }
+
     pub fn capture_frame(&mut self) -> Result<CapturedLinuxFrame> {
         // Prefer DMA-BUF zero-copy allocation via GBM when supported by both compositor & host.
         if self.uses_dmabuf() {

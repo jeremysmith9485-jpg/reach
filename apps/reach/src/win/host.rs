@@ -1085,6 +1085,7 @@ async fn handle_session(
     let active_input_rect = Arc::new(Mutex::new(monitor_rect_for_device(&target_device)));
     let requested_target: Arc<Mutex<Option<CaptureTarget>>> = Arc::new(Mutex::new(None));
     let list_sources_now = Arc::new(AtomicBool::new(false));
+    let capture_cursor = Arc::new(AtomicBool::new(!caps.cursor_forwarding));
     let (file_bridge, dnd_bridge) = match shared
         .lock()
         .ok()
@@ -1229,6 +1230,7 @@ async fn handle_session(
         let active_input_rect_ctrl = active_input_rect.clone();
         let requested_target_ctrl = requested_target.clone();
         let list_sources_ctrl = list_sources_now.clone();
+        let capture_cursor_ctrl = capture_cursor.clone();
         let dnd_ctrl = dnd_bridge.clone();
         tokio::spawn(async move {
             let mut buf = [0u8; 8192];
@@ -1264,6 +1266,13 @@ async fn handle_session(
                         ClientMsg::SelectCaptureTarget(target) => {
                             *requested_target_ctrl.lock().unwrap() = Some(target);
                         }
+                        ClientMsg::SetCursorForwarding(forwarding) => {
+                            capture_cursor_ctrl.store(!forwarding, Ordering::Relaxed);
+                            tracing::info!(
+                                "Windows host client toggled live cursor forwarding -> {}",
+                                if forwarding { "forwarded" } else { "in-video" }
+                            );
+                        }
                         ClientMsg::Resize(req) => {
                             if req.refresh_mhz > 0 {
                                 target_refresh_hz.store(
@@ -1282,7 +1291,18 @@ async fn handle_session(
                             }
                         }
                         ClientMsg::Key { usage, down } => {
-                            injector.lock().unwrap().inject_key(usage, down);
+                            let send_sas = {
+                                let mut g = injector.lock().unwrap();
+                                let chord = is_service && g.is_ctrl_alt_del_chord(usage, down);
+                                g.inject_key(usage, down);
+                                chord
+                            };
+                            if send_sas {
+                                let ok = crate::win::input::try_send_windows_sas();
+                                tracing::info!(
+                                    "Windows service handled Ctrl+Alt+Del via SendSAS -> {ok}"
+                                );
+                            }
                         }
                         ClientMsg::Button { button, down } => {
                             let ibeam = if !down && button == reach_proto::control::MouseButton::Left {
@@ -1582,7 +1602,7 @@ async fn handle_session(
                     active_input_rect,
                     requested_target,
                     list_sources_now,
-                    !caps.cursor_forwarding,
+                    capture_cursor.clone(),
                     egui_ctx,
                     is_service,
                 ) {
@@ -1795,7 +1815,7 @@ fn capture_encode_loop(
     active_input_rect: Arc<Mutex<RECT>>,
     requested_target: Arc<Mutex<Option<CaptureTarget>>>,
     list_sources_now: Arc<AtomicBool>,
-    capture_cursor: bool,
+    capture_cursor: Arc<AtomicBool>,
     egui_ctx: Option<egui::Context>,
     is_service: bool,
 ) -> Result<()> {
@@ -1806,6 +1826,7 @@ fn capture_encode_loop(
     let mut active_device = target_device.clone();
     let mut active_is_virtual = is_virtual;
     let mut active_target = CaptureTarget::Monitor(active_device.clone());
+    let mut cur_capture_cursor = capture_cursor.load(Ordering::Relaxed);
     let mut cur_hz = target_refresh_hz.load(Ordering::Relaxed).clamp(30, 144);
     let mut cur_scale_permille = initial_scale_permille;
     let initial_hdr = (settings.hdr_p010 || client_hdr_enabled.load(Ordering::Relaxed))
@@ -1817,7 +1838,7 @@ fn capture_encode_loop(
         cap_res = Capturer::open_with_hdr(
             settings.capture_backend,
             &active_device,
-            capture_cursor,
+            cur_capture_cursor,
             settings.hdr_p010,
         );
         if cap_res.is_ok() {
@@ -1897,6 +1918,19 @@ fn capture_encode_loop(
     let mut deferred_resize: Option<DisplayRequest> = None;
 
     while !sess_stop.load(Ordering::Relaxed) && !master_stop.load(Ordering::Relaxed) {
+        let want_capture_cursor = capture_cursor.load(Ordering::Relaxed);
+        if want_capture_cursor != cur_capture_cursor {
+            cur_capture_cursor = want_capture_cursor;
+            cap.set_capture_cursor(cur_capture_cursor);
+            if !cur_capture_cursor {
+                cursor.reset_shape_cache();
+            }
+            tracing::info!(
+                "Windows host switched cursor capture -> {}",
+                if cur_capture_cursor { "in-video" } else { "forwarded" }
+            );
+        }
+
         if list_sources_now.swap(false, Ordering::Relaxed) {
             let _ = msg_tx.send(build_capture_sources_msg(&active_target));
         }
@@ -1907,12 +1941,12 @@ fn capture_encode_loop(
                     CaptureTarget::Monitor(dev) => Capturer::open_with_hdr(
                         settings.capture_backend,
                         dev,
-                        capture_cursor,
+                        cur_capture_cursor,
                         settings.hdr_p010,
                     ),
                     CaptureTarget::Window(hwnd) => {
                         focus_host_window(*hwnd);
-                        Capturer::open_window_with_hdr(*hwnd, capture_cursor, settings.hdr_p010)
+                        Capturer::open_window_with_hdr(*hwnd, cur_capture_cursor, settings.hdr_p010)
                     }
                 };
                 match open_res {
@@ -2167,6 +2201,11 @@ fn capture_encode_loop(
             cursor_msgs.clear();
             cursor.poll(last_rect, &mut cursor_msgs);
             for m in cursor_msgs.drain(..) {
+                if cur_capture_cursor
+                    && matches!(m, HostMsg::CursorShape { .. } | HostMsg::CursorSet { .. })
+                {
+                    continue;
+                }
                 let _ = msg_tx.send(m);
             }
             if pol != last_sent_policy {
@@ -2214,7 +2253,7 @@ fn capture_encode_loop(
                     cap = Capturer::open_with_hdr(
                         settings.capture_backend,
                         &default_device,
-                        capture_cursor,
+                        cur_capture_cursor,
                         settings.hdr_p010,
                     )?;
                     active_device = default_device.clone();

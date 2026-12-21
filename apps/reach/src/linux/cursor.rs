@@ -43,6 +43,11 @@ impl LinuxCursorTracker {
         }
     }
 
+    pub fn reset_shape_cache(&mut self) {
+        self.sent_shape = false;
+        self.last_visible = None;
+    }
+
     /// Evaluate cursor shape & effective `MouseMode`, pushing any `HostMsg` updates into `out`.
     pub fn poll(
         &mut self,
@@ -222,6 +227,13 @@ mod tests {
                 HostMsg::CursorSet { id: None },
             ]
         );
+
+        msgs.clear();
+        tracker.reset_shape_cache();
+        tracker.poll(MouseModePolicy::ForceAbsolute, false, &mut msgs);
+        assert!(matches!(msgs.first(), Some(HostMsg::CursorShape { width: 24, height: 24, .. })));
+        assert!(msgs.contains(&HostMsg::MouseMode(MouseMode::Absolute)));
+        assert!(msgs.iter().any(|m| matches!(m, HostMsg::CursorSet { id: Some(_) })));
     }
 
     #[test]

@@ -555,6 +555,7 @@ struct ActiveSession {
     live_resize: bool,
     target_fps: Arc<AtomicU32>,
     display_scale_pct: Arc<AtomicU32>,
+    cursor_forwarding: Arc<AtomicBool>,
     hdr_enabled: bool,
     last_resize: Arc<Mutex<Option<DisplayRequest>>>,
     video_queue: Arc<VideoFrameQueue>,
@@ -1306,6 +1307,7 @@ pub fn start_session(
     let last_resize = Arc::new(Mutex::new(Some(init_display)));
     let target_fps_atomic = Arc::new(AtomicU32::new(settings.target_fps));
     let display_scale_atomic = Arc::new(AtomicU32::new(settings.display_scale_pct as u32));
+    let cursor_forwarding_atomic = Arc::new(AtomicBool::new(cursor_forwarding));
     let video_queue = Arc::new(VideoFrameQueue::new());
     let audio_muted = Arc::new(AtomicBool::new(false));
     let conn_slot = Arc::new(Mutex::new(None));
@@ -1338,6 +1340,7 @@ pub fn start_session(
             live_resize: settings.live_resize,
             target_fps: target_fps_atomic.clone(),
             display_scale_pct: display_scale_atomic.clone(),
+            cursor_forwarding: cursor_forwarding_atomic.clone(),
             hdr_enabled: settings.hdr_enabled,
             last_resize: last_resize.clone(),
             video_queue: video_queue.clone(),
@@ -1369,7 +1372,7 @@ pub fn start_session(
             ticket,
             advertised_codecs,
             settings,
-            cursor_forwarding,
+            cursor_forwarding_atomic,
             init_display,
             last_resize,
             target_fps_atomic,
@@ -1419,7 +1422,7 @@ async fn run_android_session(
     ticket: ConnectionTicket,
     codecs: Vec<Codec>,
     settings: PerHostSettings,
-    cursor_forwarding: bool,
+    cursor_forwarding: Arc<AtomicBool>,
     init_display: DisplayRequest,
     last_resize: Arc<Mutex<Option<DisplayRequest>>>,
     target_fps_atomic: Arc<AtomicU32>,
@@ -1480,6 +1483,7 @@ async fn run_android_session(
             },
         };
 
+        let eff_cursor_forwarding = cursor_forwarding.load(Ordering::Relaxed);
         let outcome = run_android_session_attempt(
             &data_dir,
             secret_key.clone(),
@@ -1487,7 +1491,7 @@ async fn run_android_session(
             &ticket,
             &codecs,
             &settings,
-            cursor_forwarding,
+            eff_cursor_forwarding,
             display_req,
             connect_timeout,
             is_reconnect,
@@ -2744,6 +2748,8 @@ pub fn set_session_display_scale(
         *last = Some(req);
     }
     if let Ok(mut snap) = active.snapshot.lock() {
+        snap.requested_width = req.width;
+        snap.requested_height = req.height;
         snap.display_scale_pct = norm as u32;
         snap.requested_scale_permille = req_scale_permille as u32;
     }
@@ -2796,6 +2802,30 @@ pub fn set_session_target_fps(target_fps: u32, display_refresh_hz: f32) -> bool 
             hdr_p010_supported: true,
             hdr_enabled: active.hdr_enabled,
         })
+        .is_ok()
+}
+
+#[uniffi::export]
+pub fn set_cursor_forwarding(enabled: bool) -> bool {
+    let Ok(slot) = session_slot().lock() else {
+        return false;
+    };
+    let Some(active) = slot.as_ref() else {
+        return false;
+    };
+    if active.stop.load(Ordering::Relaxed) {
+        return false;
+    }
+    active.cursor_forwarding.store(enabled, Ordering::Relaxed);
+    if !enabled {
+        if let Ok(mut q) = active.cursor_updates.lock() {
+            q.clear();
+        }
+    }
+    tracing::info!("Android live cursor forwarding -> {enabled}");
+    active
+        .ctrl_tx
+        .send(ClientMsg::SetCursorForwarding(enabled))
         .is_ok()
 }
 
@@ -3586,5 +3616,11 @@ mod tests {
         assert_eq!(pads.iter().filter(|p| p.is_some()).count(), 1);
         assert!(pads[0].is_none());
         assert_eq!(pads[1].as_deref(), Some("Xbox Wireless Controller"));
+    }
+
+    #[test]
+    fn set_cursor_forwarding_returns_false_without_active_session() {
+        assert!(!set_cursor_forwarding(true));
+        assert!(!set_cursor_forwarding(false));
     }
 }

@@ -206,6 +206,8 @@ pub enum ClientMsg {
     ListCaptureSources,
     /// Switch active capture stream seamlessly to another monitor or individual app window.
     SelectCaptureTarget(CaptureTarget),
+    /// Live-toggle whether the client draws forwarded cursor shapes (`true`) or the host composites the cursor into captured video (`false`).
+    SetCursorForwarding(bool),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -642,5 +644,24 @@ mod tests {
         let mut ndec = FrameDecoder::new();
         ndec.push(&wire);
         assert_eq!(ndec.next::<HostMsg>().unwrap(), Some(net_msg));
+    }
+
+    #[test]
+    fn set_cursor_forwarding_roundtrip() {
+        let msgs = vec![
+            ClientMsg::SetCursorForwarding(true),
+            ClientMsg::SetCursorForwarding(false),
+        ];
+        let mut wire = Vec::new();
+        for m in &msgs {
+            encode_frame(m, &mut wire).unwrap();
+        }
+        let mut dec = FrameDecoder::new();
+        dec.push(&wire);
+        let mut out = Vec::new();
+        while let Some(m) = dec.next::<ClientMsg>().unwrap() {
+            out.push(m);
+        }
+        assert_eq!(out, msgs);
     }
 }

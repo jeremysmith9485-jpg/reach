@@ -65,7 +65,7 @@ enum class ReachThemeMode(val id: String, val label: String) {
 enum class TrackpadCursorMode(val id: String, val label: String, val subtitle: String) {
     CENTERED_PAN("centered_pan", "Centered Pan", "Cursor stays centered; desktop slides underneath with 0 ms lag"),
     FREE_LOCAL("free_local", "Free Local", "Local virtual cursor glides over a steady desktop with 0 ms lag"),
-    HOST_VIDEO("host_video", "Host Video", "Show Windows cursor inside video stream (reconnect to apply)");
+    HOST_VIDEO("host_video", "Host Video", "Show Windows cursor inside video stream (switches live)");
 
     companion object {
         fun fromId(id: String?): TrackpadCursorMode =
@@ -84,6 +84,9 @@ object ReachThemePrefs {
     private const val KEY_VIRTUAL_PAD_SCALE = "virtual_gamepad_scale"
     private const val KEY_VIRTUAL_PAD_AUTO_HIDE = "virtual_gamepad_auto_hide"
     private const val KEY_VIRTUAL_PAD_HAPTICS = "virtual_gamepad_haptics"
+    private const val KEY_ORIENTATION_LOCK = "orientation_lock"
+    private const val KEY_RESOLUTION_PRESET = "resolution_preset"
+    private const val KEY_MACRO_HAPTICS = "macro_haptics"
 
     fun loadThemeMode(context: Context): ReachThemeMode {
         val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -188,6 +191,43 @@ object ReachThemePrefs {
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_VIRTUAL_PAD_HAPTICS, enabled)
+            .apply()
+    }
+
+    fun loadOrientationLock(context: Context): OrientationLockMode {
+        val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_ORIENTATION_LOCK, OrientationLockMode.AUTO.id)
+        return OrientationLockMode.fromId(raw)
+    }
+
+    fun saveOrientationLock(context: Context, mode: OrientationLockMode) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_ORIENTATION_LOCK, mode.id)
+            .apply()
+    }
+
+    fun loadResolutionPreset(context: Context): ResolutionPreset {
+        val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_RESOLUTION_PRESET, ResolutionPreset.NATIVE_FIT.id)
+        return ResolutionPreset.fromId(raw)
+    }
+
+    fun saveResolutionPreset(context: Context, preset: ResolutionPreset) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_RESOLUTION_PRESET, preset.id)
+            .apply()
+    }
+
+    fun loadMacroHaptics(context: Context): Boolean =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_MACRO_HAPTICS, true)
+
+    fun saveMacroHaptics(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_MACRO_HAPTICS, enabled)
             .apply()
     }
 }

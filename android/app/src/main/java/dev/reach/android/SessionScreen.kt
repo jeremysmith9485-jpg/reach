@@ -5,10 +5,12 @@ import android.app.Activity
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
+import android.view.HapticFeedbackConstants
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -107,6 +109,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -117,6 +120,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -150,6 +154,7 @@ import uniffi.reach_android.sendSharedFileFromPath
 import uniffi.reach_android.setAllowClipboardSync
 import uniffi.reach_android.setAllowIncomingFiles
 import uniffi.reach_android.setAudioMuted
+import uniffi.reach_android.setCursorForwarding
 import uniffi.reach_android.setMicEnabled
 import uniffi.reach_android.setMouseModePolicy
 import uniffi.reach_android.setSessionDisplayScale
@@ -220,6 +225,7 @@ fun SessionScreen(
     onDisconnect: () -> Unit,
 ) {
     val context = LocalContext.current
+    val hostView = LocalView.current
     val activity = remember(context) { context.findActivity() }
     val scope = rememberCoroutineScope()
     val ext = ReachColors
@@ -254,8 +260,23 @@ fun SessionScreen(
     var cursorMode by remember {
         mutableStateOf(ReachThemePrefs.loadCursorMode(context))
     }
-    val sessionCursorForwarding = remember(ticketCode) {
-        cursorMode != TrackpadCursorMode.HOST_VIDEO
+    val sessionCursorForwarding = cursorMode != TrackpadCursorMode.HOST_VIDEO
+    var lastSentCursorForwarding by remember(ticketCode) { mutableStateOf<Boolean?>(null) }
+    var orientationLock by remember {
+        mutableStateOf(ReachThemePrefs.loadOrientationLock(context))
+    }
+    var resolutionPreset by remember {
+        mutableStateOf(ReachThemePrefs.loadResolutionPreset(context))
+    }
+    var macroHaptics by remember {
+        mutableStateOf(ReachThemePrefs.loadMacroHaptics(context))
+    }
+    val presetViewport = remember(viewportW, viewportH, densityDpi, resolutionPreset) {
+        if (viewportW > 0 && viewportH > 0) {
+            computePresetViewport(viewportW, viewportH, densityDpi, resolutionPreset)
+        } else {
+            null
+        }
     }
     var showControlsSheet by remember { mutableStateOf(false) }
     var showHud by remember { mutableStateOf(false) }
@@ -406,6 +427,36 @@ fun SessionScreen(
         }
     }
 
+    fun triggerMacro(macro: SessionMacro, closeSheet: Boolean = false) {
+        if (closeSheet) {
+            showControlsSheet = false
+        }
+        if (macroHaptics) {
+            hostView.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        }
+        releaseLatchedModifiers()
+        scope.launch(Dispatchers.IO) {
+            if (macro.syncClipboardFirst) {
+                val clip = ClipboardHelper.readCurrentClip(context)
+                when (clip) {
+                    is LocalClip.Text -> runCatching { sendClipboardText(clip.text) }
+                    is LocalClip.PngBytes -> runCatching { sendClipboardImagePng(clip.bytes) }
+                    null -> {}
+                }
+                delay(75)
+            }
+            for (usage in macro.hidChord) {
+                sendKeyHid(usage, true)
+            }
+            delay(25)
+            withContext(NonCancellable) {
+                for (usage in macro.hidChord.asReversed()) {
+                    sendKeyHid(usage, false)
+                }
+            }
+        }
+    }
+
     val imeOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
 
     LaunchedEffect(imeOpen) {
@@ -438,6 +489,16 @@ fun SessionScreen(
         onDisconnect()
     }
 
+    DisposableEffect(activity, orientationLock) {
+        val requested = when (orientationLock) {
+            OrientationLockMode.AUTO -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            OrientationLockMode.LANDSCAPE -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            OrientationLockMode.PORTRAIT -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        }
+        activity?.requestedOrientation = requested
+        onDispose { }
+    }
+
     DisposableEffect(ticketCode, activity) {
         val prevVolumeStream = activity?.volumeControlStream ?: AudioManager.USE_DEFAULT_STREAM_TYPE
         activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -458,21 +519,23 @@ fun SessionScreen(
             sendReleaseAll()
             activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             activity?.volumeControlStream = prevVolumeStream
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             stopSession()
         }
     }
 
-    LaunchedEffect(ticketCode, viewportW, viewportH, imeOpen) {
-        if (viewportW <= 0 || viewportH <= 0) return@LaunchedEffect
+    LaunchedEffect(ticketCode, viewportW, viewportH, resolutionPreset, imeOpen) {
+        val pv = presetViewport ?: return@LaunchedEffect
         if (!started) {
             started = true
+            lastSentCursorForwarding = sessionCursorForwarding
             val res = withContext(Dispatchers.IO) {
                 runCatching {
                     startSession(
                         ticketCode = ticketCode,
-                        widthPx = viewportW.toUInt(),
-                        heightPx = viewportH.toUInt(),
-                        densityDpi = densityDpi.toUInt(),
+                        widthPx = pv.widthPx.toUInt(),
+                        heightPx = pv.heightPx.toUInt(),
+                        densityDpi = pv.effectiveDensityDpi.toUInt(),
                         refreshHz = refreshHz,
                         supportedCodecs = supportedCodecs,
                         cursorForwarding = sessionCursorForwarding,
@@ -492,12 +555,12 @@ fun SessionScreen(
             }
                 .onFailure { startError = it.message ?: it.toString() }
         } else if (!imeOpen) {
-            delay(300)
+            delay(250)
             withContext(Dispatchers.IO) {
                 requestDisplayResize(
-                    widthPx = viewportW.toUInt(),
-                    heightPx = viewportH.toUInt(),
-                    densityDpi = densityDpi.toUInt(),
+                    widthPx = pv.widthPx.toUInt(),
+                    heightPx = pv.heightPx.toUInt(),
+                    densityDpi = pv.effectiveDensityDpi.toUInt(),
                     refreshHz = refreshHz,
                 )
             }
@@ -604,11 +667,14 @@ fun SessionScreen(
         }
     }
 
-    val liveTarget = remember(viewportW, viewportH, densityDpi, refreshHz) {
-        if (viewportW > 0 && viewportH > 0) {
-            computeAndroidDisplayTarget(viewportW.toUInt(), viewportH.toUInt(), densityDpi.toUInt(), refreshHz)
-        } else {
-            null
+    val liveTarget = remember(presetViewport, refreshHz) {
+        presetViewport?.let { pv ->
+            computeAndroidDisplayTarget(
+                pv.widthPx.toUInt(),
+                pv.heightPx.toUInt(),
+                pv.effectiveDensityDpi.toUInt(),
+                refreshHz,
+            )
         }
     }
 
@@ -815,6 +881,32 @@ fun SessionScreen(
 
                 HorizontalDivider(color = ext.cardBorder)
 
+                Text("Quick Macros", style = MaterialTheme.typography.titleSmall)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    SessionMacro.entries.forEach { macro ->
+                        OutlinedButton(
+                            onClick = { triggerMacro(macro, closeSheet = true) },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) {
+                            Text(macro.label)
+                        }
+                    }
+                }
+                ReachToggleRow(
+                    title = "Macro Tap Haptics",
+                    subtitle = "Vibrate subtly when tapping shortcut macros",
+                    checked = macroHaptics,
+                    onCheckedChange = { next ->
+                        macroHaptics = next
+                        ReachThemePrefs.saveMacroHaptics(context, next)
+                    },
+                )
+
+                HorizontalDivider(color = ext.cardBorder)
+
                 Text("Trackpad Cursor Mode", style = MaterialTheme.typography.titleSmall)
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -826,6 +918,11 @@ fun SessionScreen(
                             onClick = {
                                 cursorMode = mode
                                 ReachThemePrefs.saveCursorMode(context, mode)
+                                val nextForwarding = mode != TrackpadCursorMode.HOST_VIDEO
+                                if (started && lastSentCursorForwarding != nextForwarding) {
+                                    lastSentCursorForwarding = nextForwarding
+                                    scope.launch(Dispatchers.IO) { setCursorForwarding(nextForwarding) }
+                                }
                             },
                             label = { Text(mode.label) },
                             modifier = Modifier.heightIn(min = 48.dp),
@@ -833,13 +930,7 @@ fun SessionScreen(
                     }
                 }
                 Text(
-                    text = if (!sessionCursorForwarding && cursorMode != TrackpadCursorMode.HOST_VIDEO) {
-                        "${cursorMode.subtitle} • Tip: Reconnect once to hide the cursor inside the host video stream."
-                    } else if (sessionCursorForwarding && cursorMode == TrackpadCursorMode.HOST_VIDEO) {
-                        "Keeping local cursor visible until reconnect so cursor stays visible; reconnect to use host video cursor."
-                    } else {
-                        cursorMode.subtitle
-                    },
+                    text = cursorMode.subtitle,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -886,6 +977,67 @@ fun SessionScreen(
                         )
                     }
                 }
+
+                Text("Orientation Lock", style = MaterialTheme.typography.titleSmall)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    OrientationLockMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = orientationLock == mode,
+                            onClick = {
+                                orientationLock = mode
+                                ReachThemePrefs.saveOrientationLock(context, mode)
+                            },
+                            label = { Text(mode.label) },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        )
+                    }
+                }
+                Text(
+                    text = orientationLock.subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                Text("Resolution Preset", style = MaterialTheme.typography.titleSmall)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    ResolutionPreset.entries.forEach { preset ->
+                        FilterChip(
+                            selected = resolutionPreset == preset,
+                            onClick = {
+                                resolutionPreset = preset
+                                ReachThemePrefs.saveResolutionPreset(context, preset)
+                                if (started && viewportW > 0 && viewportH > 0) {
+                                    val pv = computePresetViewport(viewportW, viewportH, densityDpi, preset)
+                                    scope.launch(Dispatchers.IO) {
+                                        requestDisplayResize(
+                                            widthPx = pv.widthPx.toUInt(),
+                                            heightPx = pv.heightPx.toUInt(),
+                                            densityDpi = pv.effectiveDensityDpi.toUInt(),
+                                            refreshHz = refreshHz,
+                                        )
+                                    }
+                                }
+                            },
+                            label = { Text(preset.label) },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        )
+                    }
+                }
+                Text(
+                    text = if (presetViewport != null) {
+                        "${presetViewport.widthPx}×${presetViewport.heightPx} • ${resolutionPreset.subtitle}"
+                    } else {
+                        resolutionPreset.subtitle
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
 
                 Text("Target Frame Rate", style = MaterialTheme.typography.titleSmall)
                 FlowRow(
@@ -936,11 +1088,14 @@ fun SessionScreen(
                                 displayScalePct = pct
                                 displayScaleSynced = true
                                 scope.launch(Dispatchers.IO) {
+                                    val reqW = (presetViewport?.widthPx ?: viewportW).toUInt()
+                                    val reqH = (presetViewport?.heightPx ?: viewportH).toUInt()
+                                    val reqDpi = (presetViewport?.effectiveDensityDpi ?: densityDpi).toUInt()
                                     setSessionDisplayScale(
                                         pct.toUInt(),
-                                        viewportW.toUInt(),
-                                        viewportH.toUInt(),
-                                        densityDpi.toUInt(),
+                                        reqW,
+                                        reqH,
+                                        reqDpi,
                                         refreshHz,
                                     )
                                 }
@@ -2058,31 +2213,14 @@ fun SessionScreen(
                         )
                     }
 
-                    KeyChip(
-                        label = "Alt+Tab",
-                        accessibleName = "Switch window Alt Tab",
-                        active = false,
-                        onClick = {
-                            sendKeyHid(0xE2u, true)
-                            sendKeyHid(0x2Bu, true)
-                            sendKeyHid(0x2Bu, false)
-                            sendKeyHid(0xE2u, false)
-                            releaseLatchedModifiers()
-                        },
-                    )
-
-                    KeyChip(
-                        label = "Win+D",
-                        accessibleName = "Show desktop Windows D",
-                        active = false,
-                        onClick = {
-                            sendKeyHid(0xE3u, true)
-                            sendKeyHid(0x07u, true)
-                            sendKeyHid(0x07u, false)
-                            sendKeyHid(0xE3u, false)
-                            releaseLatchedModifiers()
-                        },
-                    )
+                    for (macro in SessionMacro.entries) {
+                        KeyChip(
+                            label = macro.label,
+                            accessibleName = macro.accessibleName,
+                            active = false,
+                            onClick = { triggerMacro(macro, closeSheet = false) },
+                        )
+                    }
 
                     for (qk in QUICK_KEYS) {
                         KeyChip(

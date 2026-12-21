@@ -846,6 +846,7 @@ async fn handle_session(
     let client_hdr_enabled = Arc::new(AtomicBool::new(false));
     let requested_target: Arc<Mutex<Option<CaptureTarget>>> = Arc::new(Mutex::new(None));
     let list_sources_now = Arc::new(AtomicBool::new(false));
+    let capture_cursor = Arc::new(AtomicBool::new(!caps.cursor_forwarding));
 
     let file_bridge = match shared.lock().ok().and_then(|g| g.file_mgr.clone()) {
         Some(mgr) => {
@@ -933,6 +934,7 @@ async fn handle_session(
         let client_hdr_enabled = client_hdr_enabled.clone();
         let requested_target_ctrl = requested_target.clone();
         let list_sources_ctrl = list_sources_now.clone();
+        let capture_cursor_ctrl = capture_cursor.clone();
         tokio::spawn(async move {
             let mut buf = [0u8; 8192];
             while !sess_stop.load(Ordering::Relaxed) && !master_stop.load(Ordering::Relaxed) {
@@ -967,6 +969,13 @@ async fn handle_session(
                         }
                         ClientMsg::SelectCaptureTarget(target) => {
                             *requested_target_ctrl.lock().unwrap() = Some(target);
+                        }
+                        ClientMsg::SetCursorForwarding(forwarding) => {
+                            capture_cursor_ctrl.store(!forwarding, Ordering::Relaxed);
+                            tracing::info!(
+                                "Linux host client toggled live cursor forwarding -> {}",
+                                if forwarding { "forwarded" } else { "in-video" }
+                            );
                         }
                         ClientMsg::Resize(req) => {
                             resize_planner.lock().unwrap().queue(req, Instant::now());
@@ -1106,7 +1115,7 @@ async fn handle_session(
         let ctx = egui_ctx.clone();
         let mouse_policy = mouse_policy.clone();
         let target_mon_rect = target_mon_rect.clone();
-        let capture_cursor = !caps.cursor_forwarding;
+        let capture_cursor = capture_cursor.clone();
         std::thread::Builder::new()
             .name("reach-linux-host-enc".into())
             .spawn(move || {
@@ -1278,7 +1287,7 @@ fn capture_encode_loop(
     resize_planner: Arc<Mutex<HyprResizePlanner>>,
     mouse_policy: Arc<Mutex<MouseModePolicy>>,
     target_mon_rect: Arc<Mutex<Option<(i32, i32, u32, u32)>>>,
-    capture_cursor: bool,
+    capture_cursor: Arc<AtomicBool>,
     client_max_bps: Arc<AtomicU64>,
     client_live_resize: Arc<AtomicBool>,
     target_fps: Arc<AtomicU32>,
@@ -1354,7 +1363,8 @@ fn capture_encode_loop(
         .map(|v| v.output_name().to_string())
         .or_else(|| (!settings.target_device.is_empty()).then(|| settings.target_device.clone()));
 
-    let mut capturer = WaylandCapturer::open(target_output.as_deref(), capture_cursor, true)
+    let mut cur_capture_cursor = capture_cursor.load(Ordering::Relaxed);
+    let mut capturer = WaylandCapturer::open(target_output.as_deref(), cur_capture_cursor, true)
         .context("open Wayland zwlr_screencopy_manager_v1 capturer")?;
     *target_mon_rect.lock().unwrap() = monitor_rect_for_output(Some(capturer.output_name()));
     let first_frame = capturer.capture_frame()?;
@@ -1465,6 +1475,18 @@ fn capture_encode_loop(
 
     while !sess_stop.load(Ordering::Relaxed) && !master_stop.load(Ordering::Relaxed) {
         let loop_start = Instant::now();
+        let want_capture_cursor = capture_cursor.load(Ordering::Relaxed);
+        if want_capture_cursor != cur_capture_cursor {
+            cur_capture_cursor = want_capture_cursor;
+            capturer.set_overlay_cursor(cur_capture_cursor);
+            if !cur_capture_cursor {
+                cursor_tracker.reset_shape_cache();
+            }
+            tracing::info!(
+                "Linux host switched cursor capture -> {}",
+                if cur_capture_cursor { "in-video" } else { "forwarded" }
+            );
+        }
         if list_sources_now.swap(false, Ordering::Relaxed) {
             let _ = msg_tx.send(build_linux_capture_sources(
                 &active_target,
@@ -1478,7 +1500,7 @@ fn capture_encode_loop(
             if next_target != active_target {
                 match &next_target {
                     CaptureTarget::Monitor(out_name) => {
-                        match WaylandCapturer::open(Some(out_name), capture_cursor, true) {
+                        match WaylandCapturer::open(Some(out_name), cur_capture_cursor, true) {
                             Ok(mut new_cap) => {
                                 match new_cap.capture_frame() {
                                     Ok(f) => {
@@ -1569,6 +1591,11 @@ fn capture_encode_loop(
             cursor_msgs.clear();
             cursor_tracker.poll(pol, resize_frozen, &mut cursor_msgs);
             for msg in cursor_msgs.drain(..) {
+                if cur_capture_cursor
+                    && matches!(msg, HostMsg::CursorShape { .. } | HostMsg::CursorSet { .. })
+                {
+                    continue;
+                }
                 let _ = msg_tx.send(msg);
             }
         }

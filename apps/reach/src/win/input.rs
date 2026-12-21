@@ -3,7 +3,8 @@ use std::collections::HashSet;
 use reach_input::hid_to_win_scancode;
 use reach_proto::control::{HostMsg, MouseButton, MouseMode};
 use reach_proto::datagram::{MouseAbs, MouseRel};
-use windows::Win32::Foundation::RECT;
+use windows::core::{s, w, BOOL};
+use windows::Win32::Foundation::{FreeLibrary, RECT};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
@@ -11,6 +12,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationValuePattern, UIA_ComboBoxControlTypeId,
     UIA_CustomControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
@@ -221,6 +223,15 @@ impl InputInjector {
         }
     }
 
+    pub fn is_ctrl_alt_del_chord(&self, usage: u16, down: bool) -> bool {
+        if !down || usage != 0x4C {
+            return false;
+        }
+        let ctrl_held = self.held_hid_keys.contains(&0xE0) || self.held_hid_keys.contains(&0xE4);
+        let alt_held = self.held_hid_keys.contains(&0xE2) || self.held_hid_keys.contains(&0xE6);
+        ctrl_held && alt_held
+    }
+
     pub fn inject_text(&mut self, text: &str) {
         if text.is_empty() {
             return;
@@ -340,6 +351,12 @@ impl CursorTracker {
             last_shape_id: None,
             sent_shapes: HashSet::new(),
         }
+    }
+
+    pub fn reset_shape_cache(&mut self) {
+        self.last_hcursor = 0;
+        self.last_shape_id = None;
+        self.sent_shapes.clear();
     }
 
     pub fn poll(&mut self, mon_rect: RECT, out_msgs: &mut Vec<HostMsg>) {
@@ -730,4 +747,50 @@ fn probe_focused_text_input(uia: Option<&IUIAutomation>, cursor_was_ibeam: bool)
 
     // 3. Fallback when foreground app exposes neither caret nor UIA.
     cursor_was_ibeam
+}
+
+/// Attempt to invoke Windows `sas.dll!SendSAS(FALSE)` when running as the elevated SYSTEM service.
+/// Returns `true` if the `SendSAS` entrypoint was loaded and called, or `false` if unavailable.
+pub fn try_send_windows_sas() -> bool {
+    type SendSasFn = unsafe extern "system" fn(BOOL);
+    unsafe {
+        let Ok(module) = LoadLibraryW(w!("sas.dll")) else {
+            return false;
+        };
+        let proc = GetProcAddress(module, s!("SendSAS"));
+        let called = if let Some(addr) = proc {
+            let send_sas: SendSasFn = std::mem::transmute(addr);
+            send_sas(BOOL(0));
+            true
+        } else {
+            false
+        };
+        let _ = FreeLibrary(module);
+        called
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_ctrl_alt_del_chord_without_sending_input() {
+        let mut inj = InputInjector::default();
+        assert!(!inj.is_ctrl_alt_del_chord(0x4C, true));
+
+        inj.held_hid_keys.insert(0xE0); // Left Ctrl
+        assert!(!inj.is_ctrl_alt_del_chord(0x4C, true));
+
+        inj.held_hid_keys.insert(0xE2); // Left Alt
+        assert!(inj.is_ctrl_alt_del_chord(0x4C, true));
+        assert!(!inj.is_ctrl_alt_del_chord(0x4C, false));
+        assert!(!inj.is_ctrl_alt_del_chord(0x2B, true));
+
+        inj.held_hid_keys.clear();
+        inj.held_hid_keys.insert(0xE4); // Right Ctrl
+        inj.held_hid_keys.insert(0xE6); // Right Alt
+        assert!(inj.is_ctrl_alt_del_chord(0x4C, true));
+        inj.held_hid_keys.clear();
+    }
 }
