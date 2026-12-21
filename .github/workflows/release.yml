@@ -151,6 +151,9 @@ jobs:
           foreach ($f in @("install.ps1", "uninstall.ps1", "build.ps1", "vdd_settings.xml", "LICENSE")) {
             Copy-Item "drivers\reach-vdd\$f" "winpkg\driver\$f"
           }
+          foreach ($f in @("ReachVDD.inf", "ReachVDD.dll", "reachvdd.cat", "ReachTestCert.cer")) {
+            Copy-Item "drivers\reach-vdd\prebuilt\$f" "winpkg\driver\$f"
+          }
           Compress-Archive -Path winpkg\* -DestinationPath Reach-Windows-x64.zip
 
       - uses: actions/upload-artifact@v4

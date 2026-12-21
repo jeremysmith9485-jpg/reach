@@ -45,6 +45,18 @@
       <Component Id="DriverLicenseComponent" Guid="08D4EE44-2DB9-4430-AF97-B9C99ED2C0A4">
         <File Id="DriverLicenseFile" Source="$(var.StageDir)\driver\LICENSE" KeyPath="yes" />
       </Component>
+      <Component Id="DriverInfComponent" Guid="A14C6C69-1C18-4D9F-B94D-2C2F9E64F101">
+        <File Id="DriverInfFile" Source="$(var.StageDir)\driver\ReachVDD.inf" KeyPath="yes" />
+      </Component>
+      <Component Id="DriverDllComponent" Guid="B25D7D7A-2D29-4E80-8A5E-3D30AF75F202">
+        <File Id="DriverDllFile" Source="$(var.StageDir)\driver\ReachVDD.dll" KeyPath="yes" />
+      </Component>
+      <Component Id="DriverCatComponent" Guid="C36E8E8B-3E3A-4F91-9B6F-4E41BA86F303">
+        <File Id="DriverCatFile" Source="$(var.StageDir)\driver\reachvdd.cat" KeyPath="yes" />
+      </Component>
+      <Component Id="DriverCertComponent" Guid="D47F9F9C-4F4B-40A2-AC70-5F52CB97F404">
+        <File Id="DriverCertFile" Source="$(var.StageDir)\driver\ReachTestCert.cer" KeyPath="yes" />
+      </Component>
     </ComponentGroup>
 
     <ComponentGroup Id="ShortcutComponents" Directory="ApplicationProgramsFolder">

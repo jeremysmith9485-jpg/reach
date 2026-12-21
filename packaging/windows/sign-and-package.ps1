@@ -17,6 +17,13 @@ try {
     foreach ($f in @("install.ps1", "uninstall.ps1", "build.ps1", "vdd_settings.xml", "LICENSE")) {
         Copy-Item -Force (Join-Path $RepoRoot "drivers\reach-vdd\$f") (Join-Path $StageDir "driver\$f")
     }
+    $VddBinDir = Join-Path $RepoRoot "drivers\reach-vdd\prebuilt"
+    if (-not (Test-Path (Join-Path $VddBinDir "ReachVDD.inf"))) {
+        $VddBinDir = Join-Path $RepoRoot "drivers\reach-vdd\out"
+    }
+    foreach ($f in @("ReachVDD.inf", "ReachVDD.dll", "reachvdd.cat", "ReachTestCert.cer")) {
+        Copy-Item -Force (Join-Path $VddBinDir $f) (Join-Path $StageDir "driver\$f")
+    }
 
     $WxsPath = Join-Path $PSScriptRoot "Reach.wxs"
     $MsiVersion = ($Version.TrimStart('v', 'V').Split('-')[0].Split('+')[0])

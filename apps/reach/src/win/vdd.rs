@@ -956,24 +956,50 @@ impl Drop for SoloGuard {
     }
 }
 
-/// Find `driver/install.ps1` (packaged dist layout) or `drivers/reach-vdd/install.ps1` (repo layout).
+/// Pure helper checking whether the directory holding `install.ps1` (or its `out/` / `prebuilt/`
+/// subdirectories) contains the signed ReachVDD driver payload (`ReachVDD.inf` + `ReachVDD.dll`).
+pub fn script_has_driver_payload(script_path: &std::path::Path) -> bool {
+    let Some(dir) = script_path.parent() else {
+        return false;
+    };
+    [dir.to_path_buf(), dir.join("out"), dir.join("prebuilt")]
+        .iter()
+        .any(|d| d.join("ReachVDD.inf").is_file() && d.join("ReachVDD.dll").is_file())
+}
+
+/// Find `driver/install.ps1` (packaged dist/MSI layout) or `drivers/reach-vdd/install.ps1` (repo layout),
+/// preferring the first script whose signed ReachVDD driver payload is present.
 pub fn find_install_script() -> Option<PathBuf> {
+    let mut fallback: Option<PathBuf> = None;
+    let mut consider = |p: PathBuf| -> Option<PathBuf> {
+        if !p.is_file() {
+            return None;
+        }
+        if script_has_driver_payload(&p) {
+            return Some(p);
+        }
+        if fallback.is_none() {
+            fallback = Some(p);
+        }
+        None
+    };
+
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let packaged = dir.join("driver").join("install.ps1");
-            if packaged.is_file() {
-                return Some(packaged);
+            if let Some(hit) = consider(dir.join("driver").join("install.ps1")) {
+                return Some(hit);
             }
             for ancestor in dir.ancestors().take(5) {
-                let dev = ancestor.join("drivers").join("reach-vdd").join("install.ps1");
-                if dev.is_file() {
-                    return Some(dev);
+                if let Some(hit) = consider(ancestor.join("drivers").join("reach-vdd").join("install.ps1")) {
+                    return Some(hit);
                 }
             }
         }
     }
-    let cwd = PathBuf::from(r"drivers\reach-vdd\install.ps1");
-    cwd.is_file().then_some(cwd)
+    if let Some(hit) = consider(PathBuf::from(r"drivers\reach-vdd\install.ps1")) {
+        return Some(hit);
+    }
+    fallback
 }
 
 /// Launch the driver installer in an elevated PowerShell window (triggers Windows UAC prompt).
@@ -1065,5 +1091,37 @@ mod tests {
             b"prefix\0ERROR SETMODE_INVALID\0OK SETMODE\0suffix"
         ));
         assert!(!dll_bytes_have_legacy_setmode_guard(b""));
+    }
+
+    #[test]
+    fn find_driver_payload_checks_flat_out_and_prebuilt_dirs() {
+        let root = std::env::temp_dir().join(format!("reach-vdd-payload-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let script = root.join("install.ps1");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&script, "# test").unwrap();
+        assert!(!script_has_driver_payload(&script));
+
+        // prebuilt/ layout
+        std::fs::create_dir_all(root.join("prebuilt")).unwrap();
+        std::fs::write(root.join("prebuilt").join("ReachVDD.inf"), "inf").unwrap();
+        assert!(!script_has_driver_payload(&script));
+        std::fs::write(root.join("prebuilt").join("ReachVDD.dll"), "dll").unwrap();
+        assert!(script_has_driver_payload(&script));
+
+        // out/ layout
+        let _ = std::fs::remove_dir_all(root.join("prebuilt"));
+        std::fs::create_dir_all(root.join("out")).unwrap();
+        std::fs::write(root.join("out").join("ReachVDD.inf"), "inf").unwrap();
+        std::fs::write(root.join("out").join("ReachVDD.dll"), "dll").unwrap();
+        assert!(script_has_driver_payload(&script));
+
+        // flat layout (MSI / dist zip)
+        let _ = std::fs::remove_dir_all(root.join("out"));
+        std::fs::write(root.join("ReachVDD.inf"), "inf").unwrap();
+        std::fs::write(root.join("ReachVDD.dll"), "dll").unwrap();
+        assert!(script_has_driver_payload(&script));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
