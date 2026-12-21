@@ -1,0 +1,352 @@
+package dev.reach.android
+
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
+import android.view.View
+import kotlin.math.roundToInt
+
+/**
+ * Hardware-accelerated multi-touch Xbox 360 virtual gamepad overlay.
+ *
+ * Returns `false` from [onTouchEvent] when a touch lands in empty space so gestures pass directly
+ * through to [ReachInputOverlayView] underneath.
+ */
+class VirtualGamepadOverlayView(context: Context) : View(context) {
+    private val engine = VirtualGamepadEngine()
+    private val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
+
+    var overlayOpacity: Float = 0.65f
+        set(value) {
+            val clamped = value.coerceIn(0.20f, 1.00f)
+            if (field != clamped) {
+                field = clamped
+                invalidate()
+            }
+        }
+
+    var overlayScale: Float = 1.00f
+        set(value) {
+            val clamped = value.coerceIn(0.70f, 1.40f)
+            if (field != clamped) {
+                field = clamped
+                rebuildLayout()
+                invalidate()
+            }
+        }
+
+    var hapticsEnabled: Boolean = true
+    var onStateChanged: (VirtualGamepadOutput) -> Unit = {}
+
+    // Pre-allocated drawing objects (zero allocations inside onDraw).
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        isFakeBoldText = true
+    }
+    private val rectF = RectF()
+    private val tempRectF = RectF()
+
+    private val colA = Color.rgb(34, 197, 94)
+    private val colB = Color.rgb(239, 68, 68)
+    private val colX = Color.rgb(59, 130, 246)
+    private val colY = Color.rgb(234, 179, 8)
+    private val colAccent = Color.rgb(96, 165, 250)
+
+    init {
+        isFocusable = false
+        isClickable = false
+        isHapticFeedbackEnabled = true
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        rebuildLayout()
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (visibility != VISIBLE) {
+            resetAndEmit()
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        resetAndEmit()
+        super.onDetachedFromWindow()
+    }
+
+    private fun rebuildLayout() {
+        if (width <= 0 || height <= 0) return
+        engine.updateLayout(
+            computeVirtualGamepadLayout(
+                width = width.toFloat(),
+                height = height.toFloat(),
+                density = density,
+                scale = overlayScale,
+            ),
+        )
+    }
+
+    private fun resetAndEmit() {
+        val out = engine.resetAll()
+        onStateChanged(out)
+        invalidate()
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        val prev = engine.output
+        var handled = false
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                val id = event.getPointerId(0)
+                handled = engine.onPointerDown(id, event.x, event.y)
+                if (!handled) {
+                    return false
+                }
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                val idx = event.actionIndex
+                val id = event.getPointerId(idx)
+                handled = engine.onPointerDown(id, event.getX(idx), event.getY(idx))
+            }
+            MotionEvent.ACTION_MOVE -> {
+                for (i in 0 until event.pointerCount) {
+                    val id = event.getPointerId(i)
+                    if (engine.onPointerMove(id, event.getX(i), event.getY(i))) {
+                        handled = true
+                    }
+                }
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                val idx = event.actionIndex
+                val id = event.getPointerId(idx)
+                handled = engine.onPointerUp(id)
+            }
+            MotionEvent.ACTION_UP -> {
+                val id = event.getPointerId(0)
+                handled = engine.onPointerUp(id)
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                engine.resetAll()
+                handled = true
+            }
+        }
+
+        if (hapticsEnabled && engine.lastEventTriggeredPress) {
+            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        }
+        val next = engine.output
+        if (next != prev) {
+            onStateChanged(next)
+        }
+        if (handled) {
+            invalidate()
+        }
+        return handled
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val l = engine.layout ?: return
+        val op = overlayOpacity.coerceIn(0.20f, 1.00f)
+
+        // Shoulder pills (LT/LB/RT/RB).
+        drawPill(canvas, l.btnLt, "LT", engine.output.leftTrigger > 0, op, colAccent)
+        drawPill(canvas, l.btnLb, "LB", engine.isButtonPressed(XINPUT_LEFT_SHOULDER), op, colAccent)
+        drawPill(canvas, l.btnRt, "RT", engine.output.rightTrigger > 0, op, colAccent)
+        drawPill(canvas, l.btnRb, "RB", engine.isButtonPressed(XINPUT_RIGHT_SHOULDER), op, colAccent)
+
+        // Analog thumbsticks.
+        drawStick(canvas, l.leftStick, engine.leftStickNormX, engine.leftStickNormY, engine.isControlPressed(VirtualControlId.LEFT_STICK), "L", op)
+        drawStick(canvas, l.rightStick, engine.rightStickNormX, engine.rightStickNormY, engine.isControlPressed(VirtualControlId.RIGHT_STICK), "R", op)
+
+        // 8-way D-pad.
+        drawDpad(canvas, l.dpad, engine.dpadMask, op)
+
+        // L3 / R3 stick-click buttons.
+        drawCircleButton(canvas, l.btnL3, "L3", engine.isButtonPressed(XINPUT_LEFT_THUMB), op, colAccent)
+        drawCircleButton(canvas, l.btnR3, "R3", engine.isButtonPressed(XINPUT_RIGHT_THUMB), op, colAccent)
+
+        // Color-coded Xbox ABXY face buttons.
+        drawCircleButton(canvas, l.btnY, "Y", engine.isButtonPressed(XINPUT_Y), op, colY)
+        drawCircleButton(canvas, l.btnX, "X", engine.isButtonPressed(XINPUT_X), op, colX)
+        drawCircleButton(canvas, l.btnB, "B", engine.isButtonPressed(XINPUT_B), op, colB)
+        drawCircleButton(canvas, l.btnA, "A", engine.isButtonPressed(XINPUT_A), op, colA)
+
+        // Center View / Xbox / Menu pills.
+        drawPill(canvas, l.btnBack, "VIEW", engine.isButtonPressed(XINPUT_BACK), op, colAccent)
+        drawPill(canvas, l.btnGuide, "X", engine.isButtonPressed(XINPUT_GUIDE), op, colA)
+        drawPill(canvas, l.btnStart, "MENU", engine.isButtonPressed(XINPUT_START), op, colAccent)
+    }
+
+    private fun alpha(base: Int, op: Float): Int =
+        (base * op).roundToInt().coerceIn(0, 255)
+
+    private fun withAlpha(rgb: Int, a: Int): Int =
+        Color.argb(a, Color.red(rgb), Color.green(rgb), Color.blue(rgb))
+
+    private fun drawStick(
+        canvas: Canvas,
+        stick: StickHit,
+        normX: Float,
+        normY: Float,
+        pressed: Boolean,
+        label: String,
+        op: Float,
+    ) {
+        fillPaint.color = Color.argb(alpha(if (pressed) 135 else 95, op), 14, 20, 32)
+        canvas.drawCircle(stick.cx, stick.cy, stick.outerRadius, fillPaint)
+
+        strokePaint.strokeWidth = 2.0f * density
+        strokePaint.color = if (pressed) withAlpha(colAccent, alpha(235, op)) else Color.argb(alpha(145, op), 226, 232, 240)
+        canvas.drawCircle(stick.cx, stick.cy, stick.outerRadius, strokePaint)
+
+        // Subtle crosshair ticks inside outer ring.
+        strokePaint.strokeWidth = 1.2f * density
+        strokePaint.color = Color.argb(alpha(65, op), 226, 232, 240)
+        val inner = stick.outerRadius * 0.72f
+        val outer = stick.outerRadius * 0.90f
+        canvas.drawLine(stick.cx - outer, stick.cy, stick.cx - inner, stick.cy, strokePaint)
+        canvas.drawLine(stick.cx + inner, stick.cy, stick.cx + outer, stick.cy, strokePaint)
+        canvas.drawLine(stick.cx, stick.cy - outer, stick.cx, stick.cy - inner, strokePaint)
+        canvas.drawLine(stick.cx, stick.cy + inner, stick.cx, stick.cy + outer, strokePaint)
+
+        val knobX = stick.cx + normX * (stick.outerRadius - stick.knobRadius * 0.45f)
+        val knobY = stick.cy + normY * (stick.outerRadius - stick.knobRadius * 0.45f)
+
+        fillPaint.color = if (pressed) {
+            withAlpha(colAccent, alpha(165, op))
+        } else {
+            Color.argb(alpha(150, op), 51, 65, 85)
+        }
+        canvas.drawCircle(knobX, knobY, stick.knobRadius, fillPaint)
+
+        strokePaint.strokeWidth = 1.8f * density
+        strokePaint.color = Color.argb(alpha(220, op), 248, 250, 252)
+        canvas.drawCircle(knobX, knobY, stick.knobRadius, strokePaint)
+
+        textPaint.textSize = stick.knobRadius * 0.72f
+        textPaint.color = Color.argb(alpha(200, op), 226, 232, 240)
+        val ty = knobY - (textPaint.descent() + textPaint.ascent()) * 0.5f
+        canvas.drawText(label, knobX, ty, textPaint)
+    }
+
+    private fun drawDpad(canvas: Canvas, dpad: CircleHit, mask: Int, op: Float) {
+        val r = dpad.radius
+        val armW = r * 0.36f
+        val armCorner = armW * 0.28f
+
+        // Backing halo disc.
+        fillPaint.color = Color.argb(alpha(78, op), 14, 20, 32)
+        canvas.drawCircle(dpad.cx, dpad.cy, r, fillPaint)
+
+        strokePaint.strokeWidth = 1.5f * density
+        strokePaint.color = Color.argb(alpha(115, op), 226, 232, 240)
+        canvas.drawCircle(dpad.cx, dpad.cy, r, strokePaint)
+
+        // Base cross shape.
+        fillPaint.color = Color.argb(alpha(155, op), 30, 41, 59)
+        rectF.set(dpad.cx - armW, dpad.cy - r * 0.90f, dpad.cx + armW, dpad.cy + r * 0.90f)
+        canvas.drawRoundRect(rectF, armCorner, armCorner, fillPaint)
+        tempRectF.set(dpad.cx - r * 0.90f, dpad.cy - armW, dpad.cx + r * 0.90f, dpad.cy + armW)
+        canvas.drawRoundRect(tempRectF, armCorner, armCorner, fillPaint)
+
+        // Directional active highlights.
+        fillPaint.color = withAlpha(colAccent, alpha(225, op))
+        if ((mask and XINPUT_DPAD_UP) != 0) {
+            tempRectF.set(dpad.cx - armW * 0.88f, dpad.cy - r * 0.86f, dpad.cx + armW * 0.88f, dpad.cy - r * 0.24f)
+            canvas.drawRoundRect(tempRectF, armCorner, armCorner, fillPaint)
+        }
+        if ((mask and XINPUT_DPAD_DOWN) != 0) {
+            tempRectF.set(dpad.cx - armW * 0.88f, dpad.cy + r * 0.24f, dpad.cx + armW * 0.88f, dpad.cy + r * 0.86f)
+            canvas.drawRoundRect(tempRectF, armCorner, armCorner, fillPaint)
+        }
+        if ((mask and XINPUT_DPAD_LEFT) != 0) {
+            tempRectF.set(dpad.cx - r * 0.86f, dpad.cy - armW * 0.88f, dpad.cx - r * 0.24f, dpad.cy + armW * 0.88f)
+            canvas.drawRoundRect(tempRectF, armCorner, armCorner, fillPaint)
+        }
+        if ((mask and XINPUT_DPAD_RIGHT) != 0) {
+            tempRectF.set(dpad.cx + r * 0.24f, dpad.cy - armW * 0.88f, dpad.cx + r * 0.86f, dpad.cy + armW * 0.88f)
+            canvas.drawRoundRect(tempRectF, armCorner, armCorner, fillPaint)
+        }
+
+        // Direction glyphs.
+        textPaint.textSize = r * 0.30f
+        textPaint.color = Color.argb(alpha(225, op), 248, 250, 252)
+        val halfFont = (textPaint.descent() + textPaint.ascent()) * 0.5f
+        canvas.drawText("▲", dpad.cx, dpad.cy - r * 0.58f - halfFont, textPaint)
+        canvas.drawText("▼", dpad.cx, dpad.cy + r * 0.58f - halfFont, textPaint)
+        canvas.drawText("◀", dpad.cx - r * 0.58f, dpad.cy - halfFont, textPaint)
+        canvas.drawText("▶", dpad.cx + r * 0.58f, dpad.cy - halfFont, textPaint)
+    }
+
+    private fun drawCircleButton(
+        canvas: Canvas,
+        btn: CircleHit,
+        label: String,
+        pressed: Boolean,
+        op: Float,
+        accentRgb: Int,
+    ) {
+        if (pressed) {
+            fillPaint.color = withAlpha(accentRgb, alpha(95, op))
+            canvas.drawCircle(btn.cx, btn.cy, btn.radius * 1.18f, fillPaint)
+        }
+        fillPaint.color = if (pressed) {
+            withAlpha(accentRgb, alpha(225, op))
+        } else {
+            Color.argb(alpha(130, op), 14, 20, 32)
+        }
+        canvas.drawCircle(btn.cx, btn.cy, btn.radius, fillPaint)
+
+        strokePaint.strokeWidth = 2.0f * density
+        strokePaint.color = withAlpha(accentRgb, alpha(if (pressed) 255 else 210, op))
+        canvas.drawCircle(btn.cx, btn.cy, btn.radius, strokePaint)
+
+        textPaint.textSize = btn.radius * if (label.length >= 2) 0.72f else 0.92f
+        textPaint.color = if (pressed) {
+            Color.argb(alpha(255, op), 255, 255, 255)
+        } else {
+            withAlpha(accentRgb, alpha(245, op))
+        }
+        val ty = btn.cy - (textPaint.descent() + textPaint.ascent()) * 0.5f
+        canvas.drawText(label, btn.cx, ty, textPaint)
+    }
+
+    private fun drawPill(
+        canvas: Canvas,
+        pill: PillHit,
+        label: String,
+        pressed: Boolean,
+        op: Float,
+        accentRgb: Int,
+    ) {
+        val corner = pill.height * 0.45f
+        rectF.set(pill.left, pill.top, pill.right, pill.bottom)
+        fillPaint.color = if (pressed) {
+            withAlpha(accentRgb, alpha(210, op))
+        } else {
+            Color.argb(alpha(122, op), 14, 20, 32)
+        }
+        canvas.drawRoundRect(rectF, corner, corner, fillPaint)
+
+        strokePaint.strokeWidth = 1.6f * density
+        strokePaint.color = if (pressed) {
+            withAlpha(accentRgb, alpha(255, op))
+        } else {
+            Color.argb(alpha(150, op), 226, 232, 240)
+        }
+        canvas.drawRoundRect(rectF, corner, corner, strokePaint)
+
+        textPaint.textSize = pill.height * 0.44f
+        textPaint.color = Color.argb(alpha(240, op), 248, 250, 252)
+        val ty = pill.cy - (textPaint.descent() + textPaint.ascent()) * 0.5f
+        canvas.drawText(label, pill.cx, ty, textPaint)
+    }
+}

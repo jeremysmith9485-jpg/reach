@@ -563,7 +563,7 @@ struct ActiveSession {
     input: Arc<Mutex<input::AndroidInputState>>,
     rumble_queue: Arc<Mutex<VecDeque<GamepadRumbleEvent>>>,
     cursor_updates: Arc<Mutex<VecDeque<CursorUpdateEvent>>>,
-    connected_pads: Arc<Mutex<[bool; 4]>>,
+    connected_pads: Arc<Mutex<[Option<String>; 4]>>,
 }
 
 static CORE_STATE: OnceLock<Mutex<CoreState>> = OnceLock::new();
@@ -1312,7 +1312,7 @@ pub fn start_session(
     let input_state = Arc::new(Mutex::new(input::AndroidInputState::new()));
     let rumble_queue = Arc::new(Mutex::new(VecDeque::with_capacity(32)));
     let cursor_updates = Arc::new(Mutex::new(VecDeque::with_capacity(32)));
-    let connected_pads = Arc::new(Mutex::new([false; 4]));
+    let connected_pads = Arc::new(Mutex::new([const { None }; 4]));
     let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<ClientMsg>();
     let (mic_tx, mut mic_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
     let (file_tx, mut file_rx) =
@@ -1346,7 +1346,7 @@ pub fn start_session(
             input: input_state,
             rumble_queue: rumble_queue.clone(),
             cursor_updates: cursor_updates.clone(),
-            connected_pads,
+            connected_pads: connected_pads.clone(),
         });
     }
 
@@ -1359,6 +1359,7 @@ pub fn start_session(
     let am_bg = audio_muted.clone();
     let rq_bg = rumble_queue;
     let cu_bg = cursor_updates;
+    let pads_bg = connected_pads;
     let conn_bg = conn_slot;
     rt.spawn(async move {
         if let Err(e) = run_android_session(
@@ -1386,6 +1387,7 @@ pub fn start_session(
             am_bg,
             rq_bg,
             cu_bg,
+            pads_bg,
             conn_bg,
         )
         .await
@@ -1439,6 +1441,7 @@ async fn run_android_session(
     audio_muted: Arc<AtomicBool>,
     rumble_queue: Arc<Mutex<VecDeque<GamepadRumbleEvent>>>,
     cursor_updates: Arc<Mutex<VecDeque<CursorUpdateEvent>>>,
+    connected_pads: Arc<Mutex<[Option<String>; 4]>>,
     conn_slot: Arc<Mutex<Option<iroh::endpoint::Connection>>>,
 ) -> anyhow::Result<()> {
     let mut backoff = ReconnectBackoff::default();
@@ -1501,6 +1504,7 @@ async fn run_android_session(
             &audio_muted,
             &rumble_queue,
             &cursor_updates,
+            &connected_pads,
             &conn_slot,
         )
         .await;
@@ -1601,6 +1605,7 @@ async fn run_android_session_attempt(
     audio_muted: &Arc<AtomicBool>,
     rumble_queue: &Arc<Mutex<VecDeque<GamepadRumbleEvent>>>,
     cursor_updates: &Arc<Mutex<VecDeque<CursorUpdateEvent>>>,
+    connected_pads: &Arc<Mutex<[Option<String>; 4]>>,
     conn_slot: &Arc<Mutex<Option<iroh::endpoint::Connection>>>,
 ) -> AndroidAttemptOutcome {
     let attempt_stop = Arc::new(AtomicBool::new(false));
@@ -1929,6 +1934,16 @@ async fn run_android_session_attempt(
                                         } else {
                                             "Connected (dynamic resize active)".into()
                                         };
+                                    }
+                                    if let Ok(pads) = connected_pads.lock() {
+                                        for (idx, maybe_name) in pads.iter().enumerate() {
+                                            if let Some(name) = maybe_name {
+                                                let _ = ctrl_tx.send(ClientMsg::GamepadConnect {
+                                                    pad_id: idx as u8,
+                                                    name: name.clone(),
+                                                });
+                                            }
+                                        }
                                     }
                                 }
                                 HostMsg::HostNetworkInfo { wol_macs } => {
@@ -2426,8 +2441,8 @@ pub fn connect_gamepad(pad_id: u32, name: String) {
                 inp.reset_gamepad_seq(pad_id as u8);
             }
             if let Ok(mut pads) = active.connected_pads.lock() {
-                pads[pad_id as usize] = true;
-                let count = pads.iter().filter(|&&b| b).count() as u32;
+                pads[pad_id as usize] = Some(name.clone());
+                let count = pads.iter().filter(|p| p.is_some()).count() as u32;
                 if let Ok(mut snap) = active.snapshot.lock() {
                     snap.active_gamepads = count;
                 }
@@ -2448,8 +2463,8 @@ pub fn disconnect_gamepad(pad_id: u32) {
     if let Ok(slot) = session_slot().lock() {
         if let Some(active) = slot.as_ref() {
             if let Ok(mut pads) = active.connected_pads.lock() {
-                pads[pad_id as usize] = false;
-                let count = pads.iter().filter(|&&b| b).count() as u32;
+                pads[pad_id as usize] = None;
+                let count = pads.iter().filter(|p| p.is_some()).count() as u32;
                 if let Ok(mut snap) = active.snapshot.lock() {
                     snap.active_gamepads = count;
                 }
@@ -3553,5 +3568,23 @@ mod tests {
         assert_eq!(after_idr.frame_id, 0);
         assert_eq!(after_p.stream_gen, 1001);
         assert_eq!(after_p.frame_id, 1);
+    }
+
+    #[test]
+    fn connected_pads_slot_tracking_stores_names_and_counts() {
+        let mut pads: [Option<String>; 4] = [const { None }; 4];
+        assert_eq!(pads.iter().filter(|p| p.is_some()).count(), 0);
+
+        pads[0] = Some("Reach Virtual Xbox 360 Controller".into());
+        assert_eq!(pads.iter().filter(|p| p.is_some()).count(), 1);
+        assert_eq!(pads[0].as_deref(), Some("Reach Virtual Xbox 360 Controller"));
+
+        pads[1] = Some("Xbox Wireless Controller".into());
+        assert_eq!(pads.iter().filter(|p| p.is_some()).count(), 2);
+
+        pads[0] = None;
+        assert_eq!(pads.iter().filter(|p| p.is_some()).count(), 1);
+        assert!(pads[0].is_none());
+        assert_eq!(pads[1].as_deref(), Some("Xbox Wireless Controller"));
     }
 }

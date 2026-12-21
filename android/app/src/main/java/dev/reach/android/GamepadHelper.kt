@@ -7,6 +7,8 @@ import android.os.CombinedVibration
 import android.os.Handler
 import android.os.Looper
 import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -27,6 +29,7 @@ import kotlin.math.roundToInt
 class AndroidGamepadManager(
     context: Context,
     private val onCountChanged: (Int) -> Unit = {},
+    private val onVirtualPadVisibleChanged: (Boolean) -> Unit = {},
 ) : InputManager.InputDeviceListener {
 
     companion object {
@@ -105,13 +108,79 @@ class AndroidGamepadManager(
     private val inputManager = appContext.getSystemService(Context.INPUT_SERVICE) as? InputManager
     private val mainHandler = Handler(Looper.getMainLooper())
     private val slots = arrayOfNulls<PadState>(MAX_GAMEPADS)
+    private var virtualPadSlot: Int? = null
+    private var virtualPadRequested: Boolean = false
+    private var autoHideVirtualOnPhysical: Boolean = true
+    private var virtualPadHapticsEnabled: Boolean = true
+    private var lastVirtualOutput: VirtualGamepadOutput? = null
     private var started = false
+
+    val isVirtualPadActive: Boolean
+        get() = virtualPadSlot != null
+
+    val physicalGamepadCount: Int
+        get() = slots.count { it != null }
+
+    fun configureVirtualPad(
+        enabled: Boolean,
+        autoHideOnPhysical: Boolean,
+        hapticsEnabled: Boolean,
+    ) {
+        virtualPadRequested = enabled
+        autoHideVirtualOnPhysical = autoHideOnPhysical
+        virtualPadHapticsEnabled = hapticsEnabled
+        reconcileVirtualPadSlot()
+    }
+
+    fun updateVirtualPadState(output: VirtualGamepadOutput) {
+        val vSlot = virtualPadSlot ?: return
+        if (output == lastVirtualOutput) return
+        lastVirtualOutput = output
+        sendGamepadState(
+            padId = vSlot.toUInt(),
+            buttons = output.buttons.toUInt(),
+            leftTrigger = output.leftTrigger.toUInt(),
+            rightTrigger = output.rightTrigger.toUInt(),
+            thumbLx = output.thumbLx,
+            thumbLy = output.thumbLy,
+            thumbRx = output.thumbRx,
+            thumbRy = output.thumbRy,
+        )
+    }
+
+    private fun reconcileVirtualPadSlot() {
+        val hasPhysical = slots.any { it != null }
+        val shouldShow = started && virtualPadRequested && !(autoHideVirtualOnPhysical && hasPhysical)
+        val cur = virtualPadSlot
+        if (shouldShow && cur == null) {
+            val freeIdx = (0 until MAX_GAMEPADS).firstOrNull { slots[it] == null } ?: return
+            virtualPadSlot = freeIdx
+            lastVirtualOutput = VirtualGamepadOutput()
+            connectGamepad(freeIdx.toUInt(), VIRTUAL_PAD_NAME)
+            onVirtualPadVisibleChanged(true)
+        } else if (!shouldShow && cur != null) {
+            detachVirtualPadSlot()
+        }
+    }
+
+    private fun detachVirtualPadSlot() {
+        val cur = virtualPadSlot ?: return
+        virtualPadSlot = null
+        cancelPhoneRumble()
+        if (lastVirtualOutput?.isNeutral == false) {
+            sendGamepadState(cur.toUInt(), 0u, 0u, 0u, 0, 0, 0, 0)
+        }
+        lastVirtualOutput = null
+        disconnectGamepad(cur.toUInt())
+        onVirtualPadVisibleChanged(false)
+    }
 
     fun start() {
         if (started) return
         started = true
         inputManager?.registerInputDeviceListener(this, mainHandler)
         scanExistingDevices()
+        reconcileVirtualPadSlot()
     }
 
     fun stop() {
@@ -119,6 +188,7 @@ class AndroidGamepadManager(
         started = false
         inputManager?.unregisterInputDeviceListener(this)
         cancelAllRumble()
+        detachVirtualPadSlot()
         for (i in 0 until MAX_GAMEPADS) {
             if (slots[i] != null) {
                 slots[i] = null
@@ -153,6 +223,7 @@ class AndroidGamepadManager(
                 slots[i] = null
                 disconnectGamepad(i.toUInt())
                 onCountChanged(slots.count { it != null })
+                reconcileVirtualPadSlot()
                 break
             }
         }
@@ -171,8 +242,12 @@ class AndroidGamepadManager(
                 return st
             }
         }
-        val freeIdx = slots.indexOfFirst { it == null }
-        if (freeIdx < 0) return null
+        // Hand Player 1 (slot 0) back to the physical controller seamlessly when auto-hide is enabled.
+        if (autoHideVirtualOnPhysical && virtualPadSlot != null) {
+            detachVirtualPadSlot()
+        }
+        val freeIdx = (0 until MAX_GAMEPADS).firstOrNull { slots[it] == null && it != virtualPadSlot }
+            ?: return null
         val st = PadState(
             padId = freeIdx,
             deviceId = dev.id,
@@ -327,6 +402,11 @@ class AndroidGamepadManager(
     }
 
     fun applyRumble(padId: Int, largeMotor: Int, smallMotor: Int) {
+        if (padId == virtualPadSlot) {
+            if (!virtualPadHapticsEnabled) return
+            applyPhoneRumble(largeMotor, smallMotor)
+            return
+        }
         val st = slots.getOrNull(padId) ?: return
         val dev = inputManager?.getInputDevice(st.deviceId) ?: return
         val large = largeMotor.coerceIn(0, 255)
@@ -393,9 +473,48 @@ class AndroidGamepadManager(
     }
 
     fun cancelAllRumble() {
+        cancelPhoneRumble()
         for (st in slots) {
             if (st != null) {
                 cancelDeviceRumble(inputManager?.getInputDevice(st.deviceId))
+            }
+        }
+    }
+
+    private fun applyPhoneRumble(largeMotor: Int, smallMotor: Int) {
+        val large = largeMotor.coerceIn(0, 255)
+        val small = smallMotor.coerceIn(0, 255)
+        if (large == 0 && small == 0) {
+            cancelPhoneRumble()
+            return
+        }
+        val amp = max(large, small).coerceIn(1, 200)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = appContext.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                val vib = vm?.defaultVibrator ?: return
+                if (vib.hasVibrator()) {
+                    vib.vibrate(VibrationEffect.createOneShot(180L, amp))
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                val vib = appContext.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator ?: return
+                if (vib.hasVibrator()) {
+                    vib.vibrate(VibrationEffect.createOneShot(180L, amp))
+                }
+            }
+        }
+    }
+
+    private fun cancelPhoneRumble() {
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = appContext.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                vm?.cancel()
+            } else {
+                @Suppress("DEPRECATION")
+                val vib = appContext.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                vib?.cancel()
             }
         }
     }

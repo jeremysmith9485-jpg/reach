@@ -80,6 +80,10 @@ object ReachThemePrefs {
     private const val KEY_NATURAL_SCROLL = "natural_scroll"
     private const val KEY_AUTO_HIDE_TOOLBAR = "auto_hide_toolbar"
     private const val KEY_CURSOR_MODE = "trackpad_cursor_mode"
+    private const val KEY_VIRTUAL_PAD_OPACITY = "virtual_gamepad_opacity"
+    private const val KEY_VIRTUAL_PAD_SCALE = "virtual_gamepad_scale"
+    private const val KEY_VIRTUAL_PAD_AUTO_HIDE = "virtual_gamepad_auto_hide"
+    private const val KEY_VIRTUAL_PAD_HAPTICS = "virtual_gamepad_haptics"
 
     fun loadThemeMode(context: Context): ReachThemeMode {
         val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -138,6 +142,52 @@ object ReachThemePrefs {
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_CURSOR_MODE, mode.id)
+            .apply()
+    }
+
+    fun loadVirtualGamepadOpacity(context: Context): Float =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getFloat(KEY_VIRTUAL_PAD_OPACITY, 0.65f)
+            .coerceIn(0.20f, 1.00f)
+
+    fun saveVirtualGamepadOpacity(context: Context, value: Float) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putFloat(KEY_VIRTUAL_PAD_OPACITY, value.coerceIn(0.20f, 1.00f))
+            .apply()
+    }
+
+    fun loadVirtualGamepadScale(context: Context): Float =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getFloat(KEY_VIRTUAL_PAD_SCALE, 1.00f)
+            .coerceIn(0.70f, 1.40f)
+
+    fun saveVirtualGamepadScale(context: Context, value: Float) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putFloat(KEY_VIRTUAL_PAD_SCALE, value.coerceIn(0.70f, 1.40f))
+            .apply()
+    }
+
+    fun loadVirtualGamepadAutoHide(context: Context): Boolean =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_VIRTUAL_PAD_AUTO_HIDE, true)
+
+    fun saveVirtualGamepadAutoHide(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_VIRTUAL_PAD_AUTO_HIDE, enabled)
+            .apply()
+    }
+
+    fun loadVirtualGamepadHaptics(context: Context): Boolean =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_VIRTUAL_PAD_HAPTICS, true)
+
+    fun saveVirtualGamepadHaptics(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_VIRTUAL_PAD_HAPTICS, enabled)
             .apply()
     }
 }

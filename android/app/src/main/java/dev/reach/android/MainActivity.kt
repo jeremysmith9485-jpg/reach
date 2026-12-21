@@ -52,6 +52,7 @@ import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.SportsEsports
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Tune
@@ -108,6 +109,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.math.roundToInt
 import uniffi.reach_android.CoreInfo
 import uniffi.reach_android.DiscoveredHostInfo
 import uniffi.reach_android.HostProbeInfo
@@ -1331,6 +1333,18 @@ private fun SettingsTab(
     var cursorMode by remember {
         mutableStateOf(ReachThemePrefs.loadCursorMode(context))
     }
+    var virtualGamepadOpacity by remember {
+        mutableFloatStateOf(ReachThemePrefs.loadVirtualGamepadOpacity(context))
+    }
+    var virtualGamepadScale by remember {
+        mutableFloatStateOf(ReachThemePrefs.loadVirtualGamepadScale(context))
+    }
+    var virtualGamepadAutoHide by remember {
+        mutableStateOf(ReachThemePrefs.loadVirtualGamepadAutoHide(context))
+    }
+    var virtualGamepadHaptics by remember {
+        mutableStateOf(ReachThemePrefs.loadVirtualGamepadHaptics(context))
+    }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1437,6 +1451,74 @@ private fun SettingsTab(
                 onCheckedChange = { next ->
                     autoHideToolbar = next
                     ReachThemePrefs.saveAutoHideToolbar(context, next)
+                },
+            )
+        }
+
+        ReachSectionCard(
+            title = "Virtual Xbox Gamepad",
+            subtitle = "Defaults for the toggleable on-screen touch controller during streaming",
+            icon = Icons.Rounded.SportsEsports,
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Overlay Opacity", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    "${(virtualGamepadOpacity * 100f).roundToInt()}%",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+            Slider(
+                value = virtualGamepadOpacity,
+                onValueChange = { next ->
+                    virtualGamepadOpacity = next
+                    ReachThemePrefs.saveVirtualGamepadOpacity(context, next)
+                },
+                valueRange = 0.20f..1.00f,
+            )
+            Spacer(Modifier.height(4.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Overlay Size", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    "${(virtualGamepadScale * 100f).roundToInt()}%",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+            Slider(
+                value = virtualGamepadScale,
+                onValueChange = { next ->
+                    virtualGamepadScale = next
+                    ReachThemePrefs.saveVirtualGamepadScale(context, next)
+                },
+                valueRange = 0.70f..1.40f,
+            )
+            ReachToggleRow(
+                title = "Auto-Hide With Physical Controller",
+                subtitle = "Hide touch overlay when a Bluetooth or USB controller connects",
+                checked = virtualGamepadAutoHide,
+                onCheckedChange = { next ->
+                    virtualGamepadAutoHide = next
+                    ReachThemePrefs.saveVirtualGamepadAutoHide(context, next)
+                },
+            )
+            ReachToggleRow(
+                title = "Gamepad Haptics & Rumble",
+                subtitle = "Vibrate lightly on button press and mirror game rumble",
+                checked = virtualGamepadHaptics,
+                onCheckedChange = { next ->
+                    virtualGamepadHaptics = next
+                    ReachThemePrefs.saveVirtualGamepadHaptics(context, next)
                 },
             )
         }

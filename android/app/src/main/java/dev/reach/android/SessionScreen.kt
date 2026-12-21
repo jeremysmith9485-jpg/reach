@@ -61,6 +61,7 @@ import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.Mouse
 import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.SpaceBar
+import androidx.compose.material.icons.rounded.SportsEsports
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.VolumeOff
@@ -274,8 +275,26 @@ fun SessionScreen(
     var kbOpenedManually by remember(ticketCode) { mutableStateOf(false) }
     var inputViewRef by remember { mutableStateOf<ReachInputOverlayView?>(null) }
     var gamepadCount by remember(ticketCode) { mutableIntStateOf(0) }
+    var virtualGamepadRequested by remember(ticketCode) { mutableStateOf(false) }
+    var virtualGamepadVisible by remember(ticketCode) { mutableStateOf(false) }
+    var virtualGamepadOpacity by remember {
+        mutableFloatStateOf(ReachThemePrefs.loadVirtualGamepadOpacity(context))
+    }
+    var virtualGamepadScale by remember {
+        mutableFloatStateOf(ReachThemePrefs.loadVirtualGamepadScale(context))
+    }
+    var virtualGamepadAutoHide by remember {
+        mutableStateOf(ReachThemePrefs.loadVirtualGamepadAutoHide(context))
+    }
+    var virtualGamepadHaptics by remember {
+        mutableStateOf(ReachThemePrefs.loadVirtualGamepadHaptics(context))
+    }
     val gamepadManager = remember(ticketCode) {
-        AndroidGamepadManager(context) { count -> gamepadCount = count }
+        AndroidGamepadManager(
+            context = context,
+            onCountChanged = { count -> gamepadCount = count },
+            onVirtualPadVisibleChanged = { visible -> virtualGamepadVisible = visible },
+        )
     }
     var showFilesPanel by remember { mutableStateOf(false) }
     var showDisplayDialog by remember { mutableStateOf(false) }
@@ -522,6 +541,20 @@ fun SessionScreen(
             clipboardStatus = withContext(Dispatchers.IO) { getClipboardStatus() }
             delay(250)
         }
+    }
+
+    LaunchedEffect(
+        ticketCode,
+        virtualGamepadRequested,
+        virtualGamepadAutoHide,
+        virtualGamepadHaptics,
+        snapshot?.state,
+    ) {
+        gamepadManager.configureVirtualPad(
+            enabled = virtualGamepadRequested,
+            autoHideOnPhysical = virtualGamepadAutoHide,
+            hapticsEnabled = virtualGamepadHaptics,
+        )
     }
 
     LaunchedEffect(ticketCode, snapshot?.state) {
@@ -926,6 +959,84 @@ fun SessionScreen(
 
                 HorizontalDivider(color = ext.cardBorder)
 
+                Text("Virtual Xbox Gamepad", style = MaterialTheme.typography.titleSmall)
+                ReachToggleRow(
+                    title = "On-Screen Virtual Xbox Gamepad",
+                    subtitle = if (virtualGamepadRequested && gamepadCount > 0 && virtualGamepadAutoHide) {
+                        "Auto-hidden while physical controller is connected"
+                    } else {
+                        "Translucent touch sticks, D-pad, ABXY & triggers"
+                    },
+                    checked = virtualGamepadRequested,
+                    onCheckedChange = { virtualGamepadRequested = it },
+                )
+                ReachToggleRow(
+                    title = "Auto-Hide With Physical Controller",
+                    subtitle = "Hide touch overlay when a Bluetooth/USB gamepad connects",
+                    checked = virtualGamepadAutoHide,
+                    onCheckedChange = { next ->
+                        virtualGamepadAutoHide = next
+                        ReachThemePrefs.saveVirtualGamepadAutoHide(context, next)
+                    },
+                )
+                ReachToggleRow(
+                    title = "Gamepad Haptics & Rumble",
+                    subtitle = "Play button tap haptics & game rumble on this device",
+                    checked = virtualGamepadHaptics,
+                    onCheckedChange = { next ->
+                        virtualGamepadHaptics = next
+                        ReachThemePrefs.saveVirtualGamepadHaptics(context, next)
+                    },
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Overlay Opacity", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "${(virtualGamepadOpacity * 100f).toInt()}%",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    Slider(
+                        value = virtualGamepadOpacity,
+                        onValueChange = { next ->
+                            virtualGamepadOpacity = next
+                            ReachThemePrefs.saveVirtualGamepadOpacity(context, next)
+                        },
+                        valueRange = 0.20f..1.00f,
+                    )
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Overlay Size", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "${(virtualGamepadScale * 100f).toInt()}%",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    Slider(
+                        value = virtualGamepadScale,
+                        onValueChange = { next ->
+                            virtualGamepadScale = next
+                            ReachThemePrefs.saveVirtualGamepadScale(context, next)
+                        },
+                        valueRange = 0.70f..1.40f,
+                    )
+                }
+
+                HorizontalDivider(color = ext.cardBorder)
+
                 ReachToggleRow(
                     title = "Quick Modifier Keys Bar",
                     subtitle = "Show Ctrl, Alt, Win, F1-F12 & arrows below the screen",
@@ -1146,6 +1257,26 @@ fun SessionScreen(
                 },
             )
 
+            if (virtualGamepadVisible && snapshot?.state == "streaming") {
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { ctx ->
+                        VirtualGamepadOverlayView(ctx).also { v ->
+                            v.overlayOpacity = virtualGamepadOpacity
+                            v.overlayScale = virtualGamepadScale
+                            v.hapticsEnabled = virtualGamepadHaptics
+                            v.onStateChanged = { out -> gamepadManager.updateVirtualPadState(out) }
+                        }
+                    },
+                    update = { v ->
+                        v.overlayOpacity = virtualGamepadOpacity
+                        v.overlayScale = virtualGamepadScale
+                        v.hapticsEnabled = virtualGamepadHaptics
+                        v.onStateChanged = { out -> gamepadManager.updateVirtualPadState(out) }
+                    },
+                )
+            }
+
             // Sleek Floating Translucent Top Toolbar (collapsible without resizing video surface)
             androidx.compose.animation.AnimatedVisibility(
                 visible = toolbarExpanded,
@@ -1230,6 +1361,24 @@ fun SessionScreen(
                                         kbOpenedManually = true
                                         kbOpenedByAuto = false
                                         inputViewRef?.showSoftKeyboard()
+                                    }
+                                },
+                            )
+                            SessionToolbarIcon(
+                                icon = Icons.Rounded.SportsEsports,
+                                contentDesc = if (virtualGamepadVisible) {
+                                    "Hide on-screen virtual Xbox gamepad"
+                                } else {
+                                    "Show on-screen virtual Xbox gamepad"
+                                },
+                                tint = if (virtualGamepadVisible) ext.online else ext.onGlass,
+                                active = virtualGamepadVisible,
+                                onClick = {
+                                    toolbarActivityEpoch++
+                                    val next = !virtualGamepadRequested
+                                    virtualGamepadRequested = next
+                                    if (next && gamepadCount > 0 && virtualGamepadAutoHide) {
+                                        onExportFeedback("Physical controller active — disable Auto-Hide in Controls to show touch overlay too")
                                     }
                                 },
                             )
@@ -1615,9 +1764,14 @@ fun SessionScreen(
                                     appendLine("Mic: $mStatus")
                                 }
                                 appendLine("Input: $touchLabel | Mouse: ${snap.hostMouseMode} (pol=$mousePolicy, ptr=$capLabel)")
-                                if (gamepadCount > 0 || snap.gamepadBackend.isNotEmpty()) {
+                                if (gamepadCount > 0 || virtualGamepadVisible || snap.gamepadBackend.isNotEmpty()) {
                                     val gpBack = snap.gamepadBackend.ifEmpty { "Ready" }
-                                    appendLine("Gamepads: $gamepadCount active ($gpBack)")
+                                    val padDesc = when {
+                                        gamepadCount > 0 && virtualGamepadVisible -> "${gamepadCount}x + Virtual"
+                                        virtualGamepadVisible -> "Virtual"
+                                        else -> "${gamepadCount}x"
+                                    }
+                                    appendLine("Pad: $padDesc ($gpBack)")
                                 }
                                 append("FEC rec=${snap.fecRecovered} lost=${snap.fecLost}${if (snap.resizeFrozen) " | FROZEN" else ""}")
                             },

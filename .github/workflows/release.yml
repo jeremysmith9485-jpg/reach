@@ -207,7 +207,7 @@ jobs:
             exit 1
           fi
           cd android
-          ./gradlew assembleRelease --no-daemon
+          ./gradlew testDebugUnitTest assembleRelease --no-daemon
           cp app/build/outputs/apk/release/app-release.apk ../Reach-arm64.apk
           ls -lh ../Reach-arm64.apk
 
