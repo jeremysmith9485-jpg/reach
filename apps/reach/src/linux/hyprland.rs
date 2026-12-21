@@ -174,6 +174,34 @@ impl HyprlandIpc {
         }
         Ok(())
     }
+
+    pub fn disable_monitor(&self, name: &str) -> Result<()> {
+        let resp = self.send_raw(&format!("/keyword monitor {name},disable"))?;
+        let trimmed = resp.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("ok") {
+            bail!("Hyprland disable monitor '{name}' failed: {trimmed}");
+        }
+        Ok(())
+    }
+
+    pub fn enable_monitor_rule(&self, m: &HyprMonitor) -> Result<()> {
+        let rule = format!(
+            "keyword monitor {},{}x{}@{:.2},{}x{},{:.2}",
+            m.name,
+            m.width.max(640),
+            m.height.max(480),
+            m.refresh_hz.clamp(30.0, 240.0),
+            m.x,
+            m.y,
+            m.scale.clamp(0.5, 4.0)
+        );
+        let resp = self.send_raw(&format!("/{rule}"))?;
+        let trimmed = resp.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("ok") {
+            bail!("Hyprland '{rule}' failed: {trimmed}");
+        }
+        Ok(())
+    }
 }
 
 /// RAII handle owning one Hyprland headless output; automatically removes it on `Drop`.
@@ -205,6 +233,95 @@ impl HyprlandVirtualDisplay {
             removed: false,
             last_mode: None,
         })
+    }
+
+    pub fn create_disabled(ipc: HyprlandIpc, preferred_name: &str) -> Result<Self> {
+        let vdd = Self::create(ipc, preferred_name)?;
+        if let Ok(mons) = vdd.ipc.list_monitors() {
+            let has_physical = mons.iter().any(|m| !m.is_headless() && !m.disabled);
+            if has_physical {
+                if let Err(e) = vdd.ipc.disable_monitor(&vdd.output_name) {
+                    tracing::warn!(
+                        "could not disable idle Hyprland virtual display {}: {e:#}",
+                        vdd.output_name
+                    );
+                } else {
+                    tracing::info!(
+                        "Hyprland virtual display {} created and disabled while idle",
+                        vdd.output_name
+                    );
+                }
+            } else {
+                tracing::info!(
+                    "No active physical monitors; keeping Hyprland virtual display {} enabled",
+                    vdd.output_name
+                );
+            }
+        }
+        Ok(vdd)
+    }
+
+    pub fn activate_for_session(
+        &mut self,
+        req: DisplayRequest,
+        solo: bool,
+    ) -> Result<Vec<HyprMonitor>> {
+        let before = self.ipc.list_monitors().unwrap_or_default();
+        let active_physical: Vec<HyprMonitor> = before
+            .into_iter()
+            .filter(|m| !m.is_headless() && !m.disabled)
+            .collect();
+        self.apply_display_request(req)?;
+        if solo && !active_physical.is_empty() {
+            let mut disabled = Vec::new();
+            for m in &active_physical {
+                match self.ipc.disable_monitor(&m.name) {
+                    Ok(()) => disabled.push(m.clone()),
+                    Err(e) => {
+                        tracing::warn!("could not disable physical monitor {}: {e:#}", m.name);
+                    }
+                }
+            }
+            if !disabled.is_empty() {
+                tracing::info!(
+                    "switched Hyprland displays to solo {} (disabled {} physical output(s))",
+                    self.output_name,
+                    disabled.len()
+                );
+            }
+            Ok(disabled)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    pub fn deactivate_after_session(&mut self, saved_physical: &[HyprMonitor]) {
+        for m in saved_physical {
+            if let Err(e) = self.ipc.enable_monitor_rule(m) {
+                tracing::warn!("failed to re-enable Hyprland monitor {}: {e:#}", m.name);
+            }
+        }
+        if !saved_physical.is_empty() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let has_physical = self
+            .ipc
+            .list_monitors()
+            .map(|mons| mons.iter().any(|m| !m.is_headless() && !m.disabled))
+            .unwrap_or(!saved_physical.is_empty());
+        if has_physical {
+            if let Err(e) = self.ipc.disable_monitor(&self.output_name) {
+                tracing::warn!(
+                    "could not disable Hyprland virtual display {} after session: {e:#}",
+                    self.output_name
+                );
+            } else {
+                tracing::info!(
+                    "restored physical monitors and disabled Hyprland virtual display {}",
+                    self.output_name
+                );
+            }
+        }
     }
 
     pub fn output_name(&self) -> &str {

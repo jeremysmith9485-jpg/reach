@@ -1309,8 +1309,8 @@ impl ReachApp {
                     if snap.vdd_installed && !snap.monitors.iter().any(|m| m.is_virtual) {
                         ui.add_space(6.0);
                         ui.colored_label(
-                            p.warning_fg,
-                            "Reach Virtual Display is installed but disabled in Windows Display Settings. Click 'Enable Virtual Display (Extend)' or 'Open Local Test Stream Window'.",
+                            p.text_secondary,
+                            "Reach Virtual Display is installed and standing by (disabled while idle — it will switch on automatically when a remote device connects).",
                         );
                     }
 
@@ -1570,14 +1570,25 @@ impl ReachApp {
                     let monitors = g.monitors.clone();
                     let s = &mut g.host_settings;
 
-                    let cur_label = monitors
-                        .iter()
-                        .find(|m| m.device_name == s.target_device)
-                        .map(|m| m.display_label())
-                        .unwrap_or_else(|| s.target_device.clone());
+                    let cur_label = if s.target_device.is_empty() {
+                        "Auto (Virtual Display — switch on join)".to_string()
+                    } else {
+                        monitors
+                            .iter()
+                            .find(|m| m.device_name == s.target_device)
+                            .map(|m| m.display_label())
+                            .unwrap_or_else(|| s.target_device.clone())
+                    };
                     egui::ComboBox::from_label("Target Display")
                         .selected_text(cur_label)
                         .show_ui(ui, |ui| {
+                            if cfg!(target_os = "linux") || snap.vdd_installed {
+                                ui.selectable_value(
+                                    &mut s.target_device,
+                                    String::new(),
+                                    "Auto (Virtual Display — switch on join)",
+                                );
+                            }
                             for m in &monitors {
                                 ui.selectable_value(
                                     &mut s.target_device,
@@ -1671,7 +1682,7 @@ impl ReachApp {
                     );
                     ui.checkbox(
                         &mut s.solo_virtual_display,
-                        "Solo Virtual Display while streaming (turns off physical screens)",
+                        "Switch displays on remote connect (keep Virtual Display disabled while idle; switch off physical screens during remote sessions)",
                     );
                     ui.checkbox(
                         &mut s.allow_clipboard,

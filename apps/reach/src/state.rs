@@ -152,7 +152,7 @@ impl Default for HostSettings {
             adaptive_bitrate: true,
             net_sim: NetSimPreset::Off,
             gpu_priority: true,
-            solo_virtual_display: false,
+            solo_virtual_display: true,
             live_resize_virtual: true,
             freeze_on_fullscreen: true,
             enable_audio: true,

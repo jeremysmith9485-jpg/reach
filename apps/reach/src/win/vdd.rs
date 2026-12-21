@@ -197,7 +197,8 @@ pub fn ensure_virtual_display_active() -> Result<MonitorHandleInfo> {
     )
 }
 
-pub fn is_vdd_device_present() -> bool {
+pub fn virtual_gdi_device_names() -> Vec<String> {
+    let mut names = Vec::new();
     for i in 0.. {
         let mut dd =
             DISPLAY_DEVICEW { cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
@@ -205,10 +206,32 @@ pub fn is_vdd_device_present() -> bool {
             break;
         }
         if from_wide(&dd.DeviceString).contains(ADAPTER_NAME) {
-            return true;
+            names.push(from_wide(&dd.DeviceName));
         }
     }
-    false
+    names
+}
+
+pub fn is_device_virtual(device_name: &str) -> bool {
+    virtual_gdi_device_names()
+        .iter()
+        .any(|n| n.eq_ignore_ascii_case(device_name))
+}
+
+pub fn is_vdd_device_present() -> bool {
+    !virtual_gdi_device_names().is_empty()
+}
+
+/// Shift positions so the leftmost/topmost monitor sits at `(0, 0)` if none already does.
+fn normalize_origin(positions: &mut [(i32, i32)]) {
+    if positions.is_empty() || positions.iter().any(|&(x, y)| x == 0 && y == 0) {
+        return;
+    }
+    let &(dx, dy) = &positions[0];
+    for pos in positions.iter_mut() {
+        pos.0 -= dx;
+        pos.1 -= dy;
+    }
 }
 
 fn mode_listed(device: &str, w: u32, h: u32, hz: u32) -> (bool, bool) {
@@ -338,6 +361,32 @@ fn query_active_topology() -> Result<Topology> {
     }
 }
 
+fn query_all_paths() -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
+    unsafe {
+        let (mut np, mut nm) = (0u32, 0u32);
+        let r = GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &mut np, &mut nm);
+        if r != ERROR_SUCCESS {
+            bail!("GetDisplayConfigBufferSizes(QDC_ALL_PATHS): {r:?}");
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
+        let r = QueryDisplayConfig(
+            QDC_ALL_PATHS,
+            &mut np,
+            paths.as_mut_ptr(),
+            &mut nm,
+            modes.as_mut_ptr(),
+            None,
+        );
+        if r != ERROR_SUCCESS {
+            bail!("QueryDisplayConfig(QDC_ALL_PATHS): {r:?}");
+        }
+        paths.truncate(np as usize);
+        modes.truncate(nm as usize);
+        Ok((paths, modes))
+    }
+}
+
 fn apply_topology(t: &Topology) -> Result<()> {
     let r = unsafe {
         // Deliberately omit SDC_SAVE_TO_DATABASE so a crash/power loss never persists blanked screens.
@@ -351,6 +400,150 @@ fn apply_topology(t: &Topology) -> Result<()> {
         bail!("SetDisplayConfig failed: Win32 error {r}");
     }
     Ok(())
+}
+
+fn restore_topology_resilient(saved: &Topology) -> Result<()> {
+    if let Err(err1) = apply_topology(saved) {
+        tracing::warn!(
+            "primary topology restore failed ({err1:#}); trying paths-only restore"
+        );
+        let clean_paths: Vec<DISPLAYCONFIG_PATH_INFO> = saved
+            .paths
+            .iter()
+            .copied()
+            .map(|mut p| {
+                p.flags = 0x0000_0001; // DISPLAYCONFIG_PATH_ACTIVE
+                p.sourceInfo.Anonymous.modeInfoIdx = 0xFFFF_FFFF;
+                p.targetInfo.Anonymous.modeInfoIdx = 0xFFFF_FFFF;
+                p
+            })
+            .collect();
+        let r2 = unsafe {
+            SetDisplayConfig(
+                Some(&clean_paths),
+                None,
+                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+            )
+        };
+        if r2 != 0 {
+            tracing::warn!(
+                "paths-only topology restore failed (Win32 error {r2}); falling back to Extend"
+            );
+            let r3 = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND) };
+            if r3 != 0 {
+                bail!("all display restore attempts failed: {err1:#}; paths={r2}; extend={r3}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn build_sub_topology(paths: &[DISPLAYCONFIG_PATH_INFO], modes: &[DISPLAYCONFIG_MODE_INFO]) -> Option<Topology> {
+    let mut out_paths = Vec::with_capacity(paths.len());
+    let mut out_modes = Vec::new();
+    let mut src_mode_indices = Vec::with_capacity(paths.len());
+
+    for &orig in paths {
+        let mut p = orig;
+        let src_idx = unsafe { orig.sourceInfo.Anonymous.modeInfoIdx } as usize;
+        let tgt_idx = unsafe { orig.targetInfo.Anonymous.modeInfoIdx } as usize;
+        let src_mode = *modes.get(src_idx)?;
+        let tgt_mode = *modes.get(tgt_idx)?;
+        let new_src_idx = out_modes.len();
+        out_modes.push(src_mode);
+        let new_tgt_idx = out_modes.len();
+        out_modes.push(tgt_mode);
+        src_mode_indices.push(new_src_idx);
+
+        // Clear DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE (0x8) so modeInfoIdx is parsed as plain index.
+        p.flags = 0x0000_0001;
+        p.sourceInfo.Anonymous.modeInfoIdx = new_src_idx as u32;
+        p.targetInfo.Anonymous.modeInfoIdx = new_tgt_idx as u32;
+        out_paths.push(p);
+    }
+
+    let mut positions: Vec<(i32, i32)> = src_mode_indices
+        .iter()
+        .map(|&idx| unsafe {
+            let pos = out_modes[idx].Anonymous.sourceMode.position;
+            (pos.x, pos.y)
+        })
+        .collect();
+    normalize_origin(&mut positions);
+    for (&idx, (x, y)) in src_mode_indices.iter().zip(positions) {
+        out_modes[idx].Anonymous.sourceMode.position.x = x;
+        out_modes[idx].Anonymous.sourceMode.position.y = y;
+    }
+
+    Some(Topology { paths: out_paths, modes: out_modes })
+}
+
+/// Disable (detach) the Reach Virtual Display while the host is idle waiting for a connection.
+/// Never disables the virtual display if it is the only active monitor (headless safety guard).
+pub fn disable_virtual_display() -> Result<bool> {
+    if !is_vdd_device_present() {
+        return Ok(false);
+    }
+    let active = query_active_topology()?;
+    let virt_names = virtual_gdi_device_names();
+    let is_virt = |p: &DISPLAYCONFIG_PATH_INFO| {
+        let gdi = source_gdi_name(p);
+        virt_names.iter().any(|n| n.eq_ignore_ascii_case(&gdi))
+    };
+
+    let (virt_paths, phys_paths): (Vec<_>, Vec<_>) =
+        active.paths.iter().copied().partition(is_virt);
+    if virt_paths.is_empty() {
+        tracing::info!("Reach Virtual Display ready (already disabled while idle)");
+        return Ok(false);
+    }
+    if phys_paths.is_empty() {
+        tracing::info!(
+            "Reach Virtual Display is the only active monitor (headless); keeping it active"
+        );
+        return Ok(false);
+    }
+
+    let applied = if let Some(phys_only) = build_sub_topology(&phys_paths, &active.modes) {
+        apply_topology(&phys_only)
+    } else {
+        Err(anyhow::anyhow!("could not remap physical mode indices"))
+    };
+    if let Err(err1) = applied {
+        tracing::warn!(
+            "disable_virtual_display (supplied modes) failed ({err1:#}); trying paths-only"
+        );
+        let clean_paths: Vec<DISPLAYCONFIG_PATH_INFO> = phys_paths
+            .iter()
+            .copied()
+            .map(|mut p| {
+                p.flags = 0x0000_0001;
+                p.sourceInfo.Anonymous.modeInfoIdx = 0xFFFF_FFFF;
+                p.targetInfo.Anonymous.modeInfoIdx = 0xFFFF_FFFF;
+                p
+            })
+            .collect();
+        let r2 = unsafe {
+            SetDisplayConfig(
+                Some(&clean_paths),
+                None,
+                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+            )
+        };
+        if r2 != 0 {
+            bail!("disable_virtual_display failed: {err1:#}; fallback returned Win32 error {r2}");
+        }
+    }
+
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(1500) {
+        if find_virtual_display().is_none() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    tracing::info!("disabled Reach Virtual Display while waiting for remote connection");
+    Ok(true)
 }
 
 fn source_gdi_name(p: &DISPLAYCONFIG_PATH_INFO) -> String {
@@ -369,59 +562,151 @@ pub struct SoloGuard {
 
 impl SoloGuard {
     pub fn enter_virtual_only() -> Result<Self> {
-        let vd = find_virtual_display().context("Reach Virtual Display is not active")?;
+        if !is_vdd_device_present() {
+            bail!("Reach Virtual Display driver is not installed.");
+        }
         let saved = query_active_topology()?;
-        let v_path = saved
-            .paths
-            .iter()
-            .find(|p| source_gdi_name(p) == vd.entry.device_name)
-            .copied()
-            .context("virtual display path not found in active topology")?;
+        let virt_names = virtual_gdi_device_names();
+        let is_virt = |p: &DISPLAYCONFIG_PATH_INFO| {
+            let gdi = source_gdi_name(p);
+            virt_names.iter().any(|n| n.eq_ignore_ascii_case(&gdi))
+        };
 
-        let src_idx = unsafe { v_path.sourceInfo.Anonymous.modeInfoIdx } as usize;
-        let tgt_idx = unsafe { v_path.targetInfo.Anonymous.modeInfoIdx } as usize;
-        let mut src_mode = *saved
-            .modes
-            .get(src_idx)
-            .context("virtual source mode index out of bounds")?;
-        let tgt_mode = *saved
-            .modes
-            .get(tgt_idx)
-            .context("virtual target mode index out of bounds")?;
+        if !saved.paths.is_empty() && saved.paths.iter().all(is_virt) {
+            tracing::info!("Reach Virtual Display is already the sole active display");
+            return Ok(Self { saved: None });
+        }
 
-        // Position the sole active display at (0, 0) and give it a clean 2-entry mode table.
-        src_mode.Anonymous.sourceMode.position.x = 0;
-        src_mode.Anonymous.sourceMode.position.y = 0;
-        let mut solo_path = v_path;
-        // Clear DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE (0x8) so modeInfoIdx is parsed as plain index.
-        solo_path.flags = 0x0000_0001; // DISPLAYCONFIG_PATH_ACTIVE
-        solo_path.sourceInfo.Anonymous.modeInfoIdx = 0;
-        solo_path.targetInfo.Anonymous.modeInfoIdx = 1;
-        let solo = Topology { paths: vec![solo_path], modes: vec![src_mode, tgt_mode] };
-        if let Err(err1) = apply_topology(&solo) {
-            tracing::warn!("solo SetDisplayConfig(supplied modes) failed ({err1:#}); trying topology-only fallback");
-            let mut topo_path = v_path;
-            topo_path.flags = 0x0000_0001;
-            topo_path.sourceInfo.Anonymous.modeInfoIdx = 0xFFFF_FFFF;
-            topo_path.targetInfo.Anonymous.modeInfoIdx = 0xFFFF_FFFF;
-            let r = unsafe {
-                SetDisplayConfig(
-                    Some(&[topo_path]),
-                    None,
-                    SDC_APPLY | SDC_TOPOLOGY_SUPPLIED | SDC_ALLOW_PATH_ORDER_CHANGES,
-                )
-            };
-            if r != 0 {
-                bail!("SetDisplayConfig failed: {err1:#}; fallback returned Win32 error {r}");
+        let switch_active_to_solo = |active: &Topology, virt_gdi: &str| -> Result<()> {
+            let v_path = active
+                .paths
+                .iter()
+                .find(|p| source_gdi_name(p).eq_ignore_ascii_case(virt_gdi))
+                .copied()
+                .context("virtual display path not found in active topology")?;
+
+            let try_supplied = build_sub_topology(&[v_path], &active.modes)
+                .ok_or_else(|| anyhow::anyhow!("virtual mode indices out of bounds"))
+                .and_then(|solo| apply_topology(&solo));
+
+            if let Err(err1) = try_supplied {
+                tracing::warn!(
+                    "solo SetDisplayConfig(supplied modes) failed ({err1:#}); trying paths-only"
+                );
+                let mut clean = v_path;
+                clean.flags = 0x0000_0001;
+                clean.sourceInfo.Anonymous.modeInfoIdx = 0xFFFF_FFFF;
+                clean.targetInfo.Anonymous.modeInfoIdx = 0xFFFF_FFFF;
+                let r2 = unsafe {
+                    SetDisplayConfig(
+                        Some(&[clean]),
+                        None,
+                        SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+                    )
+                };
+                if r2 != 0 {
+                    tracing::warn!(
+                        "solo paths-only failed (Win32 error {r2}); trying topology-supplied fallback"
+                    );
+                    let r3 = unsafe {
+                        SetDisplayConfig(
+                            Some(&[clean]),
+                            None,
+                            SDC_APPLY | SDC_TOPOLOGY_SUPPLIED | SDC_ALLOW_PATH_ORDER_CHANGES,
+                        )
+                    };
+                    if r3 != 0 {
+                        bail!("SetDisplayConfig solo failed: {err1:#}; paths={r2}; topo={r3}");
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        if let Some(vd) = find_virtual_display() {
+            switch_active_to_solo(&saved, &vd.entry.device_name)?;
+        } else {
+            // Primary path: virtual display starts disabled while idle -> try direct 1-step switch.
+            let mut switched_direct = false;
+            if let Ok((all_paths, _all_modes)) = query_all_paths() {
+                let candidate = all_paths
+                    .iter()
+                    .filter(|p| is_virt(p))
+                    .max_by_key(|p| p.targetInfo.targetAvailable.as_bool() as u8)
+                    .copied();
+                if let Some(mut v_path) = candidate {
+                    v_path.flags = 0x0000_0001;
+                    v_path.sourceInfo.Anonymous.modeInfoIdx = 0xFFFF_FFFF;
+                    v_path.targetInfo.Anonymous.modeInfoIdx = 0xFFFF_FFFF;
+                    let r = unsafe {
+                        SetDisplayConfig(
+                            Some(&[v_path]),
+                            None,
+                            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+                        )
+                    };
+                    if r == 0 {
+                        switched_direct = true;
+                    } else {
+                        tracing::warn!(
+                            "direct 1-step switch to virtual display failed (Win32 error {r}); trying Extend -> Solo"
+                        );
+                    }
+                }
+            }
+
+            if !switched_direct {
+                let vd = match ensure_virtual_display_active() {
+                    Ok(m) => m,
+                    Err(e) => {
+                        let _ = restore_topology_resilient(&saved);
+                        return Err(e);
+                    }
+                };
+                let after_extend = match query_active_topology() {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let _ = restore_topology_resilient(&saved);
+                        return Err(e);
+                    }
+                };
+                if let Err(e) = switch_active_to_solo(&after_extend, &vd.entry.device_name) {
+                    let _ = restore_topology_resilient(&saved);
+                    return Err(e);
+                }
             }
         }
-        tracing::info!("activated solo virtual display topology");
+
+        let start = Instant::now();
+        let mut active_now = false;
+        while start.elapsed() < Duration::from_millis(2000) {
+            if find_virtual_display().is_some() {
+                active_now = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        if !active_now {
+            let _ = restore_topology_resilient(&saved);
+            bail!("Reach Virtual Display did not become active after switching topology.");
+        }
+
+        tracing::info!("switched display topology to solo Reach Virtual Display");
+        Ok(Self { saved: Some(saved) })
+    }
+
+    pub fn enter_virtual_extended() -> Result<Self> {
+        if find_virtual_display().is_some() {
+            return Ok(Self { saved: None });
+        }
+        let saved = query_active_topology()?;
+        ensure_virtual_display_active()?;
         Ok(Self { saved: Some(saved) })
     }
 
     pub fn restore(&mut self) -> Result<()> {
         if let Some(saved) = self.saved.take() {
-            apply_topology(&saved)?;
+            restore_topology_resilient(&saved)?;
             tracing::info!("restored original display topology");
         }
         Ok(())
@@ -431,7 +716,7 @@ impl SoloGuard {
 impl Drop for SoloGuard {
     fn drop(&mut self) {
         if let Some(saved) = self.saved.take() {
-            if let Err(e) = apply_topology(&saved) {
+            if let Err(e) = restore_topology_resilient(&saved) {
                 tracing::error!("failed to restore display topology in Drop: {e:#}");
             } else {
                 tracing::info!("restored original display topology (Drop)");
@@ -489,4 +774,24 @@ pub fn launch_driver_install_uac() -> Result<PathBuf> {
     }
     tracing::info!("launched elevated driver installer: {}", script.display());
     Ok(script)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_origin_preserves_existing_zero_and_shifts_detached_layout() {
+        let mut empty: Vec<(i32, i32)> = Vec::new();
+        normalize_origin(&mut empty);
+        assert!(empty.is_empty());
+
+        let mut already = vec![(-1920, 0), (0, 0), (3440, 0)];
+        normalize_origin(&mut already);
+        assert_eq!(already, vec![(-1920, 0), (0, 0), (3440, 0)]);
+
+        let mut shifted = vec![(3440, 0), (5360, 120)];
+        normalize_origin(&mut shifted);
+        assert_eq!(shifted, vec![(0, 0), (1920, 120)]);
+    }
 }

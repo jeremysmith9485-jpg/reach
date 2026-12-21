@@ -297,11 +297,25 @@ async fn run_host(
     }
 
     let _broadcaster = LanBroadcaster::start(ticket);
+    if (settings.target_device.is_empty() || vdd::is_device_virtual(&settings.target_device))
+        && vdd::is_vdd_device_present()
+    {
+        match tokio::task::spawn_blocking(vdd::disable_virtual_display).await {
+            Ok(Ok(_changed)) => {}
+            Ok(Err(e)) => {
+                tracing::warn!("could not disable virtual display on host start: {e:#}");
+            }
+            Err(e) => {
+                tracing::warn!("disable_virtual_display task failed: {e}");
+            }
+        }
+    }
     if let Ok(mut g) = shared.lock() {
         g.hosting = true;
         g.host_ticket = Some(ticket_str.clone());
         g.status_badge = "Hosting (waiting for connection)".into();
         g.host_stats_line.clear();
+        g.monitors = vdd::list_monitors().into_iter().map(|m| m.entry).collect();
     }
     request_repaint(egui_ctx.as_ref());
 
@@ -478,7 +492,7 @@ async fn handle_incoming_conn(
     let peer_id = conn.remote_id().to_string();
     let (mut send_stream, recv_stream, dec, first) = classify_first_msg(&conn).await?;
 
-    let authorized = {
+    let (authorized, is_loopback) = {
         let mut a = auth.lock().unwrap();
         if is_service {
             if let Ok(fresh) = TrustedPeerStore::load(identity::trusted_peers_path(true)) {
@@ -487,7 +501,7 @@ async fn handle_incoming_conn(
         }
         let is_trusted = a.store.is_trusted(&peer_id);
         let is_loopback = a.own_loopback_id.as_deref() == Some(peer_id.as_str());
-        is_trusted || is_loopback
+        (is_trusted || is_loopback, is_loopback)
     };
 
     // Case 1: Lightweight status probe never interrupts an active session.
@@ -603,6 +617,7 @@ async fn handle_incoming_conn(
         msg_rx,
         egui_ctx.clone(),
         is_service,
+        is_loopback,
     )
     .await;
 
@@ -793,9 +808,10 @@ async fn handle_session(
     mut msg_rx: mpsc::UnboundedReceiver<HostMsg>,
     egui_ctx: Option<egui::Context>,
     is_service: bool,
+    is_loopback: bool,
 ) -> Result<()> {
     let peer = conn.remote_id().to_string();
-    tracing::info!("client connected: {peer}");
+    tracing::info!("client connected: {peer} (loopback={is_loopback})");
     if let Ok(mut g) = shared.lock() {
         g.host_peer = Some(peer.clone());
         g.status_badge = format!("Streaming to {}...", &peer[..8.min(peer.len())]);
@@ -803,7 +819,76 @@ async fn handle_session(
     request_repaint(egui_ctx.as_ref());
 
     let codec = choose_codec(&settings, &caps.codecs);
-    let (target_device, is_virtual) = {
+    let init_hz = resolve_target_hz(initial_display.refresh_mhz, settings.target_fps);
+    let wants_virtual = (settings.target_device.is_empty()
+        || vdd::is_device_virtual(&settings.target_device))
+        && vdd::is_vdd_device_present();
+
+    let (target_device, is_virtual, mut solo_guard) = if wants_virtual {
+        if settings.live_resize_virtual {
+            let rw = (initial_display.width & !1).clamp(640, 7680);
+            let rh = (initial_display.height & !1).clamp(480, 4320);
+            let _ = vdd::pipe_command(&format!("SETMODE {rw} {rh} {init_hz}"));
+        }
+        let guard = if settings.solo_virtual_display && !is_loopback {
+            match SoloGuard::enter_virtual_only() {
+                Ok(g) => Some(g),
+                Err(e) => {
+                    tracing::warn!("could not switch to solo virtual display: {e:#}");
+                    None
+                }
+            }
+        } else {
+            match SoloGuard::enter_virtual_extended() {
+                Ok(g) => Some(g),
+                Err(e) => {
+                    tracing::warn!("could not enable virtual display: {e:#}");
+                    None
+                }
+            }
+        };
+
+        let mut switched_dev = None;
+        if let Some(vd) = vdd::find_virtual_display() {
+            if settings.live_resize_virtual {
+                let target_w = (initial_display.width & !1).clamp(640, 7680);
+                let target_h = (initial_display.height & !1).clamp(480, 4320);
+                if (vd.entry.width, vd.entry.height, vd.entry.refresh_hz)
+                    != (target_w, target_h, init_hz)
+                {
+                    if let Err(e) = vdd::set_mode(target_w, target_h, init_hz) {
+                        tracing::warn!("initial VDD resize failed: {e:#}");
+                        if format!("{e:#}").contains("SETMODE_ACCESS_DENIED") {
+                            if let Ok(mut g) = shared.lock() {
+                                g.vdd_needs_update = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if guard.as_ref().is_some() {
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            switched_dev = Some((vd.entry.device_name, true));
+        }
+
+        if let Ok(mut g) = shared.lock() {
+            g.monitors = vdd::list_monitors().into_iter().map(|m| m.entry).collect();
+        }
+        request_repaint(egui_ctx.as_ref());
+
+        if let Some((dev, is_v)) = switched_dev {
+            (dev, is_v, guard)
+        } else {
+            drop(guard);
+            let monitors = vdd::list_monitors();
+            let fallback = monitors
+                .first()
+                .map(|m| (m.entry.device_name.clone(), m.entry.is_virtual))
+                .unwrap_or_else(|| (r"\\.\DISPLAY1".into(), false));
+            (fallback.0, fallback.1, None)
+        }
+    } else {
         let mut dev = settings.target_device.clone();
         let monitors = vdd::list_monitors();
         if dev.is_empty() || !monitors.iter().any(|m| m.entry.device_name == dev) {
@@ -819,33 +904,8 @@ async fn handle_session(
             .find(|m| m.entry.device_name == dev)
             .map(|m| m.entry.is_virtual)
             .unwrap_or(false);
-        (dev, is_virt)
+        (dev, is_virt, None)
     };
-
-    // Optional solo virtual display + initial resize.
-    let _solo_guard = if is_virtual && settings.solo_virtual_display {
-        match SoloGuard::enter_virtual_only() {
-            Ok(g) => Some(g),
-            Err(e) => {
-                tracing::warn!("could not activate solo virtual display: {e:#}");
-                None
-            }
-        }
-    } else {
-        None
-    };
-
-    let init_hz = resolve_target_hz(initial_display.refresh_mhz, settings.target_fps);
-    if is_virtual && settings.live_resize_virtual {
-        if let Err(e) = vdd::set_mode(initial_display.width, initial_display.height, init_hz) {
-            tracing::warn!("initial VDD resize failed: {e:#}");
-            if format!("{e:#}").contains("SETMODE_ACCESS_DENIED") {
-                if let Ok(mut g) = shared.lock() {
-                    g.vdd_needs_update = true;
-                }
-            }
-        }
-    }
 
     let _ = msg_tx.send(HostMsg::Welcome {
         version: reach_proto::PROTOCOL_VERSION,
@@ -1413,6 +1473,12 @@ async fn handle_session(
         }
     })
     .await;
+    if solo_guard.is_some() {
+        let _ = tokio::task::spawn_blocking(move || {
+            drop(solo_guard.take());
+        })
+        .await;
+    }
     dgram_task.abort();
     ctrl_task.abort();
     let _ = tokio::time::timeout(Duration::from_millis(350), writer_task).await;
@@ -1423,6 +1489,14 @@ async fn handle_session(
     if let Some(fb) = file_bridge {
         fb.stop();
     }
+    let refreshed_monitors = tokio::task::spawn_blocking(|| {
+        vdd::list_monitors()
+            .into_iter()
+            .map(|m| m.entry)
+            .collect::<Vec<_>>()
+    })
+    .await
+    .ok();
     if let Ok(mut g) = shared.lock() {
         g.host_file_tx = None;
         g.host_resize_frozen = false;
@@ -1431,7 +1505,11 @@ async fn handle_session(
         g.host_mic_stats.clear();
         g.host_gamepad_count = 0;
         g.host_path = Default::default();
+        if let Some(mons) = refreshed_monitors {
+            g.monitors = mons;
+        }
     }
+    request_repaint(egui_ctx.as_ref());
     tracing::info!("session with {peer} closed");
     Ok(())
 }
@@ -1571,12 +1649,25 @@ fn capture_encode_loop(
         && client_hdr_supported.load(Ordering::Relaxed)
         && codec != Codec::H264;
     let mut want_hdr = initial_hdr;
-    let mut cap = Capturer::open_with_hdr(
-        settings.capture_backend,
-        &active_device,
-        capture_cursor,
-        settings.hdr_p010,
-    )?;
+    let mut cap_res = Err(anyhow::anyhow!("capturer not opened"));
+    for attempt in 1..=4 {
+        cap_res = Capturer::open_with_hdr(
+            settings.capture_backend,
+            &active_device,
+            capture_cursor,
+            settings.hdr_p010,
+        );
+        if cap_res.is_ok() {
+            break;
+        }
+        if attempt < 4 {
+            tracing::warn!(
+                "capturer open on {active_device} attempt {attempt} failed; retrying after display settle"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    let mut cap = cap_res?;
     tracing::info!("host capturer adapter: {}", cap.adapter_name());
     if settings.gpu_priority {
         gpu_priority::raise(cap.device());

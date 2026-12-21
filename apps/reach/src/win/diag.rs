@@ -119,7 +119,14 @@ pub fn refresh_system_sections(shared: &SharedHandle) {
             .or_else(|| monitors.first())
             .map(|m| m.entry.device_name.clone())
             .unwrap_or_default();
-        if g.host_settings.target_device.is_empty()
+        if vdd_present {
+            if !g.host_settings.target_device.is_empty()
+                && !vdd::is_device_virtual(&g.host_settings.target_device)
+                && !monitors.iter().any(|m| m.entry.device_name == g.host_settings.target_device)
+            {
+                g.host_settings.target_device.clear();
+            }
+        } else if g.host_settings.target_device.is_empty()
             || !monitors.iter().any(|m| m.entry.device_name == g.host_settings.target_device)
         {
             g.host_settings.target_device = first_dev;

@@ -288,6 +288,30 @@ async fn run_linux_host(
     if let Ok(mut a) = auth.lock() {
         a.host_ticket = Some(ticket.clone());
     }
+    let idle_hypr_vdd: Arc<Mutex<Option<HyprlandVirtualDisplay>>> =
+        Arc::new(Mutex::new(None));
+    if settings.target_device.is_empty() || settings.target_device == "AUTO_VIRTUAL" {
+        if let Ok(ipc) = HyprlandIpc::discover() {
+            match HyprlandVirtualDisplay::create_disabled(ipc, "HEADLESS-REACH") {
+                Ok(vdd) => {
+                    let out_name = vdd.output_name().to_string();
+                    *idle_hypr_vdd.lock().unwrap() = Some(vdd);
+                    if let Ok(mut g) = shared.lock() {
+                        g.hyprland_virtual_output = Some(out_name);
+                        if let Ok(mons) = HyprlandIpc::discover().and_then(|i| i.list_monitors()) {
+                            g.monitors = monitors_to_entries(&mons);
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "could not pre-create disabled Hyprland virtual display on host start: {e:#}"
+                    );
+                }
+            }
+        }
+    }
+
     let _broadcaster = LanBroadcaster::start(ticket);
     if let Ok(mut g) = shared.lock() {
         g.hosting = true;
@@ -346,6 +370,7 @@ async fn run_linux_host(
         let settings_c = settings.clone();
         let stop_master = stop.clone();
         let ctx_c = egui_ctx.clone();
+        let idle_vdd_c = idle_hypr_vdd.clone();
         tokio::spawn(async move {
             if let Err(e) = handle_incoming_conn(
                 conn,
@@ -354,6 +379,7 @@ async fn run_linux_host(
                 shared_c,
                 settings_c,
                 stop_master,
+                idle_vdd_c,
                 ctx_c,
             )
             .await
@@ -379,11 +405,13 @@ async fn run_linux_host(
         a.active_cancel = None;
     }
     ep.close().await;
+    drop(idle_hypr_vdd.lock().unwrap().take());
     if let Ok(mut g) = shared.lock() {
         g.hosting = false;
         g.host_ticket = None;
         g.host_peer = None;
         g.active_pairing = None;
+        g.hyprland_virtual_output = None;
         g.status_badge = "Idle".into();
     }
     request_repaint(egui_ctx.as_ref());
@@ -428,6 +456,7 @@ async fn handle_incoming_conn(
     shared: SharedHandle,
     settings: HostSettings,
     stop_master: Arc<AtomicBool>,
+    idle_hypr_vdd: Arc<Mutex<Option<HyprlandVirtualDisplay>>>,
     egui_ctx: Option<egui::Context>,
 ) -> Result<()> {
     let peer_id = conn.remote_id().to_string();
@@ -524,6 +553,7 @@ async fn handle_incoming_conn(
         stop_master,
         msg_tx,
         msg_rx,
+        idle_hypr_vdd,
         egui_ctx.clone(),
     )
     .await;
@@ -671,6 +701,7 @@ async fn handle_session(
     master_stop: Arc<AtomicBool>,
     msg_tx: mpsc::UnboundedSender<HostMsg>,
     mut msg_rx: mpsc::UnboundedReceiver<HostMsg>,
+    idle_hypr_vdd: Arc<Mutex<Option<HyprlandVirtualDisplay>>>,
     egui_ctx: Option<egui::Context>,
 ) -> Result<()> {
     let peer = conn.remote_id().to_string();
@@ -1036,6 +1067,7 @@ async fn handle_session(
                     client_hdr_enabled,
                     requested_target,
                     list_sources_now,
+                    idle_hypr_vdd,
                     ctx,
                 ) {
                     tracing::error!("Linux capture+encode loop ended with error: {e:#}");
@@ -1169,29 +1201,61 @@ fn capture_encode_loop(
     client_hdr_enabled: Arc<AtomicBool>,
     requested_target: Arc<Mutex<Option<CaptureTarget>>>,
     list_sources_now: Arc<AtomicBool>,
+    idle_hypr_vdd: Arc<Mutex<Option<HyprlandVirtualDisplay>>>,
     egui_ctx: Option<egui::Context>,
 ) -> Result<()> {
-    // Optionally spin up a Hyprland virtual display sized cleanly to the client window.
-    let mut hypr_vdd = if settings.target_device.is_empty() || settings.target_device == "AUTO_VIRTUAL" {
-        if let Ok(ipc) = HyprlandIpc::discover() {
-            match HyprlandVirtualDisplay::create(ipc, "HEADLESS-REACH") {
-                Ok(mut vdd) => {
-                    let _ = vdd.apply_display_request(initial_display);
-                    let out_name = vdd.output_name().to_string();
-                    if let Ok(mut g) = shared.lock() {
-                        g.hyprland_virtual_output = Some(out_name.clone());
-                        if let Ok(mons) = HyprlandIpc::discover().and_then(|i| i.list_monitors()) {
-                            g.monitors = monitors_to_entries(&mons);
-                        }
+    struct HyprSessionGuard {
+        vdd: Option<HyprlandVirtualDisplay>,
+        saved_physical: Vec<crate::hyprland_proto::HyprMonitor>,
+        idle_slot: Arc<Mutex<Option<HyprlandVirtualDisplay>>>,
+        shared: SharedHandle,
+        egui_ctx: Option<egui::Context>,
+    }
+    impl Drop for HyprSessionGuard {
+        fn drop(&mut self) {
+            if let Some(mut vdd) = self.vdd.take() {
+                vdd.deactivate_after_session(&self.saved_physical);
+                *self.idle_slot.lock().unwrap() = Some(vdd);
+                if let Ok(mut g) = self.shared.lock() {
+                    if let Ok(mons) = HyprlandIpc::discover().and_then(|i| i.list_monitors()) {
+                        g.monitors = monitors_to_entries(&mons);
                     }
-                    request_repaint(egui_ctx.as_ref());
-                    Some(vdd)
                 }
-                Err(e) => {
-                    tracing::warn!("Hyprland virtual display unavailable, using active output: {e:#}");
-                    None
+                request_repaint(self.egui_ctx.as_ref());
+            }
+        }
+    }
+
+    // Acquire pre-created disabled Hyprland virtual display (or create one), enable & switch displays.
+    let mut hypr_guard = if settings.target_device.is_empty()
+        || settings.target_device == "AUTO_VIRTUAL"
+    {
+        let existing = idle_hypr_vdd.lock().unwrap().take();
+        let vdd_opt = match existing {
+            Some(v) => Some(v),
+            None => HyprlandIpc::discover()
+                .ok()
+                .and_then(|ipc| HyprlandVirtualDisplay::create_disabled(ipc, "HEADLESS-REACH").ok()),
+        };
+        if let Some(mut vdd) = vdd_opt {
+            let saved_physical = vdd
+                .activate_for_session(initial_display, settings.solo_virtual_display)
+                .unwrap_or_default();
+            let out_name = vdd.output_name().to_string();
+            if let Ok(mut g) = shared.lock() {
+                g.hyprland_virtual_output = Some(out_name);
+                if let Ok(mons) = HyprlandIpc::discover().and_then(|i| i.list_monitors()) {
+                    g.monitors = monitors_to_entries(&mons);
                 }
             }
+            request_repaint(egui_ctx.as_ref());
+            Some(HyprSessionGuard {
+                vdd: Some(vdd),
+                saved_physical,
+                idle_slot: idle_hypr_vdd.clone(),
+                shared: shared.clone(),
+                egui_ctx: egui_ctx.clone(),
+            })
         } else {
             None
         }
@@ -1199,8 +1263,9 @@ fn capture_encode_loop(
         None
     };
 
-    let target_output = hypr_vdd
+    let target_output = hypr_guard
         .as_ref()
+        .and_then(|g| g.vdd.as_ref())
         .map(|v| v.output_name().to_string())
         .or_else(|| (!settings.target_device.is_empty()).then(|| settings.target_device.clone()));
 
@@ -1429,7 +1494,7 @@ fn capture_encode_loop(
             enc.set_bitrate(abr.current_bps());
         }
 
-        if let Some(vdd) = hypr_vdd.as_mut() {
+        if let Some(vdd) = hypr_guard.as_mut().and_then(|g| g.vdd.as_mut()) {
             if client_live_resize.load(Ordering::Relaxed) {
                 if settings.freeze_on_fullscreen && last_fs_poll.elapsed() >= Duration::from_millis(250) {
                     last_fs_poll = Instant::now();
@@ -1662,9 +1727,7 @@ fn capture_encode_loop(
         }
     }
 
-    if let Some(mut vdd) = hypr_vdd {
-        let _ = vdd.remove();
-    }
+    drop(hypr_guard);
     Ok(())
 }
 

@@ -400,7 +400,7 @@ pub fn run_session_agent() -> Result<()> {
     crate::win::diag::refresh_system_sections(&shared);
 
     let settings = HostSettings {
-        solo_virtual_display: false,
+        solo_virtual_display: true,
         live_resize_virtual: true,
         ..Default::default()
     };
