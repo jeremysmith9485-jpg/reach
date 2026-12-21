@@ -57,7 +57,9 @@ import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.VpnKey
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -209,6 +211,12 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private data class ActiveSessionTarget(
+    val ticketCode: String,
+    val hostName: String,
+    val launchAppId: String = "",
+)
+
 private enum class LauncherTab(val label: String) {
     Hosts("Hosts"),
     Host("Share Screen"),
@@ -247,7 +255,7 @@ fun ReachAndroidApp(
     var showQrScanner by remember { mutableStateOf(false) }
     var pairDialogCode by remember { mutableStateOf<String?>(null) }
     var editingHost by remember { mutableStateOf<SavedHostInfo?>(null) }
-    var activeSession by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var activeSession by remember { mutableStateOf<ActiveSessionTarget?>(null) }
     var updateInfo by remember { mutableStateOf<UpdateCheckInfo?>(null) }
     var updateBannerDismissed by remember { mutableStateOf(false) }
     var updateCheckStatus by remember { mutableStateOf("") }
@@ -305,7 +313,7 @@ fun ReachAndroidApp(
                     wakingSecondsLeft = 0
                     wakingJob = null
                     statusBanner = "${host.name} is awake — connecting..."
-                    activeSession = liveTicket to host.name
+                    activeSession = ActiveSessionTarget(liveTicket, host.name)
                     return@launch
                 }
                 if (System.currentTimeMillis() >= deadlineMs) {
@@ -462,10 +470,11 @@ fun ReachAndroidApp(
         list
     }
 
-    activeSession?.let { (ticketCode, hostName) ->
+    activeSession?.let { target ->
         SessionScreen(
-            ticketCode = ticketCode,
-            hostName = hostName,
+            ticketCode = target.ticketCode,
+            hostName = target.hostName,
+            initialLaunchAppId = target.launchAppId,
             supportedCodecs = supportedCodecs,
             pendingSharedUris = pendingSharedUris,
             pendingSharedText = pendingSharedText,
@@ -481,7 +490,7 @@ fun ReachAndroidApp(
             onDisconnect = {
                 activeSession = null
                 refreshStateFromRust()
-                statusBanner = "Disconnected from $hostName"
+                statusBanner = "Disconnected from ${target.hostName}"
             },
         )
         return
@@ -851,8 +860,8 @@ fun ReachAndroidApp(
                                 refreshStateFromRust()
                             }
                         },
-                        onConnect = { code, name ->
-                            activeSession = code to name
+                        onConnect = { code, name, launchAppId ->
+                            activeSession = ActiveSessionTarget(code, name, launchAppId)
                         },
                         onPairCode = { code -> pairDialogCode = code },
                         onSaveTicket = { code ->
@@ -971,7 +980,7 @@ private fun HostsTab(
     onScanQr: () -> Unit,
     onAddOrPair: () -> Unit,
     onScanLan: () -> Unit,
-    onConnect: (String, String) -> Unit,
+    onConnect: (String, String, String) -> Unit,
     onPairCode: (String) -> Unit,
     onSaveTicket: (String) -> Unit,
     onEditHost: (SavedHostInfo) -> Unit,
@@ -1006,7 +1015,7 @@ private fun HostsTab(
                     val lanMatch = lanHosts.find { it.endpointId == host.endpointId }
                     val liveTicket = lanMatch?.ticketCode ?: host.ticketCode
                     Button(
-                        onClick = { onConnect(liveTicket, host.name) },
+                        onClick = { onConnect(liveTicket, host.name, "") },
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 48.dp)
@@ -1177,14 +1186,35 @@ private fun HostsTab(
                                 }
 
                                 Button(
-                                    onClick = { onConnect(liveTicket, host.name) },
+                                    onClick = { onConnect(liveTicket, host.name, "") },
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .heightIn(min = 48.dp),
                                 ) {
                                     Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(6.dp))
-                                    Text("Connect")
+                                    Text("Connect (Desktop)")
+                                }
+
+                                if (host.pinnedApps.isNotEmpty()) {
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        host.pinnedApps.forEach { app ->
+                                            AssistChip(
+                                                onClick = { onConnect(liveTicket, host.name, app.id) },
+                                                label = { Text(app.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                                leadingIcon = {
+                                                    Icon(
+                                                        if (app.category == "game") Icons.Rounded.SportsEsports else Icons.Rounded.PlayArrow,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(16.dp),
+                                                    )
+                                                },
+                                            )
+                                        }
+                                    }
                                 }
 
                                 if (!isWakingThis && host.wolMacs.isNotEmpty() && lanMatch == null && probe?.online != true) {
@@ -1264,7 +1294,7 @@ private fun HostsTab(
                                     verticalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     Button(
-                                        onClick = { onConnect(host.ticketCode, host.hostName) },
+                                        onClick = { onConnect(host.ticketCode, host.hostName, "") },
                                         modifier = Modifier.heightIn(min = 48.dp),
                                     ) {
                                         Text("Connect")

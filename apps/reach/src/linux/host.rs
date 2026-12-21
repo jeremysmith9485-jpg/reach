@@ -226,6 +226,13 @@ impl LinuxHostController {
         Ok(())
     }
 
+    pub fn notify_pinned_apps_changed(&self, apps: Vec<reach_proto::control::PinnedAppInfo>) {
+        let tx = self.auth.lock().ok().and_then(|a| a.active_tx.clone());
+        if let Some(tx) = tx {
+            let _ = tx.send(HostMsg::PinnedApps { apps });
+        }
+    }
+
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
@@ -847,6 +854,11 @@ async fn handle_session(
     if !wol_macs.is_empty() {
         let _ = msg_tx.send(HostMsg::HostNetworkInfo { wol_macs });
     }
+    let initial_apps =
+        reach_net::apps::PinnedAppStore::load_or_detect(identity::pinned_apps_path(false))
+            .map(|s| s.wire_apps())
+            .unwrap_or_default();
+    let _ = msg_tx.send(HostMsg::PinnedApps { apps: initial_apps });
 
     let writer_stop = sess_stop.clone();
     let writer_task = tokio::spawn(async move {
@@ -1067,6 +1079,42 @@ async fn handle_session(
                                 "Linux host client toggled live cursor forwarding -> {}",
                                 if forwarding { "forwarded" } else { "in-video" }
                             );
+                        }
+                        ClientMsg::ListPinnedApps => {
+                            let apps = reach_net::apps::PinnedAppStore::load_or_detect(
+                                identity::pinned_apps_path(false),
+                            )
+                            .map(|s| s.wire_apps())
+                            .unwrap_or_default();
+                            let _ = msg_tx.send(HostMsg::PinnedApps { apps });
+                        }
+                        ClientMsg::LaunchApp { app_id } => {
+                            if !perms.allow_input {
+                                let _ = msg_tx.send(HostMsg::AppLaunchResult {
+                                    app_id,
+                                    launched: false,
+                                    message: "Cannot launch apps while in View-Only mode.".into(),
+                                });
+                                continue;
+                            }
+                            let store = reach_net::apps::PinnedAppStore::load_or_detect(
+                                identity::pinned_apps_path(false),
+                            );
+                            let (launched, message) = match store.ok().and_then(|s| s.find(&app_id).cloned()) {
+                                Some(app) => match reach_net::apps::launch_pinned_app(&app) {
+                                    Ok(()) => (true, format!("Launched {}", app.name)),
+                                    Err(e) => {
+                                        tracing::warn!("failed launching pinned app '{}': {e:#}", app.name);
+                                        (false, format!("Failed to launch {}: {e}", app.name))
+                                    }
+                                },
+                                None => (false, "Pinned app not found on host.".into()),
+                            };
+                            let _ = msg_tx.send(HostMsg::AppLaunchResult {
+                                app_id,
+                                launched,
+                                message,
+                            });
                         }
                         ClientMsg::Resize(req) => {
                             resize_planner.lock().unwrap().queue(req, Instant::now());

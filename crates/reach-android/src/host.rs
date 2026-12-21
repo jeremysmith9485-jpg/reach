@@ -1298,6 +1298,16 @@ async fn handle_incoming_conn(
                         host_ts_us: epoch.elapsed().as_micros() as u64,
                     });
                 }
+                ClientMsg::ListPinnedApps => {
+                    let _ = msg_tx.send(HostMsg::PinnedApps { apps: Vec::new() });
+                }
+                ClientMsg::LaunchApp { app_id } => {
+                    let _ = msg_tx.send(HostMsg::AppLaunchResult {
+                        app_id,
+                        launched: false,
+                        message: "Direct app launching is not supported on Android hosts.".into(),
+                    });
+                }
                 ClientMsg::Goodbye => {
                     sess_stop.store(true, Ordering::Relaxed);
                     break;

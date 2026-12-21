@@ -11,6 +11,7 @@
 //! * [`trust`] – persistent trusted device store, one-time PIN pairing sessions, and `reachpair1:` QR tickets.
 
 pub mod abr;
+pub mod apps;
 pub mod discovery;
 pub mod fec;
 pub mod hosts;

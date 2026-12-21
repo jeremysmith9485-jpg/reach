@@ -153,6 +153,8 @@ pub struct SavedHost {
     pub settings: PerHostSettings,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wol_macs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_apps: Vec<reach_proto::control::PinnedAppInfo>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -260,6 +262,7 @@ impl SavedHostStore {
                 last_connected_unix: 0,
                 settings: PerHostSettings::default(),
                 wol_macs: Vec::new(),
+                pinned_apps: Vec::new(),
             };
             self.hosts.push(h.clone());
             h
@@ -292,6 +295,23 @@ impl SavedHostStore {
             return Ok(false);
         }
         existing.wol_macs = normalized;
+        self.save()?;
+        Ok(true)
+    }
+
+    pub fn update_pinned_apps(
+        &mut self,
+        endpoint_id: &str,
+        apps: Vec<reach_proto::control::PinnedAppInfo>,
+    ) -> Result<bool> {
+        let needle = endpoint_id.trim();
+        let Some(existing) = self.hosts.iter_mut().find(|h| h.endpoint_id == needle) else {
+            return Ok(false);
+        };
+        if existing.pinned_apps == apps {
+            return Ok(false);
+        }
+        existing.pinned_apps = apps;
         self.save()?;
         Ok(true)
     }
@@ -494,6 +514,45 @@ mod tests {
             reloaded.get("wol_host").unwrap().wol_macs,
             vec!["AA:BB:CC:DD:EE:FF"]
         );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn saved_host_store_persists_and_preserves_pinned_apps() {
+        use reach_proto::control::PinnedAppInfo;
+        let path = temp_hosts_path("pinned-apps");
+        let _ = std::fs::remove_file(&path);
+
+        let mut store = SavedHostStore::load(&path).unwrap();
+        store
+            .upsert_from_ticket(sample_ticket("app_host", "GAMING-PC"), true)
+            .unwrap();
+        assert!(store.get("app_host").unwrap().pinned_apps.is_empty());
+
+        let apps = vec![PinnedAppInfo {
+            id: "steam-big-picture".into(),
+            name: "Steam Big Picture".into(),
+            category: "game".into(),
+        }];
+        assert!(store.update_pinned_apps("app_host", apps.clone()).unwrap());
+        assert!(!store.update_pinned_apps("app_host", apps.clone()).unwrap());
+
+        // Subsequent ticket upsert preserves pinned apps.
+        store
+            .upsert_from_ticket(sample_ticket("app_host", "GAMING-PC-2"), true)
+            .unwrap();
+        let reloaded = SavedHostStore::load(&path).unwrap();
+        assert_eq!(reloaded.get("app_host").unwrap().pinned_apps, apps);
+
+        // Clearing back to empty persists too.
+        assert!(store.update_pinned_apps("app_host", Vec::new()).unwrap());
+        assert!(SavedHostStore::load(&path)
+            .unwrap()
+            .get("app_host")
+            .unwrap()
+            .pinned_apps
+            .is_empty());
 
         let _ = std::fs::remove_file(&path);
     }

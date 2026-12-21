@@ -109,6 +109,10 @@ enum HostEvent {
         allow_clipboard: bool,
         allow_mic_gamepads: bool,
     },
+    AppLaunchResult {
+        launched: bool,
+        message: String,
+    },
 }
 
 type SessionConnSlot = Arc<Mutex<Option<(iroh::endpoint::Connection, tokio::runtime::Handle)>>>;
@@ -183,6 +187,7 @@ impl WinViewerController {
         is_local_loopback: bool,
         prefs: PerHostSettings,
         target_device: String,
+        initial_launch_app: Option<String>,
         shared: SharedHandle,
         ctx: egui::Context,
     ) -> Self {
@@ -302,6 +307,7 @@ impl WinViewerController {
                     is_local_loopback,
                     prefs,
                     mute_initial,
+                    initial_launch_app,
                     rx,
                     host_ev_tx,
                     drag_acc_net,
@@ -1364,6 +1370,15 @@ extern "system" fn viewer_wnd_proc(
                             st.sync_overlay_and_title(true);
                             st.present_now();
                         }
+                        HostEvent::AppLaunchResult { launched, message } => {
+                            let accent = if launched {
+                                [56, 200, 140, 255]
+                            } else {
+                                [251, 191, 36, 255]
+                            };
+                            st.show_toast("App Launcher", &message, accent);
+                            st.present_now();
+                        }
                     }
                 }
                 LRESULT(0)
@@ -2239,6 +2254,7 @@ async fn run_viewer_client(
     is_local_loopback: bool,
     prefs: PerHostSettings,
     mute_initial: bool,
+    mut pending_launch_app: Option<String>,
     from_ui: mpsc::Receiver<ToNet>,
     host_ev_tx: mpsc::Sender<HostEvent>,
     drag_in_accepted: Arc<AtomicBool>,
@@ -2325,6 +2341,7 @@ async fn run_viewer_client(
             is_local_loopback,
             &prefs,
             &codecs,
+            &mut pending_launch_app,
             d3d11_device.clone(),
             is_reconnect,
             connect_timeout,
@@ -2455,6 +2472,7 @@ async fn run_viewer_attempt(
     is_local_loopback: bool,
     prefs: &PerHostSettings,
     codecs: &[Codec],
+    pending_launch_app: &mut Option<String>,
     d3d11_device: Option<ID3D11Device>,
     is_reconnect: bool,
     connect_timeout: Duration,
@@ -2958,6 +2976,11 @@ async fn run_viewer_attempt(
                                             post_host_event(&hwnd_raw);
                                         }
                                     }
+                                    if !is_local_loopback {
+                                        if let Some(app_id) = pending_launch_app.take() {
+                                            let _ = ctrl_tx.send(ClientMsg::LaunchApp { app_id });
+                                        }
+                                    }
                                 }
                                 HostMsg::HostNetworkInfo { wol_macs } => {
                                     if !is_local_loopback && !wol_macs.is_empty() {
@@ -2972,6 +2995,34 @@ async fn run_viewer_attempt(
                                             }
                                         }
                                     }
+                                }
+                                HostMsg::PinnedApps { apps } => {
+                                    if !is_local_loopback {
+                                        let store_path = crate::identity::saved_hosts_path();
+                                        let updated_hosts = SavedHostStore::load(&store_path)
+                                            .ok()
+                                            .and_then(|mut store| {
+                                                if store.update_pinned_apps(&ticket.endpoint_id, apps.clone()).unwrap_or(false) {
+                                                    Some(store.hosts().to_vec())
+                                                } else {
+                                                    None
+                                                }
+                                            });
+                                        if let Ok(mut sg) = shared.lock() {
+                                            sg.remote_pinned_apps = apps;
+                                            if let Some(h) = updated_hosts {
+                                                sg.saved_hosts = h;
+                                            }
+                                        }
+                                        egui_ctx.request_repaint();
+                                    }
+                                }
+                                HostMsg::AppLaunchResult { launched, message, .. } => {
+                                    let _ = host_ev_tx.send(HostEvent::AppLaunchResult {
+                                        launched,
+                                        message,
+                                    });
+                                    post_host_event(&hwnd_raw);
                                 }
                                 HostMsg::SessionPermissions {
                                     allow_input,

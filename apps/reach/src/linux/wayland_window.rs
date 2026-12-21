@@ -117,7 +117,11 @@ const CURSOR_TEST_SIZE: i32 = 32;
 
 pub enum WindowMode {
     OfflineHyprlandTest,
-    LiveStream { ticket: ConnectionTicket, prefs: PerHostSettings },
+    LiveStream {
+        ticket: ConnectionTicket,
+        prefs: PerHostSettings,
+        initial_launch_app: Option<String>,
+    },
 }
 
 #[derive(Clone, Default)]
@@ -496,7 +500,7 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
 
     let net_thread = match mode {
         WindowMode::OfflineHyprlandTest => None,
-        WindowMode::LiveStream { ticket, prefs } => {
+        WindowMode::LiveStream { ticket, prefs, initial_launch_app } => {
             let (tx, rx) = mpsc::channel::<WaylandToNet>();
             app.to_net = Some(tx);
             let initial_display = DisplayRequest {
@@ -528,6 +532,7 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
                     if let Err(e) = rt.block_on(run_net_client(
                         ticket,
                         prefs,
+                        initial_launch_app,
                         initial_display,
                         latest_display_req,
                         to_wl_tx.clone(),
@@ -815,6 +820,7 @@ struct WlAttemptOutcome {
 async fn run_net_client(
     ticket: ConnectionTicket,
     prefs: PerHostSettings,
+    mut pending_launch_app: Option<String>,
     initial_display: DisplayRequest,
     latest_display_req: Arc<std::sync::Mutex<Option<DisplayRequest>>>,
     to_wl: mpsc::Sender<NetToWayland>,
@@ -980,6 +986,7 @@ async fn run_net_client(
             &ticket,
             &prefs,
             &codecs,
+            &mut pending_launch_app,
             initial_display,
             &latest_display_req,
             is_reconnect,
@@ -1075,6 +1082,7 @@ async fn run_net_attempt(
     ticket: &ConnectionTicket,
     prefs: &PerHostSettings,
     codecs: &[Codec],
+    pending_launch_app: &mut Option<String>,
     initial_display: DisplayRequest,
     latest_display_req: &Arc<std::sync::Mutex<Option<DisplayRequest>>>,
     is_reconnect: bool,
@@ -1622,6 +1630,9 @@ async fn run_net_attempt(
                                         }
                                         audio_out = Some(opened);
                                     }
+                                    if let Some(app_id) = pending_launch_app.take() {
+                                        let _ = ctrl_tx.send(ClientMsg::LaunchApp { app_id });
+                                    }
                                 }
                                 HostMsg::HostNetworkInfo { wol_macs } => {
                                     if !wol_macs.is_empty() {
@@ -1636,6 +1647,38 @@ async fn run_net_attempt(
                                             }
                                         }
                                     }
+                                }
+                                HostMsg::PinnedApps { apps } => {
+                                    let store_path = crate::identity::saved_hosts_path();
+                                    let updated_hosts = SavedHostStore::load(&store_path)
+                                        .ok()
+                                        .and_then(|mut store| {
+                                            if store.update_pinned_apps(&ticket.endpoint_id, apps.clone()).unwrap_or(false) {
+                                                Some(store.hosts().to_vec())
+                                            } else {
+                                                None
+                                            }
+                                        });
+                                    if let Ok(mut g) = shared.lock() {
+                                        g.remote_pinned_apps = apps.clone();
+                                        if let Some(h) = updated_hosts {
+                                            g.saved_hosts = h;
+                                        }
+                                    }
+                                    egui_ctx.request_repaint();
+                                }
+                                HostMsg::AppLaunchResult { launched, message, .. } => {
+                                    let accent = if *launched {
+                                        [56, 200, 140, 255]
+                                    } else {
+                                        [251, 191, 36, 255]
+                                    };
+                                    let _ = to_wl.send(NetToWayland::Toast(
+                                        "App Launcher".into(),
+                                        message.clone(),
+                                        accent,
+                                    ));
+                                    wake_up(&mut wake);
                                 }
                                 HostMsg::StreamStart { codec, width, height, .. } => {
                                     if !session_established {

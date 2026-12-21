@@ -93,6 +93,13 @@ pub struct HostProbeInfo {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct PinnedAppRecord {
+    pub id: String,
+    pub name: String,
+    pub category: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct SavedHostInfo {
     pub endpoint_id: String,
     pub short_id: String,
@@ -109,6 +116,7 @@ pub struct SavedHostInfo {
     pub display_scale_pct: u32,
     pub hdr_enabled: bool,
     pub wol_macs: Vec<String>,
+    pub pinned_apps: Vec<PinnedAppRecord>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -281,6 +289,9 @@ pub struct SessionSnapshot {
     pub host_allow_files: bool,
     pub host_allow_clipboard: bool,
     pub host_allow_mic_gamepads: bool,
+    pub pinned_apps: Vec<PinnedAppRecord>,
+    pub last_app_launch_msg: String,
+    pub last_app_launch_seq: u32,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -353,6 +364,9 @@ impl Default for SessionSnapshot {
             host_allow_files: true,
             host_allow_clipboard: true,
             host_allow_mic_gamepads: true,
+            pinned_apps: Vec::new(),
+            last_app_launch_msg: String::new(),
+            last_app_launch_seq: 0,
         }
     }
 }
@@ -721,6 +735,15 @@ fn saved_host_to_info(h: &SavedHost) -> SavedHostInfo {
         display_scale_pct: h.settings.display_scale_pct as u32,
         hdr_enabled: h.settings.hdr_enabled,
         wol_macs: h.wol_macs.clone(),
+        pinned_apps: h
+            .pinned_apps
+            .iter()
+            .map(|a| PinnedAppRecord {
+                id: a.id.clone(),
+                name: a.name.clone(),
+                category: a.category.clone(),
+            })
+            .collect(),
     }
 }
 
@@ -1251,6 +1274,7 @@ pub fn start_session(
     refresh_hz: f32,
     supported_codecs: Vec<String>,
     cursor_forwarding: bool,
+    initial_launch_app: String,
 ) -> Result<SessionSnapshot, ReachCoreError> {
     stop_session();
 
@@ -1376,6 +1400,8 @@ pub fn start_session(
     let cu_bg = cursor_updates;
     let pads_bg = connected_pads;
     let conn_bg = conn_slot;
+    let initial_launch_opt = (!initial_launch_app.trim().is_empty())
+        .then(|| initial_launch_app.trim().to_string());
     rt.spawn(async move {
         if let Err(e) = run_android_session(
             data_dir,
@@ -1385,6 +1411,7 @@ pub fn start_session(
             advertised_codecs,
             settings,
             cursor_forwarding_atomic,
+            initial_launch_opt,
             init_display,
             last_resize,
             target_fps_atomic,
@@ -1435,6 +1462,7 @@ async fn run_android_session(
     codecs: Vec<Codec>,
     settings: PerHostSettings,
     cursor_forwarding: Arc<AtomicBool>,
+    mut pending_launch_app: Option<String>,
     init_display: DisplayRequest,
     last_resize: Arc<Mutex<Option<DisplayRequest>>>,
     target_fps_atomic: Arc<AtomicU32>,
@@ -1504,6 +1532,7 @@ async fn run_android_session(
             &codecs,
             &settings,
             eff_cursor_forwarding,
+            &mut pending_launch_app,
             display_req,
             connect_timeout,
             is_reconnect,
@@ -1601,6 +1630,7 @@ async fn run_android_session_attempt(
     codecs: &[Codec],
     settings: &PerHostSettings,
     cursor_forwarding: bool,
+    pending_launch_app: &mut Option<String>,
     init_display: DisplayRequest,
     connect_timeout: Duration,
     is_reconnect: bool,
@@ -1961,12 +1991,36 @@ async fn run_android_session_attempt(
                                             }
                                         }
                                     }
+                                    if let Some(app_id) = pending_launch_app.take() {
+                                        let _ = ctrl_tx.send(ClientMsg::LaunchApp { app_id });
+                                    }
                                 }
                                 HostMsg::HostNetworkInfo { wol_macs } => {
                                     if !wol_macs.is_empty() {
                                         if let Ok(mut saved) = SavedHostStore::load(data_dir.join("saved_hosts.json")) {
                                             let _ = saved.update_wol_macs(&ticket.endpoint_id, wol_macs);
                                         }
+                                    }
+                                }
+                                HostMsg::PinnedApps { apps } => {
+                                    if let Ok(mut saved) = SavedHostStore::load(data_dir.join("saved_hosts.json")) {
+                                        let _ = saved.update_pinned_apps(&ticket.endpoint_id, apps.clone());
+                                    }
+                                    if let Ok(mut g) = snapshot.lock() {
+                                        g.pinned_apps = apps
+                                            .into_iter()
+                                            .map(|a| PinnedAppRecord {
+                                                id: a.id,
+                                                name: a.name,
+                                                category: a.category,
+                                            })
+                                            .collect();
+                                    }
+                                }
+                                HostMsg::AppLaunchResult { message, .. } => {
+                                    if let Ok(mut g) = snapshot.lock() {
+                                        g.last_app_launch_msg = message;
+                                        g.last_app_launch_seq = g.last_app_launch_seq.wrapping_add(1).max(1);
                                     }
                                 }
                                 HostMsg::SessionPermissions {
@@ -2917,6 +2971,24 @@ pub fn select_capture_window(hwnd: u64) -> bool {
     active
         .ctrl_tx
         .send(ClientMsg::SelectCaptureTarget(CaptureTarget::Window(hwnd)))
+        .is_ok()
+}
+
+#[uniffi::export]
+pub fn launch_host_app(app_id: String) -> bool {
+    let id = app_id.trim().to_string();
+    if id.is_empty() {
+        return false;
+    }
+    let Ok(slot) = session_slot().lock() else {
+        return false;
+    };
+    let Some(active) = slot.as_ref() else {
+        return false;
+    };
+    active
+        .ctrl_tx
+        .send(ClientMsg::LaunchApp { app_id: id })
         .is_ok()
 }
 

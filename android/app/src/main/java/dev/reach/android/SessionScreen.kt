@@ -61,6 +61,7 @@ import androidx.compose.material.icons.rounded.KeyboardHide
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.Mouse
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.SpaceBar
 import androidx.compose.material.icons.rounded.SportsEsports
@@ -71,6 +72,7 @@ import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.ZoomIn
 import androidx.compose.material.icons.rounded.ZoomOut
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -139,6 +141,7 @@ import uniffi.reach_android.getCaptureSources
 import uniffi.reach_android.getClipboardStatus
 import uniffi.reach_android.getFileTransfers
 import uniffi.reach_android.getSessionSnapshot
+import uniffi.reach_android.launchHostApp
 import uniffi.reach_android.pollCursorUpdates
 import uniffi.reach_android.pullRemoteClipboardFiles
 import uniffi.reach_android.refreshCaptureSources
@@ -216,6 +219,7 @@ private val QUICK_KEYS = listOf(
 fun SessionScreen(
     ticketCode: String,
     hostName: String,
+    initialLaunchAppId: String = "",
     supportedCodecs: List<String>,
     pendingSharedUris: List<Uri> = emptyList(),
     pendingSharedText: String? = null,
@@ -292,6 +296,7 @@ fun SessionScreen(
     var pointerCaptured by remember { mutableStateOf(false) }
     var hasRenderedVideo by remember(ticketCode) { mutableStateOf(false) }
     var lastHandledTextSeq by remember(ticketCode) { mutableStateOf(0u) }
+    var lastHandledLaunchSeq by remember(ticketCode) { mutableStateOf(0u) }
     var kbOpenedByAuto by remember(ticketCode) { mutableStateOf(false) }
     var kbOpenedManually by remember(ticketCode) { mutableStateOf(false) }
     var inputViewRef by remember { mutableStateOf<ReachInputOverlayView?>(null) }
@@ -485,6 +490,17 @@ fun SessionScreen(
         }
     }
 
+    LaunchedEffect(snapshot?.lastAppLaunchSeq) {
+        val snapNow = snapshot ?: return@LaunchedEffect
+        val seq = snapNow.lastAppLaunchSeq
+        if (seq != 0u && seq != lastHandledLaunchSeq) {
+            lastHandledLaunchSeq = seq
+            if (snapNow.lastAppLaunchMsg.isNotEmpty()) {
+                onExportFeedback(snapNow.lastAppLaunchMsg)
+            }
+        }
+    }
+
     BackHandler {
         releaseLatchedModifiers()
         stopSession()
@@ -541,6 +557,7 @@ fun SessionScreen(
                         refreshHz = refreshHz,
                         supportedCodecs = supportedCodecs,
                         cursorForwarding = sessionCursorForwarding,
+                        initialLaunchApp = initialLaunchAppId,
                     )
                 }
             }
@@ -842,6 +859,35 @@ fun SessionScreen(
                             style = MaterialTheme.typography.labelMedium,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                         )
+                    }
+                }
+
+                val pinnedApps = snap?.pinnedApps.orEmpty()
+                if (pinnedApps.isNotEmpty() && !isViewOnly) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("Quick Launch on Host", style = MaterialTheme.typography.titleSmall)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            pinnedApps.forEach { app ->
+                                AssistChip(
+                                    onClick = {
+                                        scope.launch(Dispatchers.IO) {
+                                            launchHostApp(app.id)
+                                        }
+                                    },
+                                    label = { Text(app.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                    leadingIcon = {
+                                        Icon(
+                                            if (app.category == "game") Icons.Rounded.SportsEsports else Icons.Rounded.PlayArrow,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    },
+                                )
+                            }
+                        }
                     }
                 }
 

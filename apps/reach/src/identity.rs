@@ -140,3 +140,7 @@ pub fn host_settings_path(is_service: bool) -> PathBuf {
 pub fn audio_restore_path(is_service: bool) -> PathBuf {
     config_dir(is_service).join("audio_restore.json")
 }
+
+pub fn pinned_apps_path(is_service: bool) -> PathBuf {
+    config_dir(is_service).join("pinned_apps.json")
+}

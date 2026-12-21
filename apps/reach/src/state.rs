@@ -305,6 +305,7 @@ pub struct SharedState {
     pub remote_monitors: Vec<reach_proto::control::HostMonitorInfo>,
     pub remote_windows: Vec<reach_proto::control::HostWindowInfo>,
     pub remote_active_target: Option<reach_proto::control::CaptureTarget>,
+    pub remote_pinned_apps: Vec<reach_proto::control::PinnedAppInfo>,
     pub client_ctrl_tx: Option<tokio::sync::mpsc::UnboundedSender<reach_proto::control::ClientMsg>>,
 
     pub file_mgr: Option<Arc<reach_files::FileTransferManager>>,
@@ -347,6 +348,7 @@ pub struct SharedState {
     #[allow(dead_code)]
     pub hyprland_virtual_output: Option<String>,
     pub host_settings: HostSettings,
+    pub host_pinned_apps: Vec<reach_net::apps::PinnedApp>,
     pub ui_prefs: crate::prefs::UiPrefs,
 }
 
@@ -355,6 +357,7 @@ impl SharedState {
         self.remote_monitors.clear();
         self.remote_windows.clear();
         self.remote_active_target = None;
+        self.remote_pinned_apps.clear();
         self.client_ctrl_tx = None;
     }
 }
@@ -385,6 +388,10 @@ pub fn new_shared() -> SharedHandle {
     let (_mode, relay_mode_label, custom_relay_url) = crate::net_cfg::configured_relay_mode(false);
     let ui_prefs = crate::prefs::UiPrefs::load(&crate::identity::ui_prefs_path());
     let host_settings = HostSettings::load(&crate::identity::host_settings_path(false));
+    let host_pinned_apps =
+        reach_net::apps::PinnedAppStore::load_or_detect(crate::identity::pinned_apps_path(false))
+            .map(|s| s.apps().to_vec())
+            .unwrap_or_default();
     let inbox_dir = ui_prefs.effective_inbox_dir();
 
     Arc::new(Mutex::new(SharedState {
@@ -398,6 +405,7 @@ pub fn new_shared() -> SharedHandle {
         relay_mode_label,
         file_mgr: Some(Arc::new(reach_files::FileTransferManager::new(inbox_dir))),
         host_settings,
+        host_pinned_apps,
         ui_prefs,
         ..Default::default()
     }))

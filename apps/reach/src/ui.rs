@@ -51,6 +51,8 @@ pub struct ReachApp {
     expanded_host_settings: Option<String>,
     wol_mac_drafts: HashMap<String, String>,
     waking_host: Option<WakingHostState>,
+    custom_app_name: String,
+    custom_app_args: String,
     update_checked_on_start: bool,
     update_banner_dismissed: bool,
     theme_mode: ThemeMode,
@@ -156,6 +158,8 @@ impl ReachApp {
             expanded_host_settings: None,
             wol_mac_drafts: HashMap::new(),
             waking_host: None,
+            custom_app_name: String::new(),
+            custom_app_args: String::new(),
             update_checked_on_start: false,
             update_banner_dismissed: false,
             theme_mode,
@@ -248,6 +252,7 @@ impl ReachApp {
         ticket: ConnectionTicket,
         prefs_override: Option<PerHostSettings>,
         is_local_loopback: bool,
+        initial_launch_app: Option<String>,
         ctx: &egui::Context,
     ) {
         let mut effective_prefs = prefs_override.clone().unwrap_or_default();
@@ -284,6 +289,7 @@ impl ReachApp {
                 is_local_loopback,
                 effective_prefs,
                 target_dev,
+                initial_launch_app,
                 self.shared.clone(),
                 ctx.clone(),
             ));
@@ -298,6 +304,7 @@ impl ReachApp {
                 crate::linux::wayland_window::WindowMode::LiveStream {
                     ticket,
                     prefs: effective_prefs,
+                    initial_launch_app,
                 },
             );
         }
@@ -306,7 +313,7 @@ impl ReachApp {
     #[cfg(windows)]
     fn launch_win_viewer_code(&mut self, code: &str, is_local_loopback: bool, ctx: &egui::Context) {
         match ConnectionTicket::decode(code) {
-            Ok(ticket) => self.connect_with_ticket(ticket, None, is_local_loopback, ctx),
+            Ok(ticket) => self.connect_with_ticket(ticket, None, is_local_loopback, None, ctx),
             Err(e) => self.clipboard_note = Some(format!("Invalid connection code: {e:#}")),
         }
     }
@@ -707,11 +714,11 @@ impl eframe::App for ReachApp {
                 w.cancel.store(true, Ordering::Relaxed);
                 let finished = self.waking_host.take().unwrap();
                 self.clipboard_note = Some(format!("{} is awake (LAN) — connecting...", finished.host_name));
-                self.connect_with_ticket(lan_ticket, Some(finished.settings), false, &ctx);
+                self.connect_with_ticket(lan_ticket, Some(finished.settings), false, None, &ctx);
             } else if w.ready_to_connect.load(Ordering::Relaxed) {
                 let finished = self.waking_host.take().unwrap();
                 self.clipboard_note = Some(format!("{} is awake — connecting...", finished.host_name));
-                self.connect_with_ticket(finished.ticket, Some(finished.settings), false, &ctx);
+                self.connect_with_ticket(finished.ticket, Some(finished.settings), false, None, &ctx);
             } else if w.finished.load(Ordering::Relaxed) {
                 let finished = self.waking_host.take().unwrap();
                 let final_msg = finished.status.lock().ok().map(|s| s.clone());
@@ -1509,6 +1516,8 @@ impl ReachApp {
                 },
             );
 
+            self.ui_pinned_apps_section(ui, &snap, p);
+
             theme::section_card(
                 ui,
                 p,
@@ -2066,6 +2075,8 @@ impl ReachApp {
                 },
             );
 
+            self.ui_pinned_apps_section(ui, &snap, p);
+
             theme::section_card(
                 ui,
                 p,
@@ -2416,6 +2427,205 @@ impl ReachApp {
         );
     }
 
+    fn sync_host_pinned_apps(&self, store: &reach_net::apps::PinnedAppStore) {
+        let apps = store.apps().to_vec();
+        let wire = store.wire_apps();
+        #[cfg(windows)]
+        {
+            let svc_path = crate::identity::pinned_apps_path(true);
+            if svc_path != crate::identity::pinned_apps_path(false)
+                && svc_path.parent().is_some_and(|d| d.exists())
+            {
+                if let Ok(raw) = std::fs::read(store.path()) {
+                    let _ = std::fs::write(&svc_path, raw);
+                }
+            }
+            if let Some(hc) = &self.host_ctrl {
+                hc.notify_pinned_apps_changed(wire);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(ctrl) = &self.linux_host_ctrl {
+                ctrl.notify_pinned_apps_changed(wire);
+            }
+        }
+        if let Ok(mut g) = self.shared.lock() {
+            g.host_pinned_apps = apps;
+        }
+    }
+
+    fn ui_pinned_apps_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        snap: &crate::state::SharedState,
+        p: Palette,
+    ) {
+        theme::section_card(
+            ui,
+            p,
+            &format!("Pinned Apps & Game Launchers ({})", snap.host_pinned_apps.len()),
+            Some("Shown as one-tap quick-launch chips on connected clients. Launched apps stay running if you disconnect."),
+            |ui| {
+                if snap.host_pinned_apps.is_empty() {
+                    ui.label(
+                        egui::RichText::new(
+                            "No pinned apps yet. Click Re-Scan Steam / Playnite or + Add App...",
+                        )
+                        .color(p.text_secondary),
+                    );
+                } else {
+                    for app in &snap.host_pinned_apps {
+                        theme::elevated_row_frame(p).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.strong(&app.name);
+                                let badge_lbl = if app.category == "game" { "GAME" } else { "APP" };
+                                theme::status_pill(ui, p.bg_card, p.accent_fg, p.accent_fg, badge_lbl);
+                                let mut cmd_preview = app.executable.clone();
+                                if !app.args.is_empty() {
+                                    cmd_preview.push(' ');
+                                    cmd_preview.push_str(&app.args.join(" "));
+                                }
+                                ui.label(
+                                    egui::RichText::new(cmd_preview)
+                                        .size(11.5)
+                                        .monospace()
+                                        .color(p.text_muted),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add(theme::filled_button(
+                                                "Remove",
+                                                p.danger_fill,
+                                                p.danger_on_fill,
+                                            ))
+                                            .clicked()
+                                        {
+                                            match reach_net::apps::PinnedAppStore::load_or_detect(
+                                                crate::identity::pinned_apps_path(false),
+                                            ) {
+                                                Ok(mut store) => match store.remove(&app.id) {
+                                                    Ok(_) => {
+                                                        self.sync_host_pinned_apps(&store);
+                                                        self.clipboard_note =
+                                                            Some(format!("Removed pinned app {}", app.name));
+                                                    }
+                                                    Err(e) => {
+                                                        self.clipboard_note =
+                                                            Some(format!("Failed removing app: {e:#}"));
+                                                    }
+                                                },
+                                                Err(e) => {
+                                                    self.clipboard_note =
+                                                        Some(format!("Failed loading pinned apps: {e:#}"));
+                                                }
+                                            }
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                        ui.add_space(4.0);
+                    }
+                }
+
+                ui.add_space(6.0);
+                ui.collapsing("Optional custom name & arguments", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Name:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.custom_app_name)
+                                .hint_text("Auto from file name")
+                                .desired_width(180.0),
+                        );
+                        ui.label("Args:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.custom_app_args)
+                                .hint_text("e.g. -tenfoot --fullscreen")
+                                .desired_width(220.0),
+                        );
+                    });
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add(theme::filled_button(
+                            "+ Add App...",
+                            p.accent_fill,
+                            p.accent_on_fill,
+                        ))
+                        .clicked()
+                    {
+                        let mut dlg = rfd::FileDialog::new().set_title("Choose app or game launcher");
+                        #[cfg(windows)]
+                        {
+                            dlg = dlg.add_filter("Executables", &["exe", "bat", "lnk"]);
+                        }
+                        if let Some(picked) = dlg.pick_file() {
+                            let name = if self.custom_app_name.trim().is_empty() {
+                                reach_net::apps::clean_display_name_from_path(&picked)
+                            } else {
+                                self.custom_app_name.trim().to_string()
+                            };
+                            let args = reach_net::apps::parse_simple_args(&self.custom_app_args);
+                            let exe = picked.to_string_lossy().to_string();
+                            match reach_net::apps::PinnedAppStore::load_or_detect(
+                                crate::identity::pinned_apps_path(false),
+                            ) {
+                                Ok(mut store) => {
+                                    match store.add_custom(name.clone(), exe, args, "app".into()) {
+                                        Ok(_) => {
+                                            self.custom_app_name.clear();
+                                            self.custom_app_args.clear();
+                                            self.sync_host_pinned_apps(&store);
+                                            self.clipboard_note =
+                                                Some(format!("Pinned app: {name}"));
+                                        }
+                                        Err(e) => {
+                                            self.clipboard_note =
+                                                Some(format!("Failed adding app: {e:#}"));
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    self.clipboard_note =
+                                        Some(format!("Failed loading pinned apps: {e:#}"));
+                                }
+                            }
+                        }
+                    }
+
+                    if ui.button("Re-Scan Steam / Playnite").clicked() {
+                        match reach_net::apps::PinnedAppStore::load_or_detect(
+                            crate::identity::pinned_apps_path(false),
+                        ) {
+                            Ok(mut store) => match store.rescan_detected() {
+                                Ok(added) => {
+                                    self.sync_host_pinned_apps(&store);
+                                    self.clipboard_note = Some(if added > 0 {
+                                        format!("Re-scan found {added} new launcher(s).")
+                                    } else {
+                                        "Re-scan complete — no new Steam/Playnite launchers found.".into()
+                                    });
+                                }
+                                Err(e) => {
+                                    self.clipboard_note = Some(format!("Re-scan failed: {e:#}"));
+                                }
+                            },
+                            Err(e) => {
+                                self.clipboard_note =
+                                    Some(format!("Failed loading pinned apps: {e:#}"));
+                            }
+                        }
+                    }
+                });
+            },
+        );
+    }
+
     fn ui_connect(
         &mut self,
         ui: &mut egui::Ui,
@@ -2522,6 +2732,21 @@ impl ReachApp {
                                             reach_proto::control::ClientMsg::SelectCaptureTarget(
                                                 reach_proto::control::CaptureTarget::Window(w.hwnd),
                                             ),
+                                        );
+                                    }
+                                }
+                            });
+                        }
+                        if !snap.remote_pinned_apps.is_empty() {
+                            ui.add_space(4.0);
+                            ui.label("Launch on Host:");
+                            ui.horizontal_wrapped(|ui| {
+                                for app in &snap.remote_pinned_apps {
+                                    if ui.small_button(format!("▶ {}", app.name)).clicked() {
+                                        let _ = ctrl_tx.send(
+                                            reach_proto::control::ClientMsg::LaunchApp {
+                                                app_id: app.id.clone(),
+                                            },
                                         );
                                     }
                                 }
@@ -2741,7 +2966,7 @@ impl ReachApp {
                                 ) {
                                     "Take Over"
                                 } else {
-                                    "Connect"
+                                    "Connect (Desktop)"
                                 };
                                 let conn_btn = theme::filled_button(
                                     action_label,
@@ -2753,6 +2978,7 @@ impl ReachApp {
                                         ticket.clone(),
                                         Some(saved.settings.clone()),
                                         false,
+                                        None,
                                         ctx,
                                     );
                                 }
@@ -2839,6 +3065,34 @@ impl ReachApp {
                                     }
                                 }
                             });
+
+                            if !saved.pinned_apps.is_empty() {
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("Quick Launch:")
+                                            .size(12.0)
+                                            .color(p.text_secondary),
+                                    );
+                                    for app in &saved.pinned_apps {
+                                        if ui
+                                            .add_enabled(
+                                                !snap.streaming_client,
+                                                egui::Button::new(format!("▶ {}", app.name)).small(),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.connect_with_ticket(
+                                                ticket.clone(),
+                                                Some(saved.settings.clone()),
+                                                false,
+                                                Some(app.id.clone()),
+                                                ctx,
+                                            );
+                                        }
+                                    }
+                                });
+                            }
 
                             if self.expanded_host_settings.as_deref() == Some(&saved.endpoint_id) {
                                 ui.add_space(6.0);
@@ -3048,7 +3302,7 @@ impl ReachApp {
                                     p.success_on_fill,
                                 );
                                 if ui.add_enabled(!snap.streaming_client, conn_btn).clicked() {
-                                    self.connect_with_ticket(h.ticket.clone(), None, false, ctx);
+                                    self.connect_with_ticket(h.ticket.clone(), None, false, None, ctx);
                                 }
                                 if !is_saved && ui.button("Save Host").clicked() {
                                     if let Ok(mut store) =
@@ -3144,7 +3398,7 @@ impl ReachApp {
                             }
                         } else {
                             match ConnectionTicket::decode(&trimmed) {
-                                Ok(ticket) => self.connect_with_ticket(ticket, None, false, ctx),
+                                Ok(ticket) => self.connect_with_ticket(ticket, None, false, None, ctx),
                                 Err(e) => {
                                     self.clipboard_note = Some(format!("Invalid code: {e:#}"))
                                 }

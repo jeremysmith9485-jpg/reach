@@ -151,6 +151,15 @@ pub enum CaptureTarget {
     Window(u64),
 }
 
+/// Public metadata for a host-pinned app or game launcher entry (no local paths leaked).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedAppInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub category: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientMsg {
     Hello { version: u16, caps: ClientCaps, display: DisplayRequest },
@@ -208,6 +217,10 @@ pub enum ClientMsg {
     SelectCaptureTarget(CaptureTarget),
     /// Live-toggle whether the client draws forwarded cursor shapes (`true`) or the host composites the cursor into captured video (`false`).
     SetCursorForwarding(bool),
+    /// Ask the host for its configured pinned apps / game launchers.
+    ListPinnedApps,
+    /// Ask the host to launch a pinned app or game launcher by its public `app_id`.
+    LaunchApp { app_id: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -268,6 +281,14 @@ pub enum HostMsg {
         allow_files: bool,
         allow_clipboard: bool,
         allow_mic_gamepads: bool,
+    },
+    /// Host's public list of pinned apps and game launchers.
+    PinnedApps { apps: Vec<PinnedAppInfo> },
+    /// Outcome of a `ClientMsg::LaunchApp` request.
+    AppLaunchResult {
+        app_id: String,
+        launched: bool,
+        message: String,
     },
 }
 
@@ -685,5 +706,52 @@ mod tests {
         let mut dec = FrameDecoder::new();
         dec.push(&wire);
         assert_eq!(dec.next::<HostMsg>().unwrap(), Some(msg));
+    }
+
+    #[test]
+    fn pinned_apps_messages_roundtrip() {
+        let cmsgs = vec![
+            ClientMsg::ListPinnedApps,
+            ClientMsg::LaunchApp {
+                app_id: "steam-big-picture".into(),
+            },
+        ];
+        let mut wire = Vec::new();
+        for m in &cmsgs {
+            encode_frame(m, &mut wire).unwrap();
+        }
+        let mut dec = FrameDecoder::new();
+        dec.push(&wire);
+        let mut cout = Vec::new();
+        while let Some(m) = dec.next::<ClientMsg>().unwrap() {
+            cout.push(m);
+        }
+        assert_eq!(cout, cmsgs);
+
+        let hmsgs = vec![
+            HostMsg::PinnedApps {
+                apps: vec![PinnedAppInfo {
+                    id: "steam-big-picture".into(),
+                    name: "Steam Big Picture".into(),
+                    category: "game".into(),
+                }],
+            },
+            HostMsg::AppLaunchResult {
+                app_id: "steam-big-picture".into(),
+                launched: true,
+                message: "Launched Steam Big Picture".into(),
+            },
+        ];
+        wire.clear();
+        for m in &hmsgs {
+            encode_frame(m, &mut wire).unwrap();
+        }
+        let mut hdec = FrameDecoder::new();
+        hdec.push(&wire);
+        let mut hout = Vec::new();
+        while let Some(m) = hdec.next::<HostMsg>().unwrap() {
+            hout.push(m);
+        }
+        assert_eq!(hout, hmsgs);
     }
 }
