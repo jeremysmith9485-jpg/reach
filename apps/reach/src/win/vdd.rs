@@ -318,50 +318,35 @@ pub fn set_mode(w: u32, h: u32, hz: u32) -> Result<Duration> {
     let h = (h.clamp(480, 4320)) & !1;
     let hz = hz.clamp(24, 240);
     let vd = find_virtual_display().context("Reach Virtual Display is not active")?;
-    let t0 = Instant::now();
-    let reply = pipe_command(&format!("SETMODE {w} {h} {hz}"))?;
-    if !reply.starts_with("OK") {
-        bail!("driver rejected SETMODE {w}x{h}@{hz}: {reply}");
-    }
-    let wait_start = Instant::now();
-    let mut raw_seen_at: Option<Instant> = None;
-    let mut listed = (false, false);
-    while wait_start.elapsed() < Duration::from_millis(1200) {
-        listed = mode_listed(&vd.entry.device_name, w, h, hz);
-        if listed.0 {
-            break;
+    if let Some((cw, ch, chz, _, _)) = current_mode(&vd.entry.device_name) {
+        if cw == w && ch == h && chz == hz {
+            return Ok(Duration::ZERO);
         }
-        if listed.1 {
-            let since_raw = raw_seen_at.get_or_insert_with(Instant::now);
-            if since_raw.elapsed() >= Duration::from_millis(150) {
+    }
+    let was_solo = list_monitors().iter().all(|m| m.entry.is_virtual);
+    let t0 = Instant::now();
+
+    // Only notify the driver via SETMODE when the mode is not already registered in EDS_RAWMODE.
+    // Calling IddCxMonitorUpdateModes2 unconditionally can cause Windows to re-evaluate topology
+    // and momentarily re-activate physical displays while streaming solo.
+    if !mode_listed(&vd.entry.device_name, w, h, hz).1 {
+        let reply = pipe_command(&format!("SETMODE {w} {h} {hz}"))?;
+        if !reply.starts_with("OK") {
+            bail!("driver rejected SETMODE {w}x{h}@{hz}: {reply}");
+        }
+        let wait_start = Instant::now();
+        while wait_start.elapsed() < Duration::from_millis(250) {
+            if mode_listed(&vd.entry.device_name, w, h, hz).1 {
                 break;
             }
+            std::thread::sleep(Duration::from_millis(10));
         }
-        std::thread::sleep(Duration::from_millis(10));
     }
-    tracing::info!(
-        "VDD mode {w}x{h}@{hz} visibility after {:.0}ms: normal={}, raw={}",
-        wait_start.elapsed().as_secs_f64() * 1e3,
-        listed.0,
-        listed.1
-    );
-    if listed.0 {
-        let name = wide(&vd.entry.device_name);
-        let mut dm = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
-        dm.dmPelsWidth = w;
-        dm.dmPelsHeight = h;
-        dm.dmDisplayFrequency = hz;
-        dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
-        let r = unsafe { ChangeDisplaySettingsExW(PCWSTR(name.as_ptr()), Some(&dm), None, CDS_UPDATEREGISTRY, None) };
-        if r.0 == 0 {
-            return Ok(t0.elapsed());
-        }
-        tracing::warn!(
-            "ChangeDisplaySettingsEx({w}x{h}@{hz}) returned {}; trying CCD SetDisplayConfig fallback",
-            r.0
-        );
-    }
-    set_mode_via_ccd(&vd.entry.device_name, w, h, hz)?;
+
+    // Always apply via CCD SetDisplayConfig (never ChangeDisplaySettingsExW) so Windows
+    // neither reloads the saved registry topology (which re-activates physical monitors
+    // during solo streaming) nor rejects dynamic modes outside the initial EDID list.
+    set_mode_via_ccd(&vd.entry.device_name, w, h, hz, was_solo)?;
     Ok(t0.elapsed())
 }
 
@@ -370,95 +355,154 @@ pub fn set_mode(w: u32, h: u32, hz: u32) -> Result<Duration> {
 /// Windows `Dxgkrnl` keeps dynamic IddCx modes outside the EDID/initial descriptor list in
 /// `EDS_RAWMODE` only (pruning them from `EnumDisplaySettingsExW(0)`), which causes
 /// `ChangeDisplaySettingsExW` to fail with `DISP_CHANGE_BADMODE (-2)` for sizes such as
-/// `2222x2104@60` or `3440x1440@60`. Passing the desired `sourceMode` with
-/// `SDC_ALLOW_CHANGES` lets Windows map it onto the smallest compatible virtual target mode.
-fn set_mode_via_ccd(device: &str, w: u32, h: u32, hz: u32) -> Result<()> {
-    let active = query_active_topology()?;
-    let mut out_paths = Vec::with_capacity(active.paths.len());
-    let mut out_modes = Vec::with_capacity(active.paths.len() * 2);
-    let mut target_found = false;
+/// `2222x2104@60` or `3440x1440@60`.
+///
+/// When `keep_solo` is true, only the virtual display path is kept in `out_paths` so any
+/// physical monitor momentarily woken by `IddCxMonitorUpdateModes2` is immediately detached.
+fn set_mode_via_ccd(device: &str, w: u32, h: u32, hz: u32, keep_solo: bool) -> Result<()> {
+    const PRESET_TARGETS: &[(u32, u32)] = &[
+        (1920, 1080),
+        (2560, 1440),
+        (3840, 2160),
+        (7680, 4320),
+    ];
 
-    for orig in &active.paths {
-        let mut p = *orig;
-        let src_idx = unsafe { orig.sourceInfo.Anonymous.modeInfoIdx } as usize;
-        let tgt_idx = unsafe { orig.targetInfo.Anonymous.modeInfoIdx } as usize;
-        let mut src_mode = *active
-            .modes
-            .get(src_idx)
-            .context("CCD source mode index out of bounds")?;
-        let mut tgt_mode = *active
-            .modes
-            .get(tgt_idx)
-            .context("CCD target mode index out of bounds")?;
+    let apply_ccd_attempt = |explicit_target: Option<(u32, u32)>| -> Result<()> {
+        let active = query_active_topology()?;
+        let mut out_paths = Vec::with_capacity(active.paths.len());
+        let mut out_modes = Vec::with_capacity(active.paths.len() * 2);
+        let mut target_found = false;
 
-        if source_gdi_name(orig).eq_ignore_ascii_case(device) {
-            target_found = true;
-            unsafe {
+        for orig in &active.paths {
+            let is_target = source_gdi_name(orig).eq_ignore_ascii_case(device);
+            if keep_solo && !is_target {
+                continue;
+            }
+            let mut p = *orig;
+            let src_idx = unsafe { orig.sourceInfo.Anonymous.modeInfoIdx } as usize;
+            let tgt_idx = unsafe { orig.targetInfo.Anonymous.modeInfoIdx } as usize;
+            let mut src_mode = *active
+                .modes
+                .get(src_idx)
+                .context("CCD source mode index out of bounds")?;
+            let mut tgt_mode = *active
+                .modes
+                .get(tgt_idx)
+                .context("CCD target mode index out of bounds")?;
+
+            // Clear DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE (0x8) so modeInfoIdx is a plain index.
+            p.flags = 0x0000_0001;
+
+            if is_target {
+                target_found = true;
                 src_mode.Anonymous.sourceMode.width = w;
                 src_mode.Anonymous.sourceMode.height = h;
-                let sig = &mut tgt_mode.Anonymous.targetMode.targetVideoSignalInfo;
-                sig.activeSize.cx = w;
-                sig.activeSize.cy = h;
-                sig.totalSize.cx = w;
-                sig.totalSize.cy = h;
-                sig.vSyncFreq.Numerator = hz;
-                sig.vSyncFreq.Denominator = 1;
-                sig.hSyncFreq.Numerator = hz * h;
-                sig.hSyncFreq.Denominator = 1;
-                sig.pixelRate = hz as u64 * w as u64 * h as u64;
-                sig.Anonymous.AdditionalSignalInfo = DISPLAYCONFIG_VIDEO_SIGNAL_INFO_0_0 {
-                    _bitfield: (1u32 << 16) | 255u32,
-                };
-                sig.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE;
+                if keep_solo {
+                    src_mode.Anonymous.sourceMode.position.x = 0;
+                    src_mode.Anonymous.sourceMode.position.y = 0;
+                }
+                let new_src_idx = out_modes.len();
+                out_modes.push(src_mode);
+                p.sourceInfo.Anonymous.modeInfoIdx = new_src_idx as u32;
+
+                if let Some((tw, th)) = explicit_target {
+                    unsafe {
+                        let sig = &mut tgt_mode.Anonymous.targetMode.targetVideoSignalInfo;
+                        sig.activeSize.cx = tw;
+                        sig.activeSize.cy = th;
+                        sig.totalSize.cx = tw;
+                        sig.totalSize.cy = th;
+                        sig.vSyncFreq.Numerator = hz;
+                        sig.vSyncFreq.Denominator = 1;
+                        sig.hSyncFreq.Numerator = hz * th;
+                        sig.hSyncFreq.Denominator = 1;
+                        sig.pixelRate = hz as u64 * tw as u64 * th as u64;
+                        sig.Anonymous.AdditionalSignalInfo = DISPLAYCONFIG_VIDEO_SIGNAL_INFO_0_0 {
+                            _bitfield: (1u32 << 16) | 255u32,
+                        };
+                        sig.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE;
+                    }
+                    let new_tgt_idx = out_modes.len();
+                    out_modes.push(tgt_mode);
+                    p.targetInfo.Anonymous.modeInfoIdx = new_tgt_idx as u32;
+                    p.targetInfo.scaling = DISPLAYCONFIG_SCALING_IDENTITY;
+                    p.targetInfo.rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
+                    p.targetInfo.refreshRate.Numerator = hz;
+                    p.targetInfo.refreshRate.Denominator = 1;
+                    p.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE;
+                } else {
+                    p.targetInfo.Anonymous.modeInfoIdx = 0xFFFF_FFFF;
+                    p.targetInfo.scaling = DISPLAYCONFIG_SCALING_IDENTITY;
+                    p.targetInfo.rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
+                    p.targetInfo.refreshRate.Numerator = hz;
+                    p.targetInfo.refreshRate.Denominator = 1;
+                    p.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE;
+                }
+            } else {
+                let new_src_idx = out_modes.len();
+                out_modes.push(src_mode);
+                let new_tgt_idx = out_modes.len();
+                out_modes.push(tgt_mode);
+                p.sourceInfo.Anonymous.modeInfoIdx = new_src_idx as u32;
+                p.targetInfo.Anonymous.modeInfoIdx = new_tgt_idx as u32;
             }
-            p.targetInfo.scaling = DISPLAYCONFIG_SCALING_IDENTITY;
-            p.targetInfo.rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
-            p.targetInfo.refreshRate.Numerator = hz;
-            p.targetInfo.refreshRate.Denominator = 1;
-            p.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE;
+            out_paths.push(p);
         }
 
-        let new_src_idx = out_modes.len();
-        out_modes.push(src_mode);
-        let new_tgt_idx = out_modes.len();
-        out_modes.push(tgt_mode);
-        // Clear DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE (0x8) so modeInfoIdx is a plain index.
-        p.flags = 0x0000_0001;
-        p.sourceInfo.Anonymous.modeInfoIdx = new_src_idx as u32;
-        p.targetInfo.Anonymous.modeInfoIdx = new_tgt_idx as u32;
-        out_paths.push(p);
-    }
+        if !target_found {
+            bail!("virtual display path '{device}' not found in active CCD topology");
+        }
 
-    if !target_found {
-        bail!("virtual display path '{device}' not found in active CCD topology");
-    }
+        let r = unsafe {
+            // Deliberately omit SDC_SAVE_TO_DATABASE so temporary stream resolutions are never persisted.
+            SetDisplayConfig(
+                Some(&out_paths),
+                Some(&out_modes),
+                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+            )
+        };
+        if r != 0 {
+            bail!("SetDisplayConfig({w}x{h}@{hz}, target={explicit_target:?}) failed with Win32 error {r}");
+        }
 
-    let r = unsafe {
-        // Deliberately omit SDC_SAVE_TO_DATABASE so temporary stream resolutions are never persisted.
-        SetDisplayConfig(
-            Some(&out_paths),
-            Some(&out_modes),
-            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
-        )
+        // Wait briefly for any async IddCx swapchain settle or rejection.
+        std::thread::sleep(Duration::from_millis(120));
+        if find_virtual_display().is_none() {
+            bail!("Reach Virtual Display dropped offline after SetDisplayConfig({w}x{h}@{hz}, target={explicit_target:?})");
+        }
+        match current_mode(device) {
+            Some((aw, ah, ahz, _, _)) if aw == w && ah == h => {
+                tracing::info!(
+                    "VDD mode {w}x{h}@{hz} applied via CCD SetDisplayConfig (target={explicit_target:?}, active={aw}x{ah}@{ahz})"
+                );
+                Ok(())
+            }
+            Some((aw, ah, ahz, _, _)) => {
+                bail!("CCD SetDisplayConfig({w}x{h}@{hz}, target={explicit_target:?}) applied {aw}x{ah}@{ahz} instead of {w}x{h}");
+            }
+            None => {
+                bail!("CCD SetDisplayConfig({w}x{h}@{hz}, target={explicit_target:?}) left {device} with no current mode");
+            }
+        }
     };
-    if r != 0 {
-        bail!("SetDisplayConfig({w}x{h}@{hz}) failed with Win32 error {r}");
-    }
 
-    // Verify Windows actually applied the requested source resolution instead of clamping it.
-    let actual = current_mode(device);
-    match actual {
-        Some((aw, ah, ahz, _, _)) if aw == w && ah == h => {
-            tracing::info!("VDD mode {w}x{h}@{hz} applied via CCD SetDisplayConfig (active={aw}x{ah}@{ahz})");
-            Ok(())
+    // Attempt 1: source mode only, let Windows pick a valid descriptor target mode.
+    let err1 = match apply_ccd_attempt(None) {
+        Ok(()) => return Ok(()),
+        Err(e) => {
+            tracing::warn!("CCD source-only mode switch failed ({e:#}); trying preset target mode");
+            e
         }
-        Some((aw, ah, ahz, _, _)) => {
-            bail!("CCD SetDisplayConfig({w}x{h}@{hz}) applied {aw}x{ah}@{ahz} instead of {w}x{h}");
-        }
-        None => {
-            bail!("CCD SetDisplayConfig({w}x{h}@{hz}) succeeded but {device} has no current mode");
-        }
-    }
+    };
+
+    // Attempt 2: pair requested source mode with the smallest ReachVDD preset descriptor target >= (w, h).
+    let target = PRESET_TARGETS
+        .iter()
+        .copied()
+        .find(|&(tw, th)| tw >= w && th >= h)
+        .unwrap_or((7680, 4320));
+    apply_ccd_attempt(Some(target))
+        .with_context(|| format!("CCD fallback failed after source-only error: {err1:#}"))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -899,6 +943,7 @@ impl Drop for VirtualDisplayDpiGuard {
 
 pub struct SoloGuard {
     saved: Option<Topology>,
+    restore_internal_on_drop: bool,
 }
 
 impl SoloGuard {
@@ -914,8 +959,24 @@ impl SoloGuard {
         };
 
         if !saved.paths.is_empty() && saved.paths.iter().all(is_virt) {
-            tracing::info!("Reach Virtual Display is already the sole active display");
-            return Ok(Self { saved: None });
+            let has_available_physical = query_all_paths()
+                .map(|(all_paths, _)| {
+                    all_paths
+                        .iter()
+                        .any(|p| !is_virt(p) && p.targetInfo.targetAvailable.as_bool())
+                })
+                .unwrap_or(false);
+            if has_available_physical {
+                tracing::info!(
+                    "Reach Virtual Display is already sole active while a physical display is available; will restore internal display on disconnect"
+                );
+            } else {
+                tracing::info!("Reach Virtual Display is already the sole active display");
+            }
+            return Ok(Self {
+                saved: None,
+                restore_internal_on_drop: has_available_physical,
+            });
         }
 
         let switch_active_to_solo = |active: &Topology, virt_gdi: &str| -> Result<()> {
@@ -967,54 +1028,26 @@ impl SoloGuard {
         if let Some(vd) = find_virtual_display() {
             switch_active_to_solo(&saved, &vd.entry.device_name)?;
         } else {
-            // Primary path: virtual display starts disabled while idle -> try direct 1-step switch.
-            let mut switched_direct = false;
-            if let Ok((all_paths, _all_modes)) = query_all_paths() {
-                let candidate = all_paths
-                    .iter()
-                    .filter(|p| is_virt(p))
-                    .max_by_key(|p| p.targetInfo.targetAvailable.as_bool() as u8)
-                    .copied();
-                if let Some(mut v_path) = candidate {
-                    v_path.flags = 0x0000_0001;
-                    v_path.sourceInfo.Anonymous.modeInfoIdx = 0xFFFF_FFFF;
-                    v_path.targetInfo.Anonymous.modeInfoIdx = 0xFFFF_FFFF;
-                    let r = unsafe {
-                        SetDisplayConfig(
-                            Some(&[v_path]),
-                            None,
-                            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
-                        )
-                    };
-                    if r == 0 {
-                        switched_direct = true;
-                    } else {
-                        tracing::warn!(
-                            "direct 1-step switch to virtual display failed (Win32 error {r}); trying Extend -> Solo"
-                        );
-                    }
-                }
-            }
-
-            if !switched_direct {
-                let vd = match ensure_virtual_display_active() {
-                    Ok(m) => m,
-                    Err(e) => {
-                        let _ = restore_topology_resilient(&saved);
-                        return Err(e);
-                    }
-                };
-                let after_extend = match query_active_topology() {
-                    Ok(t) => t,
-                    Err(e) => {
-                        let _ = restore_topology_resilient(&saved);
-                        return Err(e);
-                    }
-                };
-                if let Err(e) = switch_active_to_solo(&after_extend, &vd.entry.device_name) {
+            // Always use the reliable 2-step Extend -> settle -> Solo transition so IddCx
+            // finishes initializing its swapchain before physical displays are detached.
+            let vd = match ensure_virtual_display_active() {
+                Ok(m) => m,
+                Err(e) => {
                     let _ = restore_topology_resilient(&saved);
                     return Err(e);
                 }
+            };
+            std::thread::sleep(Duration::from_millis(80));
+            let after_extend = match query_active_topology() {
+                Ok(t) => t,
+                Err(e) => {
+                    let _ = restore_topology_resilient(&saved);
+                    return Err(e);
+                }
+            };
+            if let Err(e) = switch_active_to_solo(&after_extend, &vd.entry.device_name) {
+                let _ = restore_topology_resilient(&saved);
+                return Err(e);
             }
         }
 
@@ -1033,22 +1066,51 @@ impl SoloGuard {
         }
 
         tracing::info!("switched display topology to solo Reach Virtual Display");
-        Ok(Self { saved: Some(saved) })
+        Ok(Self {
+            saved: Some(saved),
+            restore_internal_on_drop: false,
+        })
     }
 
     pub fn enter_virtual_extended() -> Result<Self> {
         if find_virtual_display().is_some() {
-            return Ok(Self { saved: None });
+            return Ok(Self {
+                saved: None,
+                restore_internal_on_drop: false,
+            });
         }
         let saved = query_active_topology()?;
         ensure_virtual_display_active()?;
-        Ok(Self { saved: Some(saved) })
+        Ok(Self {
+            saved: Some(saved),
+            restore_internal_on_drop: false,
+        })
+    }
+
+    fn restore_internal_fallback() -> Result<()> {
+        let r = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_INTERNAL) };
+        if r == 0 {
+            return Ok(());
+        }
+        tracing::warn!(
+            "SDC_TOPOLOGY_INTERNAL restore returned Win32 error {r}; falling back to Extend"
+        );
+        let r2 = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND) };
+        if r2 != 0 {
+            bail!("failed to restore physical display: internal={r}; extend={r2}");
+        }
+        Ok(())
     }
 
     pub fn restore(&mut self) -> Result<()> {
         if let Some(saved) = self.saved.take() {
+            self.restore_internal_on_drop = false;
             restore_topology_resilient(&saved)?;
             tracing::info!("restored original display topology");
+        } else if self.restore_internal_on_drop {
+            self.restore_internal_on_drop = false;
+            Self::restore_internal_fallback()?;
+            tracing::info!("restored physical display via internal topology fallback");
         }
         Ok(())
     }
@@ -1057,10 +1119,18 @@ impl SoloGuard {
 impl Drop for SoloGuard {
     fn drop(&mut self) {
         if let Some(saved) = self.saved.take() {
+            self.restore_internal_on_drop = false;
             if let Err(e) = restore_topology_resilient(&saved) {
                 tracing::error!("failed to restore display topology in Drop: {e:#}");
             } else {
                 tracing::info!("restored original display topology (Drop)");
+            }
+        } else if self.restore_internal_on_drop {
+            self.restore_internal_on_drop = false;
+            if let Err(e) = Self::restore_internal_fallback() {
+                tracing::error!("failed to restore physical display in Drop: {e:#}");
+            } else {
+                tracing::info!("restored physical display via internal topology fallback (Drop)");
             }
         }
     }

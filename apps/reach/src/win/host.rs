@@ -2071,13 +2071,41 @@ fn capture_encode_loop(
         }
         if attempt < 4 {
             tracing::warn!(
-                "capturer open on {active_device} attempt {attempt} failed; retrying after display settle"
+                "capturer open on {active_device} attempt {attempt} failed ({}); retrying after display settle",
+                cap_res.as_ref().err().map(|e| format!("{e:#}")).unwrap_or_default()
             );
             std::thread::sleep(Duration::from_millis(200));
         }
     }
-    let mut cap = cap_res?;
-    tracing::info!("host capturer adapter: {}", cap.adapter_name());
+    let mut cap = match cap_res {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(
+                "capturer open on {active_device} failed after 4 attempts ({e:#}); falling back to primary active monitor"
+            );
+            let fallback = Capturer::open_with_hdr(
+                settings.capture_backend,
+                "",
+                cur_capture_cursor,
+                settings.hdr_p010,
+            )?;
+            active_device = fallback.device_name().to_string();
+            active_is_virtual = vdd::is_device_virtual(&active_device);
+            active_target = CaptureTarget::Monitor(active_device.clone());
+            fallback
+        }
+    };
+    let opened_dev = cap.device_name().to_string();
+    if !opened_dev.is_empty() && !opened_dev.eq_ignore_ascii_case(&active_device) {
+        tracing::warn!(
+            "capturer opened actual device {opened_dev} (requested {active_device}); syncing input rect"
+        );
+        active_device = opened_dev;
+        active_is_virtual = vdd::is_device_virtual(&active_device);
+        active_target = CaptureTarget::Monitor(active_device.clone());
+    }
+    *active_input_rect.lock().unwrap() = target_rect_for(&active_target, &active_device);
+    tracing::info!("host capturer adapter: {} (device={active_device}, virtual={active_is_virtual})", cap.adapter_name());
     if settings.gpu_priority {
         gpu_priority::raise(cap.device());
     }
@@ -2762,5 +2790,84 @@ mod tests {
             30,
             true
         ));
+    }
+
+    #[test]
+    #[ignore = "switches live Windows display topology to solo ReachVDD and runs WGC capture"]
+    fn live_solo_vdd_wgc_and_mouse_rect_match() {
+        use crate::state::CaptureBackend;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+        };
+
+        let guard = SoloGuard::enter_virtual_only().expect("enter solo Reach Virtual Display");
+        let mons0 = vdd::list_monitors();
+        println!("RIGHT AFTER enter_virtual_only ({} mons): {:?}", mons0.len(), mons0.iter().map(|m| (&m.entry.device_name, m.entry.width, m.entry.height, m.entry.is_virtual)).collect::<Vec<_>>());
+        let vd0 = vdd::find_virtual_display().expect("virtual display must be active in solo mode");
+        let dev = vd0.entry.device_name.clone();
+        println!("Entered solo mode on {dev} ({}x{}@{})", vd0.entry.width, vd0.entry.height, vd0.entry.refresh_hz);
+
+        for &(w, h, hz) in &[
+            (1610, 720, 60),
+            (1588, 696, 60),
+            (1280, 720, 60),
+            (1718, 1398, 60),
+            (2222, 2104, 60),
+            (3440, 1440, 60),
+            (1920, 1080, 60),
+        ] {
+            let dt = vdd::set_mode(w, h, hz).unwrap_or_else(|e| panic!("set_mode({w}x{h}@{hz}): {e:#}"));
+            let mons_imm = vdd::list_monitors();
+            println!("IMMEDIATELY AFTER set_mode({w}x{h}@{hz}) ({:.0}ms, {} mons): {:?}", dt.as_secs_f64() * 1e3, mons_imm.len(), mons_imm.iter().map(|m| (&m.entry.device_name, m.entry.width, m.entry.height, m.entry.is_virtual)).collect::<Vec<_>>());
+            std::thread::sleep(Duration::from_millis(350));
+
+            let mons = vdd::list_monitors();
+            println!("AFTER 350ms ({} mons): {:?}", mons.len(), mons.iter().map(|m| (&m.entry.device_name, m.entry.width, m.entry.height, m.entry.is_virtual)).collect::<Vec<_>>());
+            assert_eq!(mons.len(), 1, "expected 1 solo monitor after {w}x{h}@{hz}, got {:?}", mons.iter().map(|m| &m.entry).collect::<Vec<_>>());
+            let vd = vdd::find_virtual_display().unwrap_or_else(|| panic!("ReachVDD dropped offline after {w}x{h}@{hz}!"));
+            assert_eq!((vd.entry.width, vd.entry.height), (w, h), "VDD mode mismatch after settle for {w}x{h}@{hz}");
+
+            let mut cap = Capturer::open_with_hdr(CaptureBackend::Wgc, &vd.entry.device_name, false, false)
+                .unwrap_or_else(|e| panic!("WGC open failed on {} after {w}x{h}@{hz}: {e:#}", vd.entry.device_name));
+            assert_eq!(cap.device_name(), vd.entry.device_name);
+
+            let deadline = Instant::now() + Duration::from_millis(1200);
+            let mut got = None;
+            while Instant::now() < deadline {
+                if let Some(f) = cap.acquire(50).expect("WGC acquire") {
+                    got = Some((f.width, f.height));
+                    if f.width == w && f.height == h {
+                        break;
+                    }
+                }
+            }
+            let (fw, fh) = got.unwrap_or_else(|| panic!("no WGC frame arrived for {w}x{h}@{hz}"));
+            let rect = monitor_rect_for_device(&vd.entry.device_name);
+            let (rw, rh) = (rect.right - rect.left, rect.bottom - rect.top);
+            let (vw, vh) = unsafe {
+                (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN))
+            };
+            println!(
+                "OK {w}x{h}@{hz} in {:.0}ms | WGC={fw}x{fh} | rect={rw}x{rh} | virtual={vw}x{vh}",
+                dt.as_secs_f64() * 1e3
+            );
+            assert_eq!((fw, fh), (w, h), "WGC frame size mismatch for {w}x{h}@{hz}");
+            assert_eq!((rw, rh), (w as i32, h as i32), "monitor rect mismatch for {w}x{h}@{hz}");
+            assert_eq!((vw, vh), (w as i32, h as i32), "virtual screen size mismatch for {w}x{h}@{hz}");
+        }
+
+        drop(guard);
+        std::thread::sleep(Duration::from_millis(400));
+        let after = vdd::list_monitors();
+        assert!(
+            after.iter().any(|m| !m.entry.is_virtual && m.entry.width == 3440 && m.entry.height == 1440),
+            "physical DISPLAY1 3440x1440 was not restored after SoloGuard drop: {:?}",
+            after.iter().map(|m| &m.entry).collect::<Vec<_>>()
+        );
+        assert!(
+            vdd::find_virtual_display().is_none(),
+            "Reach Virtual Display should be detached after SoloGuard drop"
+        );
+        println!("RESTORED physical display cleanly and detached ReachVDD.");
     }
 }

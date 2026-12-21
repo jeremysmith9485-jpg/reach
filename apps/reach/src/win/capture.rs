@@ -334,6 +334,7 @@ pub struct WgcCapturer {
     pub device: ID3D11Device,
     pub context: ID3D11DeviceContext,
     pub adapter_name: String,
+    pub device_name: String,
     winrt_device: IDirect3DDevice,
     _item: GraphicsCaptureItem,
     pool: Direct3D11CaptureFramePool,
@@ -359,11 +360,13 @@ impl WgcCapturer {
         }
 
         let mons = list_monitors();
-        let mon = mons
-            .iter()
-            .find(|m| m.entry.device_name == target_device_name)
-            .or_else(|| mons.first())
-            .context("no active monitors available for WGC")?;
+        let mon = if target_device_name.is_empty() {
+            mons.first().context("no active monitors available for WGC")?
+        } else {
+            mons.iter()
+                .find(|m| m.entry.device_name.eq_ignore_ascii_case(target_device_name))
+                .with_context(|| format!("requested monitor '{target_device_name}' is not active"))?
+        };
 
         let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
             .context("IGraphicsCaptureItemInterop factory")?;
@@ -459,6 +462,7 @@ impl WgcCapturer {
             device,
             context,
             adapter_name,
+            device_name: label.to_string(),
             winrt_device,
             _item: item,
             pool,
@@ -560,6 +564,7 @@ pub struct DdaCapturer {
     pub device: ID3D11Device,
     pub context: ID3D11DeviceContext,
     pub adapter_name: String,
+    pub device_name: String,
     output: IDXGIOutput,
     dup: IDXGIOutputDuplication,
     pub width: u32,
@@ -582,18 +587,21 @@ impl DdaCapturer {
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let factory: IDXGIFactory1 = CreateDXGIFactory1().context("CreateDXGIFactory1")?;
-            let mut match_out: Option<(IDXGIAdapter1, IDXGIOutput)> = None;
-            let mut fallback_out: Option<(IDXGIAdapter1, IDXGIOutput)> = None;
+            let mut match_out: Option<(IDXGIAdapter1, IDXGIOutput, String)> = None;
+            let mut fallback_out: Option<(IDXGIAdapter1, IDXGIOutput, String)> = None;
             let mut ai = 0;
             while let Ok(adapter) = factory.EnumAdapters1(ai) {
                 let mut oi = 0;
                 while let Ok(output) = adapter.EnumOutputs(oi) {
-                    if fallback_out.is_none() {
-                        fallback_out = Some((adapter.clone(), output.clone()));
-                    }
                     if let Ok(od) = output.GetDesc() {
-                        if from_wide(&od.DeviceName) == target_device_name {
-                            match_out = Some((adapter.clone(), output.clone()));
+                        let out_name = from_wide(&od.DeviceName);
+                        if fallback_out.is_none() {
+                            fallback_out = Some((adapter.clone(), output.clone(), out_name.clone()));
+                        }
+                        if !target_device_name.is_empty()
+                            && out_name.eq_ignore_ascii_case(target_device_name)
+                        {
+                            match_out = Some((adapter.clone(), output.clone(), out_name));
                             break;
                         }
                     }
@@ -604,9 +612,13 @@ impl DdaCapturer {
                 }
                 ai += 1;
             }
-            let (adapter, output) = match_out
-                .or(fallback_out)
-                .with_context(|| format!("no DXGI output found for {target_device_name}"))?;
+            let (adapter, output, opened_name) = if target_device_name.is_empty() {
+                fallback_out.context("no DXGI output available for DDA")?
+            } else {
+                match_out.with_context(|| {
+                    format!("requested DXGI output '{target_device_name}' is not active")
+                })?
+            };
             let adesc = adapter.GetDesc1()?;
             let adapter_name = from_wide(&adesc.Description);
 
@@ -642,12 +654,13 @@ impl DdaCapturer {
             for _ in 0..4 {
                 pool.push(create_pool_texture(&device, w, h, pool_fmt)?);
             }
-            tracing::info!("DDA started on {target_device_name} ({w}x{h}) via {adapter_name}");
+            tracing::info!("DDA started on {opened_name} ({w}x{h}) via {adapter_name}");
 
             Ok(Self {
                 device,
                 context,
                 adapter_name,
+                device_name: opened_name,
                 output,
                 dup,
                 width: w,
@@ -844,6 +857,13 @@ impl Capturer {
         }
     }
 
+    pub fn device_name(&self) -> &str {
+        match self {
+            Self::Wgc(w) => &w.device_name,
+            Self::Dda(d) => &d.device_name,
+        }
+    }
+
     pub fn set_capture_cursor(&mut self, capture_cursor: bool) {
         if let Self::Wgc(w) = self {
             w.set_capture_cursor(capture_cursor);
@@ -859,11 +879,25 @@ impl Capturer {
 }
 
 pub fn monitor_rect_for_device(target_device_name: &str) -> RECT {
-    list_monitors()
-        .into_iter()
-        .find(|m| m.entry.device_name == target_device_name)
-        .map(|m| m.rect)
-        .unwrap_or(RECT { left: 0, top: 0, right: 1920, bottom: 1080 })
+    let mons = list_monitors();
+    if let Some(m) = mons
+        .iter()
+        .find(|m| m.entry.device_name.eq_ignore_ascii_case(target_device_name))
+        .or_else(|| mons.first())
+    {
+        return m.rect;
+    }
+    unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+            SM_YVIRTUALSCREEN,
+        };
+        let left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let w = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+        let h = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+        RECT { left, top, right: left + w, bottom: top + h }
+    }
 }
 
 #[cfg(test)]

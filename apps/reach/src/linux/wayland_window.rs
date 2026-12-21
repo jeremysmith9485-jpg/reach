@@ -2076,11 +2076,14 @@ impl App {
     fn norm_from_surface(&self, x: f64, y: f64) -> (u16, u16) {
         if self.is_live && self.vulkan.is_some() && self.stream_dims.0 > 0 && self.stream_dims.1 > 0
         {
+            let (phys_w, phys_h) = self.physical();
+            let px = x * phys_w.max(1) as f64 / self.logical.0.max(1) as f64;
+            let py = y * phys_h.max(1) as f64 / self.logical.1.max(1) as f64;
             return map_window_point_to_video_norm(
-                x,
-                y,
-                self.logical.0.max(1),
-                self.logical.1.max(1),
+                px,
+                py,
+                phys_w.max(1),
+                phys_h.max(1),
                 self.stream_dims.0,
                 self.stream_dims.1,
                 true,
