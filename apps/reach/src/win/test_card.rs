@@ -206,7 +206,7 @@ unsafe fn paint_card(hwnd: HWND, hdc: HDC, shared: &Mutex<SharedCard>) {
     let bmp = CreateCompatibleBitmap(hdc, w, h);
     let old = SelectObject(mem_dc, bmp.into());
 
-    let bg = CreateSolidBrush(COLORREF(if fs { 0x00_26_1A_3B } else { 0x00_2B_1F_16 }));
+    let bg = CreateSolidBrush(COLORREF(if fs { 0x0026_1A3B } else { 0x002B_1F16 }));
     FillRect(mem_dc, &cr, bg);
     let _ = DeleteObject(bg.into());
 

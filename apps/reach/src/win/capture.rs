@@ -346,6 +346,7 @@ pub struct WgcCapturer {
 }
 
 impl WgcCapturer {
+    #[allow(dead_code)]
     pub fn new(target_device_name: &str, capture_cursor: bool) -> Result<Self> {
         Self::new_with_hdr(target_device_name, capture_cursor, false)
     }
@@ -572,6 +573,7 @@ pub struct DdaCapturer {
 }
 
 impl DdaCapturer {
+    #[allow(dead_code)]
     pub fn new(target_device_name: &str) -> Result<Self> {
         Self::new_with_hdr(target_device_name, false)
     }
