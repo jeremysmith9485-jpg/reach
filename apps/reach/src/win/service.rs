@@ -397,6 +397,7 @@ pub fn run_session_agent() -> Result<()> {
     reach_log::init("reach-service-agent");
     attach_to_input_desktop();
     let shared = crate::state::new_shared();
+    crate::win::audio::restore_pending_audio_if_needed(true);
     crate::win::diag::refresh_system_sections(&shared);
 
     let settings = HostSettings::load(&crate::identity::host_settings_path(true));

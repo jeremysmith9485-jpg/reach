@@ -1211,6 +1211,17 @@ impl ReachApp {
                                 &mut s.enable_audio,
                                 "Stream Desktop Audio (PipeWire Monitor)",
                             );
+                            ui.add_enabled(
+                                s.enable_audio,
+                                egui::Checkbox::new(
+                                    &mut s.mute_host_speakers,
+                                    "Mute Host Speakers While Streaming (PipeWire Null Sink)",
+                                ),
+                            );
+                            ui.checkbox(
+                                &mut s.auto_lock_on_disconnect,
+                                "Auto-Lock Session on Disconnect (loginctl)",
+                            );
                             ui.checkbox(&mut s.enable_gamepads, "Virtual Gamepads (uinput)");
                             ui.checkbox(&mut s.live_resize_virtual, "Live Client-Driven Resize");
                             ui.checkbox(&mut s.freeze_on_fullscreen, "Freeze Resize in Fullscreen");
@@ -1876,6 +1887,51 @@ impl ReachApp {
                         &mut s.enable_audio,
                         "Stream system audio (WASAPI Loopback -> Opus 5ms)",
                     );
+                    ui.add_enabled(
+                        s.enable_audio,
+                        egui::Checkbox::new(
+                            &mut s.mute_host_speakers,
+                            "Mute host PC speakers while streaming (routes to silent virtual sink & restores on disconnect)",
+                        ),
+                    );
+                    let cur_silent_label = if s.silent_audio_device_id.is_empty() {
+                        "Auto-detect Silent Sink (Steam Streaming Speakers / VB-Cable)".to_string()
+                    } else {
+                        snap.audio_render_devices
+                            .iter()
+                            .find(|d| d.id == s.silent_audio_device_id)
+                            .map(|d| d.name.clone())
+                            .unwrap_or_else(|| "Selected Sink (missing)".to_string())
+                    };
+                    ui.add_enabled_ui(s.enable_audio && s.mute_host_speakers, |ui| {
+                        egui::ComboBox::from_label("Silent Speaker Sink")
+                            .selected_text(cur_silent_label)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut s.silent_audio_device_id,
+                                    String::new(),
+                                    "Auto-detect Silent Sink (Steam Streaming Speakers / VB-Cable)",
+                                );
+                                for d in &snap.audio_render_devices {
+                                    let is_silent = crate::win::audio::classify_silent_sink_priority(
+                                        &d.name,
+                                        &d.id,
+                                        &s.virtual_mic_device_id,
+                                    )
+                                    .is_some();
+                                    let lbl = if is_silent {
+                                        format!("★ {} [Silent Sink]", d.name)
+                                    } else {
+                                        d.name.clone()
+                                    };
+                                    ui.selectable_value(
+                                        &mut s.silent_audio_device_id,
+                                        d.id.clone(),
+                                        lbl,
+                                    );
+                                }
+                            });
+                    });
                     ui.checkbox(
                         &mut s.live_resize_virtual,
                         "Live-resize Virtual Display to match client window",
@@ -1887,6 +1943,17 @@ impl ReachApp {
                     ui.checkbox(
                         &mut s.solo_virtual_display,
                         "Switch displays on remote connect (keep Virtual Display disabled while idle; switch off physical screens during remote sessions)",
+                    );
+                    ui.checkbox(
+                        &mut s.auto_lock_on_disconnect,
+                        "Auto-lock Windows when remote session disconnects",
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "Note: Remote unlock on Windows requires the ReachHost background service (Settings -> Advanced Diagnostics).",
+                        )
+                        .size(11.5)
+                        .color(p.text_muted),
                     );
                     ui.checkbox(
                         &mut s.allow_clipboard,
@@ -1951,6 +2018,17 @@ impl ReachApp {
                     } else {
                         snap.virtual_mic_status.as_str()
                     };
+                    let scol = if snap.silent_audio_available {
+                        p.success_fg
+                    } else {
+                        p.warning_fg
+                    };
+                    let stxt = if snap.silent_audio_status.is_empty() {
+                        "Checking...".to_string()
+                    } else {
+                        snap.silent_audio_status.clone()
+                    };
+                    ui.colored_label(scol, format!("Silent Speaker Sink: {stxt}"));
                     ui.colored_label(mcol, format!("Virtual Mic Sink: {mtxt}"));
                     if g.host_settings != before {
                         g.host_settings.save(&crate::identity::host_settings_path(false));
@@ -3028,6 +3106,14 @@ impl ReachApp {
                             "Installed & Ready"
                         } else {
                             "Not Installed (needed on Host for controller forwarding)"
+                        }
+                    ));
+                    ui.label(format!(
+                        "Silent Speaker Sink: {}",
+                        if snap.silent_audio_status.is_empty() {
+                            "Checking..."
+                        } else {
+                            snap.silent_audio_status.as_str()
                         }
                     ));
                     ui.label(if snap.virtual_mic_status.is_empty() {

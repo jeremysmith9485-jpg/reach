@@ -139,6 +139,9 @@ pub struct HostSettings {
     pub live_resize_virtual: bool,
     pub freeze_on_fullscreen: bool,
     pub enable_audio: bool,
+    pub mute_host_speakers: bool,
+    pub silent_audio_device_id: String,
+    pub auto_lock_on_disconnect: bool,
     pub allow_clipboard: bool,
     pub enable_gamepads: bool,
     pub allow_client_mic: bool,
@@ -203,12 +206,26 @@ impl Default for HostSettings {
             live_resize_virtual: true,
             freeze_on_fullscreen: true,
             enable_audio: true,
+            mute_host_speakers: true,
+            silent_audio_device_id: String::new(),
+            auto_lock_on_disconnect: false,
             allow_clipboard: true,
             enable_gamepads: true,
             allow_client_mic: true,
             virtual_mic_device_id: String::new(),
         }
     }
+}
+
+/// Decide whether a finished remote host session should lock the host workstation.
+/// Never locks on local loopback tests, session takeovers, or local "Stop Hosting".
+pub fn should_auto_lock_on_disconnect(
+    enabled: bool,
+    is_loopback: bool,
+    taken_over: bool,
+    host_stopping: bool,
+) -> bool {
+    enabled && !is_loopback && !taken_over && !host_stopping
 }
 
 #[derive(Debug, Clone)]
@@ -314,6 +331,8 @@ pub struct SharedState {
 
     pub virtual_mic_available: bool,
     pub virtual_mic_status: String,
+    pub silent_audio_available: bool,
+    pub silent_audio_status: String,
     pub audio_render_devices: Vec<AudioRenderDeviceEntry>,
     pub host_mic_stats: String,
 
@@ -414,6 +433,9 @@ mod tests {
             live_resize_virtual: false,
             freeze_on_fullscreen: false,
             enable_audio: false,
+            mute_host_speakers: false,
+            silent_audio_device_id: "steam-speakers-123".to_string(),
+            auto_lock_on_disconnect: true,
             allow_clipboard: false,
             enable_gamepads: false,
             allow_client_mic: false,
@@ -425,6 +447,13 @@ mod tests {
         assert_eq!(loaded.net_sim, NetSimPreset::Off);
         custom.net_sim = NetSimPreset::Off;
         assert_eq!(loaded, custom);
+
+        std::fs::write(&path, r#"{"bitrate_mbps":45,"enable_audio":true}"#).unwrap();
+        let legacy = HostSettings::load(&path);
+        assert_eq!(legacy.bitrate_mbps, 45);
+        assert!(legacy.mute_host_speakers);
+        assert_eq!(legacy.silent_audio_device_id, "");
+        assert!(!legacy.auto_lock_on_disconnect);
 
         std::fs::write(
             &path,
@@ -442,5 +471,15 @@ mod tests {
         assert_eq!(HostSettings::load(&path), HostSettings::default());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_lock_guard_blocks_loopback_takeover_and_local_stop() {
+        assert!(should_auto_lock_on_disconnect(true, false, false, false));
+        assert!(!should_auto_lock_on_disconnect(false, false, false, false));
+        assert!(!should_auto_lock_on_disconnect(true, true, false, false));
+        assert!(!should_auto_lock_on_disconnect(true, false, true, false));
+        assert!(!should_auto_lock_on_disconnect(true, false, false, true));
+        assert!(!should_auto_lock_on_disconnect(true, true, true, true));
     }
 }

@@ -136,3 +136,7 @@ pub fn ui_prefs_path() -> PathBuf {
 pub fn host_settings_path(is_service: bool) -> PathBuf {
     config_dir(is_service).join("host_settings.json")
 }
+
+pub fn audio_restore_path(is_service: bool) -> PathBuf {
+    config_dir(is_service).join("audio_restore.json")
+}

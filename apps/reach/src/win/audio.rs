@@ -1,6 +1,8 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -15,9 +17,11 @@ use reach_media::audio::{
     peak_dbfs, AudioOpusDecoder, AudioOpusEncoder, CHANNELS, SAMPLE_RATE,
 };
 use reach_proto::datagram::AudioHeader;
+use serde::{Deserialize, Serialize};
+use windows::core::{GUID, HRESULT, PCWSTR};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
 
 use crate::state::SharedHandle;
@@ -46,14 +50,34 @@ pub struct WasapiLoopback {
 
 impl WasapiLoopback {
     pub fn open() -> Result<Self> {
+        Self::open_device(None)
+    }
+
+    pub fn open_device(device_id: Option<&str>) -> Result<Self> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                     .context("CoCreateInstance(MMDeviceEnumerator)")?;
-            let device = enumerator
-                .GetDefaultAudioEndpoint(eRender, eConsole)
-                .context("GetDefaultAudioEndpoint(eRender)")?;
+            let device = match device_id.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(id) => {
+                    let wide_id: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+                    match enumerator.GetDevice(PCWSTR(wide_id.as_ptr())) {
+                        Ok(dev) => dev,
+                        Err(e) => {
+                            tracing::warn!(
+                                "WASAPI GetDevice({id}) failed ({e:#}); falling back to default render endpoint"
+                            );
+                            enumerator
+                                .GetDefaultAudioEndpoint(eRender, eConsole)
+                                .context("GetDefaultAudioEndpoint(eRender)")?
+                        }
+                    }
+                }
+                None => enumerator
+                    .GetDefaultAudioEndpoint(eRender, eConsole)
+                    .context("GetDefaultAudioEndpoint(eRender)")?,
+            };
             let client: IAudioClient =
                 device.Activate(CLSCTX_ALL, None).context("Activate IAudioClient")?;
 
@@ -234,6 +258,365 @@ pub fn probe_endpoint() -> String {
     .unwrap_or_else(|_| "Default Render Loopback: probe thread panicked".into())
 }
 
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct SilentSinkProbe {
+    pub available: bool,
+    pub selected_id: Option<String>,
+    pub selected_name: String,
+    pub summary: String,
+}
+
+/// Classify whether an active Windows render device can serve as a silent virtual speaker sink
+/// while streaming remote audio. Lower return value = higher priority (`Some(1)` beats `Some(2)`).
+pub fn classify_silent_sink_priority(
+    name: &str,
+    device_id: &str,
+    virtual_mic_device_id: &str,
+) -> Option<u8> {
+    if !virtual_mic_device_id.trim().is_empty() && device_id == virtual_mic_device_id.trim() {
+        return None;
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("microphone") || lower.contains("mic ") || lower.ends_with(" mic") {
+        return None;
+    }
+    let preferred = [
+        "steam streaming speakers",
+        "reach virtual audio",
+        "reach virtual speakers",
+        "virtual desktop audio",
+        "parsec virtual",
+        "oculus virtual",
+        "sunshine",
+        "apollo",
+    ];
+    if preferred.iter().any(|p| lower.contains(p)) {
+        return Some(1);
+    }
+    let secondary = [
+        "vb-audio",
+        "cable input",
+        "voicemeeter",
+        "virtual audio",
+        "null audio",
+    ];
+    if secondary.iter().any(|p| lower.contains(p)) {
+        return Some(2);
+    }
+    None
+}
+
+pub fn select_silent_sink<'a>(
+    devices: &'a [crate::win::mic::AudioRenderDeviceInfo],
+    preferred_id: &str,
+    virtual_mic_device_id: &str,
+) -> Option<&'a crate::win::mic::AudioRenderDeviceInfo> {
+    let pref = preferred_id.trim();
+    if !pref.is_empty() {
+        return devices.iter().find(|d| d.id == pref);
+    }
+    devices
+        .iter()
+        .filter_map(|d| {
+            classify_silent_sink_priority(&d.name, &d.id, virtual_mic_device_id)
+                .map(|prio| (prio, d))
+        })
+        .min_by_key(|(prio, _)| *prio)
+        .map(|(_, d)| d)
+}
+
+pub fn probe_silent_sink(preferred_id: &str, virtual_mic_device_id: &str) -> SilentSinkProbe {
+    let devices = crate::win::mic::list_render_devices();
+    if let Some(dev) = select_silent_sink(&devices, preferred_id, virtual_mic_device_id) {
+        SilentSinkProbe {
+            available: true,
+            selected_id: Some(dev.id.clone()),
+            selected_name: dev.name.clone(),
+            summary: format!("Ready ({})", dev.name),
+        }
+    } else {
+        SilentSinkProbe {
+            available: false,
+            selected_id: None,
+            selected_name: String::new(),
+            summary: "None detected — install Steam Streaming Speakers or VB-Cable to mute host desk speakers while streaming".into(),
+        }
+    }
+}
+
+const CLSID_POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+const IID_IPOLICY_CONFIG: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
+
+#[repr(C)]
+struct IPolicyConfigVtbl {
+    query_interface: usize,
+    add_ref: usize,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    // Slots 3..=12: GetMixFormat .. SetPropertyValue
+    _reserved: [usize; 10],
+    // Slot 13: SetDefaultEndpoint(PCWSTR device_id, ERole role)
+    set_default_endpoint: unsafe extern "system" fn(*mut c_void, PCWSTR, u32) -> HRESULT,
+}
+
+#[repr(C)]
+struct IPolicyConfigRaw {
+    vtbl: *const IPolicyConfigVtbl,
+}
+
+struct PolicyConfig {
+    ptr: *mut c_void,
+}
+
+impl PolicyConfig {
+    unsafe fn create() -> Result<Self> {
+        windows_core::link!(
+            "ole32.dll" "system" fn CoCreateInstance(
+                rclsid: *const GUID,
+                punkouter: *mut c_void,
+                dwclscontext: u32,
+                riid: *const GUID,
+                ppv: *mut *mut c_void,
+            ) -> HRESULT
+        );
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        let hr = CoCreateInstance(
+            &CLSID_POLICY_CONFIG_CLIENT,
+            std::ptr::null_mut(),
+            CLSCTX_ALL.0,
+            &IID_IPOLICY_CONFIG,
+            &mut ptr,
+        );
+        if hr.is_err() || ptr.is_null() {
+            anyhow::bail!("CoCreateInstance(IPolicyConfig) failed: {hr:?}");
+        }
+        Ok(Self { ptr })
+    }
+
+    unsafe fn set_default_endpoint(&self, device_id: &str, role: ERole) -> Result<()> {
+        let wide_id: Vec<u16> = device_id.encode_utf16().chain(std::iter::once(0)).collect();
+        let raw = self.ptr as *mut IPolicyConfigRaw;
+        let hr = ((*(*raw).vtbl).set_default_endpoint)(
+            self.ptr,
+            PCWSTR(wide_id.as_ptr()),
+            role.0 as u32,
+        );
+        if hr.is_err() {
+            anyhow::bail!("IPolicyConfig::SetDefaultEndpoint(role={}) failed: {hr:?}", role.0);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PolicyConfig {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                let raw = self.ptr as *mut IPolicyConfigRaw;
+                ((*(*raw).vtbl).release)(self.ptr);
+            }
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+unsafe fn get_default_render_endpoint_id(role: ERole) -> Option<String> {
+    let enumerator: IMMDeviceEnumerator =
+        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+    let device = enumerator.GetDefaultAudioEndpoint(eRender, role).ok()?;
+    let id_pwstr = device.GetId().ok()?;
+    let id = id_pwstr.to_string().ok();
+    CoTaskMemFree(Some(id_pwstr.0.cast()));
+    id.filter(|s| !s.trim().is_empty())
+}
+
+unsafe fn set_default_render_endpoint_all_roles(device_id: &str) -> Result<()> {
+    let pc = PolicyConfig::create()?;
+    for role in [eConsole, eMultimedia, eCommunications] {
+        pc.set_default_endpoint(device_id, role)?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioRestoreState {
+    pub console_id: Option<String>,
+    pub multimedia_id: Option<String>,
+    pub communications_id: Option<String>,
+    pub switched_to_id: String,
+    pub switched_to_name: String,
+}
+
+impl AudioRestoreState {
+    pub fn save(&self, path: &Path) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let Ok(bytes) = serde_json::to_vec_pretty(self) else {
+            return;
+        };
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            if std::fs::rename(&tmp, path).is_ok() {
+                return;
+            }
+            let _ = std::fs::remove_file(&tmp);
+        }
+        let _ = std::fs::write(path, bytes);
+    }
+
+    pub fn load(path: &Path) -> Option<Self> {
+        let raw = std::fs::read(path).ok()?;
+        serde_json::from_slice(&raw).ok()
+    }
+}
+
+/// RAII guard that switches Windows default playback to a silent virtual speaker sink during a
+/// remote streaming session and always restores the user's real speakers on drop.
+pub struct HostAudioMuteGuard {
+    restore_path: PathBuf,
+    restore_state: Option<AudioRestoreState>,
+    capture_device_id: String,
+    sink_name: String,
+}
+
+impl HostAudioMuteGuard {
+    pub fn enter(
+        is_service: bool,
+        preferred_silent_id: &str,
+        virtual_mic_device_id: &str,
+    ) -> Result<Option<Self>> {
+        let devices = crate::win::mic::list_render_devices();
+        let Some(target) = select_silent_sink(&devices, preferred_silent_id, virtual_mic_device_id)
+        else {
+            tracing::warn!(
+                "mute host speakers enabled, but no silent virtual audio sink is installed; streaming default audio without muting desk speakers"
+            );
+            return Ok(None);
+        };
+        let target_id = target.id.clone();
+        let target_name = target.name.clone();
+        let restore_path = crate::identity::audio_restore_path(is_service);
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let console_id = get_default_render_endpoint_id(eConsole);
+            if console_id.as_deref() == Some(target_id.as_str()) {
+                tracing::info!(
+                    "default playback is already on silent sink '{target_name}'; leaving default unchanged"
+                );
+                return Ok(Some(Self {
+                    restore_path,
+                    restore_state: None,
+                    capture_device_id: target_id,
+                    sink_name: target_name,
+                }));
+            }
+            let multimedia_id = get_default_render_endpoint_id(eMultimedia);
+            let communications_id = get_default_render_endpoint_id(eCommunications);
+            let state = AudioRestoreState {
+                console_id,
+                multimedia_id,
+                communications_id,
+                switched_to_id: target_id.clone(),
+                switched_to_name: target_name.clone(),
+            };
+            state.save(&restore_path);
+            if let Err(e) = set_default_render_endpoint_all_roles(&target_id) {
+                let _ = std::fs::remove_file(&restore_path);
+                return Err(e);
+            }
+            std::thread::sleep(Duration::from_millis(60));
+            tracing::info!(
+                "host speakers muted -> routed playback to silent sink '{target_name}' ({target_id})"
+            );
+            Ok(Some(Self {
+                restore_path,
+                restore_state: Some(state),
+                capture_device_id: target_id,
+                sink_name: target_name,
+            }))
+        }
+    }
+
+    pub fn capture_device_id(&self) -> &str {
+        &self.capture_device_id
+    }
+
+    pub fn sink_name(&self) -> &str {
+        &self.sink_name
+    }
+}
+
+unsafe fn apply_audio_restore(state: &AudioRestoreState, active_ids: &[String]) {
+    let Ok(pc) = PolicyConfig::create() else {
+        tracing::warn!("could not create IPolicyConfig to restore host speakers");
+        return;
+    };
+    let pairs = [
+        (eConsole, &state.console_id),
+        (eMultimedia, &state.multimedia_id),
+        (eCommunications, &state.communications_id),
+    ];
+    for (role, id_opt) in pairs {
+        if let Some(id) = id_opt.as_deref() {
+            if active_ids.is_empty() || active_ids.iter().any(|a| a == id) {
+                if let Err(e) = pc.set_default_endpoint(id, role) {
+                    tracing::warn!("restore speaker role {} -> {id} failed: {e:#}", role.0);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for HostAudioMuteGuard {
+    fn drop(&mut self) {
+        if let Some(st) = self.restore_state.take() {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                apply_audio_restore(&st, &[]);
+            }
+            let _ = std::fs::remove_file(&self.restore_path);
+            tracing::info!("restored host speakers after session");
+        }
+    }
+}
+
+/// Recover host default speakers on startup if a previous Reach session crashed mid-stream.
+pub fn restore_pending_audio_if_needed(is_service: bool) {
+    let path = crate::identity::audio_restore_path(is_service);
+    if !path.exists() {
+        return;
+    }
+    let Some(state) = AudioRestoreState::load(&path) else {
+        let _ = std::fs::remove_file(&path);
+        return;
+    };
+    let devices = crate::win::mic::list_render_devices();
+    let active_ids: Vec<String> = devices.into_iter().map(|d| d.id).collect();
+    let any_exists = [&state.console_id, &state.multimedia_id, &state.communications_id]
+        .iter()
+        .filter_map(|o| o.as_deref())
+        .any(|id| active_ids.iter().any(|a| a == id));
+    if any_exists {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            apply_audio_restore(&state, &active_ids);
+        }
+        tracing::info!("recovered host audio speakers from interrupted session");
+    } else {
+        tracing::warn!(
+            "pending audio restore file found, but saved speaker endpoints are no longer active; cleaning up"
+        );
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Lock the active Windows user workstation.
+pub fn lock_workstation() -> Result<()> {
+    unsafe { windows::Win32::System::Shutdown::LockWorkStation().context("LockWorkStation") }
+}
+
 pub fn spawn_host_audio_thread(
     conn: Connection,
     shared: SharedHandle,
@@ -241,19 +624,29 @@ pub fn spawn_host_audio_thread(
     sess_stop: Arc<AtomicBool>,
     master_stop: Arc<AtomicBool>,
     egui_ctx: Option<egui::Context>,
+    capture_device_id: Option<String>,
+    muted_sink_label: Option<String>,
 ) -> JoinHandle<()> {
     std::thread::Builder::new()
         .name("reach-host-audio".into())
         .spawn(move || {
-            if let Err(e) =
-                host_audio_loop(conn, shared, epoch, sess_stop, master_stop, egui_ctx)
-            {
+            if let Err(e) = host_audio_loop(
+                conn,
+                shared,
+                epoch,
+                sess_stop,
+                master_stop,
+                egui_ctx,
+                capture_device_id,
+                muted_sink_label,
+            ) {
                 tracing::warn!("host audio stopped: {e:#}");
             }
         })
         .expect("spawn reach-host-audio")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn host_audio_loop(
     conn: Connection,
     shared: SharedHandle,
@@ -261,8 +654,10 @@ fn host_audio_loop(
     sess_stop: Arc<AtomicBool>,
     master_stop: Arc<AtomicBool>,
     egui_ctx: Option<egui::Context>,
+    capture_device_id: Option<String>,
+    muted_sink_label: Option<String>,
 ) -> Result<()> {
-    let mut loopback = WasapiLoopback::open()?;
+    let mut loopback = WasapiLoopback::open_device(capture_device_id.as_deref())?;
     let mut encoder = AudioOpusEncoder::new(96_000)?;
     let mut pcm = Vec::with_capacity(4096);
     let mut dgram = Vec::with_capacity(512);
@@ -297,9 +692,14 @@ fn host_audio_loop(
 
         if last_rep.elapsed() >= Duration::from_secs(1) {
             let kbps = bytes_1s as f64 * 8.0 / 1e3 / last_rep.elapsed().as_secs_f64();
-            let line = format!(
-                "Opus 5ms 48kHz stereo | {pkts_1s} pkt/s | {kbps:.0} kbps | peak {peak:.1} dBFS"
-            );
+            let line = match &muted_sink_label {
+                Some(name) => format!(
+                    "Opus 5ms 48kHz stereo | {pkts_1s} pkt/s | {kbps:.0} kbps | peak {peak:.1} dBFS | Host Speakers Muted ({name})"
+                ),
+                None => format!(
+                    "Opus 5ms 48kHz stereo | {pkts_1s} pkt/s | {kbps:.0} kbps | peak {peak:.1} dBFS"
+                ),
+            };
             reach_log::set_section("Live Host Audio", &line);
             if let Ok(mut g) = shared.lock() {
                 g.host_audio_stats = line;
@@ -384,4 +784,85 @@ pub fn run_audio_diagnostic(dur: Duration) -> Result<String> {
     );
     reach_log::set_section("Windows Audio & Opus Diagnostic", &line);
     Ok(line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::win::mic::AudioRenderDeviceInfo;
+
+    #[test]
+    fn silent_sink_classifier_prefers_streaming_speakers_and_skips_mics() {
+        assert_eq!(
+            classify_silent_sink_priority("Speakers (Steam Streaming Speakers)", "id-1", ""),
+            Some(1)
+        );
+        assert_eq!(
+            classify_silent_sink_priority("Reach Virtual Audio", "id-2", ""),
+            Some(1)
+        );
+        assert_eq!(
+            classify_silent_sink_priority("CABLE Input (VB-Audio Virtual Cable)", "id-3", ""),
+            Some(2)
+        );
+        assert_eq!(
+            classify_silent_sink_priority("Speakers (Steam Streaming Microphone)", "id-4", ""),
+            None
+        );
+        assert_eq!(
+            classify_silent_sink_priority("CABLE Input (VB-Audio Virtual Cable)", "mic-id", "mic-id"),
+            None
+        );
+        assert_eq!(
+            classify_silent_sink_priority("Speakers (Realtek(R) Audio)", "id-5", ""),
+            None
+        );
+    }
+
+    #[test]
+    fn select_silent_sink_respects_preference_and_avoids_virtual_mic_collision() {
+        let devices = vec![
+            AudioRenderDeviceInfo {
+                id: "realtek".into(),
+                name: "Speakers (Realtek(R) Audio)".into(),
+                is_virtual_cable: false,
+            },
+            AudioRenderDeviceInfo {
+                id: "vb".into(),
+                name: "CABLE Input (VB-Audio Virtual Cable)".into(),
+                is_virtual_cable: true,
+            },
+            AudioRenderDeviceInfo {
+                id: "steam".into(),
+                name: "Speakers (Steam Streaming Speakers)".into(),
+                is_virtual_cable: false,
+            },
+        ];
+
+        assert_eq!(select_silent_sink(&devices, "", "vb").map(|d| d.id.as_str()), Some("steam"));
+        assert_eq!(select_silent_sink(&devices, "", "steam").map(|d| d.id.as_str()), Some("vb"));
+        assert_eq!(select_silent_sink(&devices, "realtek", "").map(|d| d.id.as_str()), Some("realtek"));
+        assert_eq!(select_silent_sink(&devices, "missing", "").map(|d| d.id.as_str()), None);
+    }
+
+    #[test]
+    fn audio_restore_state_roundtrip_and_cleanup() {
+        let dir = std::env::temp_dir().join(format!("reach-audio-restore-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("audio_restore.json");
+
+        assert_eq!(AudioRestoreState::load(&path), None);
+        let state = AudioRestoreState {
+            console_id: Some("{dev-console}".into()),
+            multimedia_id: Some("{dev-media}".into()),
+            communications_id: Some("{dev-comm}".into()),
+            switched_to_id: "{dev-steam}".into(),
+            switched_to_name: "Speakers (Steam Streaming Speakers)".into(),
+        };
+        state.save(&path);
+        assert_eq!(AudioRestoreState::load(&path), Some(state));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(AudioRestoreState::load(&path), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

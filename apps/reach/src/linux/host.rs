@@ -239,6 +239,7 @@ fn request_repaint(ctx: Option<&egui::Context>) {
 struct ActiveSessionSlot {
     peer_id: String,
     stop: Arc<AtomicBool>,
+    taken_over: Arc<AtomicBool>,
     msg_tx: mpsc::UnboundedSender<HostMsg>,
     done_rx: oneshot::Receiver<()>,
 }
@@ -517,16 +518,19 @@ async fn handle_incoming_conn(
             short_id(&peer_id)
         );
         let _ = prev.msg_tx.send(HostMsg::TakenOver);
+        prev.taken_over.store(true, Ordering::Relaxed);
         prev.stop.store(true, Ordering::Relaxed);
         let _ = tokio::time::timeout(Duration::from_secs(2), prev.done_rx).await;
     }
 
     let sess_stop = Arc::new(AtomicBool::new(false));
+    let taken_over = Arc::new(AtomicBool::new(false));
     let (msg_tx, msg_rx) = mpsc::unbounded_channel();
     let (done_tx, done_rx) = oneshot::channel();
     *slot = Some(ActiveSessionSlot {
         peer_id: peer_id.clone(),
         stop: sess_stop.clone(),
+        taken_over: taken_over.clone(),
         msg_tx: msg_tx.clone(),
         done_rx,
     });
@@ -550,6 +554,7 @@ async fn handle_incoming_conn(
         shared.clone(),
         settings,
         sess_stop,
+        taken_over,
         stop_master,
         msg_tx,
         msg_rx,
@@ -698,6 +703,7 @@ async fn handle_session(
     shared: SharedHandle,
     settings: HostSettings,
     sess_stop: Arc<AtomicBool>,
+    taken_over: Arc<AtomicBool>,
     master_stop: Arc<AtomicBool>,
     msg_tx: mpsc::UnboundedSender<HostMsg>,
     mut msg_rx: mpsc::UnboundedReceiver<HostMsg>,
@@ -1016,6 +1022,18 @@ async fn handle_session(
         })
     };
 
+    let mut audio_mute_guard = if settings.enable_audio && settings.mute_host_speakers {
+        let restore_path = crate::identity::audio_restore_path(false);
+        tokio::task::spawn_blocking(move || {
+            super::pipewire_audio::LinuxAudioMuteGuard::enter(restore_path)
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+
     let audio_thread = if settings.enable_audio {
         Some(super::pipewire_audio::spawn_host_monitor_audio_thread(
             conn.clone(),
@@ -1024,6 +1042,7 @@ async fn handle_session(
             sess_stop.clone(),
             master_stop.clone(),
             egui_ctx.clone(),
+            audio_mute_guard.is_some(),
         ))
     } else {
         None
@@ -1091,13 +1110,31 @@ async fn handle_session(
     if let Some(gp) = gamepad_router {
         gp.lock().unwrap().disconnect_all();
     }
+    let master_stopping = master_stop.load(Ordering::Relaxed);
     let _ = tokio::task::spawn_blocking(move || {
         let _ = enc_thread.join();
         if let Some(a) = audio_thread {
             let _ = a.join();
         }
+        drop(audio_mute_guard.take());
     })
     .await;
+    if crate::state::should_auto_lock_on_disconnect(
+        settings.auto_lock_on_disconnect,
+        false,
+        taken_over.load(Ordering::Relaxed),
+        master_stopping,
+    ) {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let _ = tokio::task::spawn_blocking(|| {
+            if let Err(e) = super::pipewire_audio::lock_linux_session() {
+                tracing::warn!("Linux auto-lock session failed: {e:#}");
+            } else {
+                tracing::info!("auto-locked Linux session after remote disconnect");
+            }
+        })
+        .await;
+    }
     dgram_task.abort();
     ctrl_task.abort();
     let _ = tokio::time::timeout(Duration::from_millis(350), writer_task).await;

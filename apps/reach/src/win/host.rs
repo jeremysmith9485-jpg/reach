@@ -431,6 +431,7 @@ async fn run_host(
 pub struct ActiveSessionSlot {
     pub peer_id: String,
     pub stop: Arc<AtomicBool>,
+    pub taken_over: Arc<AtomicBool>,
     pub msg_tx: mpsc::UnboundedSender<HostMsg>,
     pub done_rx: oneshot::Receiver<()>,
 }
@@ -572,7 +573,7 @@ async fn handle_incoming_conn(
 
     // Case 4: Authorized session takeover — hold slot mutex so previous session drains & releases
     // WGC/AMF/WASAPI/SoloGuard completely before new session starts!
-    let (sess_stop, msg_tx, msg_rx, done_tx) = {
+    let (sess_stop, taken_over, msg_tx, msg_rx, done_tx) = {
         let mut slot = session_slot.lock().await;
         if let Some(prev) = slot.take() {
             tracing::info!(
@@ -581,15 +582,18 @@ async fn handle_incoming_conn(
                 short_id(&peer_id)
             );
             let _ = prev.msg_tx.send(HostMsg::TakenOver);
+            prev.taken_over.store(true, Ordering::Relaxed);
             prev.stop.store(true, Ordering::Relaxed);
             let _ = tokio::time::timeout(Duration::from_secs(3), prev.done_rx).await;
         }
         let sess_stop = Arc::new(AtomicBool::new(false));
+        let taken_over = Arc::new(AtomicBool::new(false));
         let (msg_tx, msg_rx) = mpsc::unbounded_channel::<HostMsg>();
         let (done_tx, done_rx) = oneshot::channel::<()>();
         *slot = Some(ActiveSessionSlot {
             peer_id: peer_id.clone(),
             stop: sess_stop.clone(),
+            taken_over: taken_over.clone(),
             msg_tx: msg_tx.clone(),
             done_rx,
         });
@@ -598,7 +602,7 @@ async fn handle_incoming_conn(
             a.active_cancel = Some(sess_stop.clone());
             a.active_tx = Some(msg_tx.clone());
         }
-        (sess_stop, msg_tx, msg_rx, done_tx)
+        (sess_stop, taken_over, msg_tx, msg_rx, done_tx)
     };
 
     let _done_guard = DoneGuard(Some(done_tx));
@@ -612,6 +616,7 @@ async fn handle_incoming_conn(
         shared.clone(),
         settings,
         sess_stop.clone(),
+        taken_over,
         stop_master,
         msg_tx,
         msg_rx,
@@ -803,6 +808,7 @@ async fn handle_session(
     shared: SharedHandle,
     settings: HostSettings,
     sess_stop: Arc<AtomicBool>,
+    taken_over: Arc<AtomicBool>,
     master_stop: Arc<AtomicBool>,
     msg_tx: mpsc::UnboundedSender<HostMsg>,
     mut msg_rx: mpsc::UnboundedReceiver<HostMsg>,
@@ -1383,8 +1389,39 @@ async fn handle_session(
         })
     };
 
-    // Optional WASAPI Loopback -> Opus 5ms audio stream.
+    // Optional silent speaker sink routing (mute host desk speakers while streaming) + WASAPI Loopback -> Opus 5ms.
+    let mut audio_mute_guard = if settings.enable_audio
+        && settings.mute_host_speakers
+        && !is_loopback
+    {
+        let silent_pref = settings.silent_audio_device_id.clone();
+        let vmic_pref = settings.virtual_mic_device_id.clone();
+        match tokio::task::spawn_blocking(move || {
+            crate::win::audio::HostAudioMuteGuard::enter(is_service, &silent_pref, &vmic_pref)
+        })
+        .await
+        {
+            Ok(Ok(guard)) => guard,
+            Ok(Err(e)) => {
+                tracing::warn!("could not route host speakers to silent sink: {e:#}");
+                None
+            }
+            Err(e) => {
+                tracing::warn!("silent audio sink task failed: {e:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let audio_thread = if settings.enable_audio {
+        let capture_device_id = audio_mute_guard
+            .as_ref()
+            .map(|g| g.capture_device_id().to_string());
+        let muted_sink_label = audio_mute_guard
+            .as_ref()
+            .map(|g| g.sink_name().to_string());
         Some(crate::win::audio::spawn_host_audio_thread(
             conn.clone(),
             shared.clone(),
@@ -1392,6 +1429,8 @@ async fn handle_session(
             sess_stop.clone(),
             master_stop.clone(),
             egui_ctx.clone(),
+            capture_device_id,
+            muted_sink_label,
         ))
     } else {
         None
@@ -1466,6 +1505,7 @@ async fn handle_session(
     if let Some(gp) = gamepad_router {
         gp.lock().unwrap().disconnect_all();
     }
+    let master_stopping = master_stop.load(Ordering::Relaxed);
     let _ = tokio::task::spawn_blocking(move || {
         let _ = enc_thread.join();
         if let Some(a) = audio_thread {
@@ -1473,9 +1513,28 @@ async fn handle_session(
         }
     })
     .await;
-    if solo_guard.is_some() {
+    if audio_mute_guard.is_some() || solo_guard.is_some() {
         let _ = tokio::task::spawn_blocking(move || {
+            drop(audio_mute_guard.take());
             drop(solo_guard.take());
+        })
+        .await;
+    }
+    if crate::state::should_auto_lock_on_disconnect(
+        settings.auto_lock_on_disconnect,
+        is_loopback,
+        taken_over.load(Ordering::Relaxed),
+        master_stopping,
+    ) {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            if is_service {
+                crate::win::service::attach_to_input_desktop();
+            }
+            match crate::win::audio::lock_workstation() {
+                Ok(()) => tracing::info!("auto-locked Windows workstation after remote disconnect"),
+                Err(e) => tracing::warn!("auto-lock workstation failed: {e:#}"),
+            }
         })
         .await;
     }

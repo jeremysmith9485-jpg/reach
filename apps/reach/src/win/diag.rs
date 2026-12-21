@@ -50,13 +50,20 @@ pub fn refresh_system_sections(shared: &SharedHandle) {
         ),
     );
     reach_log::set_section("Windows Audio (WASAPI)", crate::win::audio::probe_endpoint());
-    let pref_mic_id = shared
+    let (pref_mic_id, pref_silent_id) = shared
         .lock()
         .ok()
-        .map(|g| g.host_settings.virtual_mic_device_id.clone())
+        .map(|g| {
+            (
+                g.host_settings.virtual_mic_device_id.clone(),
+                g.host_settings.silent_audio_device_id.clone(),
+            )
+        })
         .unwrap_or_default();
     let vmic_probe = crate::win::mic::probe_virtual_mic(&pref_mic_id);
     reach_log::set_section("Windows Virtual Microphone", &vmic_probe.summary);
+    let silent_probe = crate::win::audio::probe_silent_sink(&pref_silent_id, &pref_mic_id);
+    reach_log::set_section("Windows Silent Speaker Sink", &silent_probe.summary);
     let vigem_probe = crate::win::gamepad::probe_vigem();
     reach_log::set_section("Windows Virtual Gamepad (ViGEmBus)", &vigem_probe.summary);
     let d3d_probe = crate::win::d3d11_presenter::probe_d3d11_presenter();
@@ -94,6 +101,8 @@ pub fn refresh_system_sections(shared: &SharedHandle) {
         g.vigem_status = vigem_probe.summary;
         g.virtual_mic_available = vmic_probe.available;
         g.virtual_mic_status = vmic_probe.summary;
+        g.silent_audio_available = silent_probe.available;
+        g.silent_audio_status = silent_probe.summary;
         g.audio_render_devices = vmic_probe
             .devices
             .into_iter()
@@ -656,6 +665,7 @@ async fn run_takeover_end_to_end() -> Result<String> {
                         *sg = Some(crate::win::host::ActiveSessionSlot {
                             peer_id: peer_id.clone(),
                             stop: sess_stop.clone(),
+                            taken_over: Arc::new(AtomicBool::new(false)),
                             msg_tx: msg_tx.clone(),
                             done_rx,
                         });

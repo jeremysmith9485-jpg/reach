@@ -14,5 +14,6 @@ pub mod wayland_window;
 use crate::state::SharedHandle;
 
 pub fn run_self_check(shared: &SharedHandle) {
+    pipewire_audio::restore_pending_linux_audio_if_needed();
     diag::run_all_probes(shared);
 }

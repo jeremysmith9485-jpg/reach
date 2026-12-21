@@ -259,6 +259,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pactl_parsers_extract_module_and_sink_input_ids() {
+        assert_eq!(parse_pactl_module_id("42\n"), Some(42));
+        assert_eq!(parse_pactl_module_id("  128 \r\n"), Some(128));
+        assert_eq!(parse_pactl_module_id("Failure: No such entity"), None);
+
+        let inputs = "17\t0\t12\tPipeWire\tfloat32le 2ch 48000Hz\n\n23\t1\t15\tPipeWire\ts16le\nbad line\n";
+        assert_eq!(parse_pactl_sink_input_ids(inputs), vec!["17", "23"]);
+    }
+
+    #[test]
+    fn linux_audio_restore_state_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("reach-linux-audio-restore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("audio_restore.json");
+
+        assert_eq!(LinuxAudioRestoreState::load(&path), None);
+        let st = LinuxAudioRestoreState {
+            prev_default_sink: "alsa_output.pci-0000_00_1f.3.analog-stereo".into(),
+            module_id: Some(77),
+        };
+        st.save(&path);
+        assert_eq!(LinuxAudioRestoreState::load(&path), Some(st));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn pipewire_probe_and_open_do_not_crash() {
         let probe = probe_pipewire();
         assert!(!probe.is_empty());
@@ -439,6 +466,167 @@ impl Drop for ActiveMonitorStream {
     }
 }
 
+const REACH_SILENT_SINK_NAME: &str = "reach_silent_sink";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LinuxAudioRestoreState {
+    pub prev_default_sink: String,
+    pub module_id: Option<u32>,
+}
+
+impl LinuxAudioRestoreState {
+    pub fn save(&self, path: &std::path::Path) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let Ok(bytes) = serde_json::to_vec_pretty(self) else {
+            return;
+        };
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            if std::fs::rename(&tmp, path).is_ok() {
+                return;
+            }
+            let _ = std::fs::remove_file(&tmp);
+        }
+        let _ = std::fs::write(path, bytes);
+    }
+
+    pub fn load(path: &std::path::Path) -> Option<Self> {
+        let raw = std::fs::read(path).ok()?;
+        serde_json::from_slice(&raw).ok()
+    }
+}
+
+pub fn parse_pactl_module_id(stdout: &str) -> Option<u32> {
+    stdout.trim().parse::<u32>().ok()
+}
+
+pub fn parse_pactl_sink_input_ids(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let first = line.split_whitespace().next()?;
+            first.parse::<u64>().ok()?;
+            Some(first.to_string())
+        })
+        .collect()
+}
+
+fn run_pactl(args: &[&str]) -> Result<String, String> {
+    let out = std::process::Command::new("pactl")
+        .args(args)
+        .output()
+        .map_err(|e| format!("spawn pactl failed: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("pactl {args:?} failed: {}", stderr.trim()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// RAII guard that routes Linux PipeWire audio to a temporary null sink while streaming so the
+/// host desk speakers stay quiet, then restores the previous default sink and unloads the module.
+pub struct LinuxAudioMuteGuard {
+    restore_path: PathBuf,
+    state: LinuxAudioRestoreState,
+}
+
+impl LinuxAudioMuteGuard {
+    pub fn enter(restore_path: PathBuf) -> Option<Self> {
+        let prev_default_sink = match run_pactl(&["get-default-sink"]) {
+            Ok(s) => s.trim().to_string(),
+            Err(e) => {
+                tracing::warn!("could not query default PipeWire sink (speakers stay unmuted): {e}");
+                return None;
+            }
+        };
+        if prev_default_sink.is_empty() || prev_default_sink == REACH_SILENT_SINK_NAME {
+            tracing::info!("Linux default sink is already '{prev_default_sink}'; skipping mute switch");
+            return None;
+        }
+        let sink_arg = format!("sink_name={REACH_SILENT_SINK_NAME}");
+        let mod_stdout = match run_pactl(&[
+            "load-module",
+            "module-null-sink",
+            &sink_arg,
+            "sink_properties=device.description=Reach-Silent-Audio",
+        ]) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!("could not create silent PipeWire null sink: {e}");
+                return None;
+            }
+        };
+        let module_id = parse_pactl_module_id(&mod_stdout);
+        let state = LinuxAudioRestoreState {
+            prev_default_sink: prev_default_sink.clone(),
+            module_id,
+        };
+        state.save(&restore_path);
+        if let Err(e) = run_pactl(&["set-default-sink", REACH_SILENT_SINK_NAME]) {
+            tracing::warn!("could not switch default sink to silent null sink: {e}");
+            if let Some(mid) = module_id {
+                let _ = run_pactl(&["unload-module", &mid.to_string()]);
+            }
+            let _ = std::fs::remove_file(&restore_path);
+            return None;
+        }
+        if let Ok(inputs) = run_pactl(&["list", "short", "sink-inputs"]) {
+            for id in parse_pactl_sink_input_ids(&inputs) {
+                let _ = run_pactl(&["move-sink-input", &id, REACH_SILENT_SINK_NAME]);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(60));
+        tracing::info!("Linux host speakers muted -> routed audio to silent null sink (prev={prev_default_sink})");
+        Some(Self { restore_path, state })
+    }
+}
+
+impl Drop for LinuxAudioMuteGuard {
+    fn drop(&mut self) {
+        let _ = run_pactl(&["set-default-sink", &self.state.prev_default_sink]);
+        if let Ok(inputs) = run_pactl(&["list", "short", "sink-inputs"]) {
+            for id in parse_pactl_sink_input_ids(&inputs) {
+                let _ = run_pactl(&["move-sink-input", &id, &self.state.prev_default_sink]);
+            }
+        }
+        if let Some(mid) = self.state.module_id {
+            let _ = run_pactl(&["unload-module", &mid.to_string()]);
+        }
+        let _ = std::fs::remove_file(&self.restore_path);
+        tracing::info!("restored Linux default audio sink to '{}'", self.state.prev_default_sink);
+    }
+}
+
+pub fn restore_pending_linux_audio_if_needed() {
+    let path = crate::identity::audio_restore_path(false);
+    if !path.exists() {
+        return;
+    }
+    if let Some(state) = LinuxAudioRestoreState::load(&path) {
+        let _ = run_pactl(&["set-default-sink", &state.prev_default_sink]);
+        if let Some(mid) = state.module_id {
+            let _ = run_pactl(&["unload-module", &mid.to_string()]);
+        }
+        tracing::info!(
+            "recovered Linux default audio sink '{}' from interrupted session",
+            state.prev_default_sink
+        );
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+pub fn lock_linux_session() -> anyhow::Result<()> {
+    let status = std::process::Command::new("loginctl")
+        .arg("lock-session")
+        .status()?;
+    if !status.success() {
+        anyhow::bail!("loginctl lock-session exited with {status}");
+    }
+    Ok(())
+}
+
 /// Spawn a Linux host PipeWire sink-monitor -> 5 ms stereo Opus QUIC audio sender.
 /// Degrades cleanly (updates `host_audio_stats` and exits) when PipeWire is unavailable.
 pub fn spawn_host_monitor_audio_thread(
@@ -448,6 +636,7 @@ pub fn spawn_host_monitor_audio_thread(
     sess_stop: Arc<AtomicBool>,
     master_stop: Arc<AtomicBool>,
     egui_ctx: Option<eframe::egui::Context>,
+    host_speakers_muted: bool,
 ) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("reach-linux-host-audio".into())
@@ -508,9 +697,15 @@ pub fn spawn_host_monitor_audio_thread(
 
                 if last_rep.elapsed() >= Duration::from_secs(1) {
                     let kbps = bytes_1s as f64 * 8.0 / 1e3 / last_rep.elapsed().as_secs_f64();
-                    let line = format!(
-                        "PipeWire Opus 5ms 48kHz stereo | {pkts_1s} pkt/s | {kbps:.0} kbps | peak {peak:.1} dBFS"
-                    );
+                    let line = if host_speakers_muted {
+                        format!(
+                            "PipeWire Opus 5ms 48kHz stereo | {pkts_1s} pkt/s | {kbps:.0} kbps | peak {peak:.1} dBFS | Host Speakers Muted"
+                        )
+                    } else {
+                        format!(
+                            "PipeWire Opus 5ms 48kHz stereo | {pkts_1s} pkt/s | {kbps:.0} kbps | peak {peak:.1} dBFS"
+                        )
+                    };
                     reach_log::set_section("Live Linux Host Audio", &line);
                     if let Ok(mut g) = shared.lock() {
                         g.host_audio_stats = line;

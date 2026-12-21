@@ -25,6 +25,7 @@ pub fn run_self_check(shared: &SharedHandle) {
     // main thread OleInitialize (STA) never collides with MTA initialization.
     let shared_c = shared.clone();
     let _ = std::thread::spawn(move || {
+        audio::restore_pending_audio_if_needed(false);
         diag::refresh_system_sections(&shared_c);
         if let Ok(rt) = amf::Runtime::load() {
             if let Ok((dev, _ctx, name)) = capture::create_primary_d3d11_device() {
