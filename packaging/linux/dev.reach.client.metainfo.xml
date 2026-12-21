@@ -22,6 +22,11 @@
     <binary>reach</binary>
   </provides>
   <releases>
+    <release version="0.11.1" date="2026-12-21">
+      <description>
+        <p>Android portrait handheld mode: locks the remote viewport flush to the top of the screen above the virtual Xbox gamepad deck with 16:9 widescreen framing.</p>
+      </description>
+    </release>
     <release version="0.11.0" date="2026-12-21">
       <description>
         <p>

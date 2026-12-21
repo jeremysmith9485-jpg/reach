@@ -76,6 +76,40 @@ fun computePresetViewport(
     )
 }
 
+/**
+ * Resolves the target host display resolution for the active session.
+ *
+ * In portrait handheld gamepad mode, requests a crisp 16:9 widescreen gaming resolution so games
+ * and Steam Big Picture fit the top screen naturally instead of squishing into a portrait desktop.
+ */
+fun computeSessionViewport(
+    widthPx: Int,
+    heightPx: Int,
+    densityDpi: Int,
+    preset: ResolutionPreset,
+    portraitHandheldMode: Boolean,
+): PresetViewport {
+    if (!portraitHandheldMode) {
+        return computePresetViewport(widthPx, heightPx, densityDpi, preset)
+    }
+    return when (preset) {
+        ResolutionPreset.FAST_720P -> PresetViewport(
+            widthPx = 1280,
+            heightPx = 720,
+            effectiveDensityDpi = 160,
+            scaleFactor = 1.0f,
+        )
+        ResolutionPreset.CRISP_1080P,
+        ResolutionPreset.NATIVE_FIT,
+        -> PresetViewport(
+            widthPx = 1920,
+            heightPx = 1080,
+            effectiveDensityDpi = 240,
+            scaleFactor = 1.0f,
+        )
+    }
+}
+
 enum class SessionMacro(
     val id: String,
     val label: String,

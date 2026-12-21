@@ -106,4 +106,27 @@ class PhonePresetsAndMacrosTest {
         assertEquals(listOf(0xE0u, 0x19u), SessionMacro.PASTE.hidChord)
         assertTrue(SessionMacro.PASTE.syncClipboardFirst)
     }
+
+    @Test
+    fun portraitHandheldSessionViewportUsesWidescreenGamingResolutions() {
+        val native = computeSessionViewport(1080, 2400, 420, ResolutionPreset.NATIVE_FIT, portraitHandheldMode = true)
+        assertEquals(1920, native.widthPx)
+        assertEquals(1080, native.heightPx)
+        assertEquals(240, native.effectiveDensityDpi)
+
+        val crisp = computeSessionViewport(1080, 2400, 420, ResolutionPreset.CRISP_1080P, portraitHandheldMode = true)
+        assertEquals(1920, crisp.widthPx)
+        assertEquals(1080, crisp.heightPx)
+        assertEquals(240, crisp.effectiveDensityDpi)
+
+        val fast = computeSessionViewport(1080, 2400, 420, ResolutionPreset.FAST_720P, portraitHandheldMode = true)
+        assertEquals(1280, fast.widthPx)
+        assertEquals(720, fast.heightPx)
+        assertEquals(160, fast.effectiveDensityDpi)
+
+        val normal = computeSessionViewport(1080, 2400, 420, ResolutionPreset.NATIVE_FIT, portraitHandheldMode = false)
+        assertEquals(1080, normal.widthPx)
+        assertEquals(2400, normal.heightPx)
+        assertEquals(420, normal.effectiveDensityDpi)
+    }
 }

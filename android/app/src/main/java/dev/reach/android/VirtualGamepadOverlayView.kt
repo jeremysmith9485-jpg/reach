@@ -57,6 +57,8 @@ class VirtualGamepadOverlayView(context: Context) : View(context) {
     private val colX = Color.rgb(59, 130, 246)
     private val colY = Color.rgb(234, 179, 8)
     private val colAccent = Color.rgb(96, 165, 250)
+    private val colDeckBg = Color.rgb(12, 16, 24)
+    private val colDeckBezel = Color.rgb(36, 48, 68)
 
     init {
         isFocusable = false
@@ -155,6 +157,16 @@ class VirtualGamepadOverlayView(context: Context) : View(context) {
         super.onDraw(canvas)
         val l = engine.layout ?: return
         val op = overlayOpacity.coerceIn(0.20f, 1.00f)
+
+        // Portrait handheld console deck framing underneath controls (clips zoomed video cleanly).
+        if (height > width) {
+            val deckTop = height * PORTRAIT_HANDHELD_TOP_FRACTION
+            fillPaint.color = colDeckBg
+            canvas.drawRect(0f, deckTop, width.toFloat(), height.toFloat(), fillPaint)
+            strokePaint.strokeWidth = 1.5f * density
+            strokePaint.color = colDeckBezel
+            canvas.drawLine(0f, deckTop, width.toFloat(), deckTop, strokePaint)
+        }
 
         // Shoulder pills (LT/LB/RT/RB).
         drawPill(canvas, l.btnLt, "LT", engine.output.leftTrigger > 0, op, colAccent)

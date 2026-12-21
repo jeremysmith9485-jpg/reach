@@ -214,4 +214,142 @@ class ViewportTransformTest {
         assertEquals(0f, clamped.panX, 0.001f)
         assertEquals(0f, clamped.panY, 0.001f)
     }
+
+    @Test
+    fun isPortraitHandheldModeRequiresPortraitAndVisibleGamepad() {
+        assertTrue(isPortraitHandheldMode(1080, 2400, true))
+        assertFalse(isPortraitHandheldMode(1080, 2400, false))
+        assertFalse(isPortraitHandheldMode(2400, 1080, true))
+        assertFalse(isPortraitHandheldMode(1080, 1080, true))
+        assertFalse(isPortraitHandheldMode(0, 2400, true))
+    }
+
+    @Test
+    fun portraitHandheldModeLocks16x9And4x3AndPortraitStreamsToTopHalf() {
+        val viewW = 1080f
+        val viewH = 2400f
+        val deckTop = viewH * PORTRAIT_HANDHELD_TOP_FRACTION
+
+        // 16:9 widescreen -> full width, locked flush to top (y = 0)
+        val r16x9 = ViewportGeometry.computeVideoRect(
+            viewW = viewW,
+            viewH = viewH,
+            streamW = 1920,
+            streamH = 1080,
+            transform = ViewportTransform(),
+            allowOverscroll = true,
+            topLockFraction = PORTRAIT_HANDHELD_TOP_FRACTION,
+        )
+        assertEquals(0f, r16x9.left, 0.01f)
+        assertEquals(0f, r16x9.top, 0.01f)
+        assertEquals(1080f, r16x9.width, 0.01f)
+        assertEquals(607.5f, r16x9.height, 0.01f)
+        assertTrue(r16x9.top + r16x9.height <= deckTop + 0.01f)
+
+        // 4:3 stream -> full width, locked flush to top (y = 0)
+        val r4x3 = ViewportGeometry.computeVideoRect(
+            viewW = viewW,
+            viewH = viewH,
+            streamW = 1200,
+            streamH = 900,
+            transform = ViewportTransform(),
+            topLockFraction = PORTRAIT_HANDHELD_TOP_FRACTION,
+        )
+        assertEquals(0f, r4x3.left, 0.01f)
+        assertEquals(0f, r4x3.top, 0.01f)
+        assertEquals(1080f, r4x3.width, 0.01f)
+        assertEquals(810f, r4x3.height, 0.01f)
+        assertTrue(r4x3.top + r4x3.height <= deckTop + 0.01f)
+
+        // Tall portrait stream -> constrained inside top half so bottom never goes behind gamepad
+        val rPort = ViewportGeometry.computeVideoRect(
+            viewW = viewW,
+            viewH = viewH,
+            streamW = 1080,
+            streamH = 2400,
+            transform = ViewportTransform(),
+            topLockFraction = PORTRAIT_HANDHELD_TOP_FRACTION,
+        )
+        assertEquals(0f, rPort.top, 0.01f)
+        assertEquals(deckTop, rPort.height, 0.01f)
+        assertEquals(540f, rPort.width, 0.01f)
+        assertEquals(270f, rPort.left, 0.01f)
+    }
+
+    @Test
+    fun portraitHandheldPinchZoomAndTouchMappingStayLockedToTopHalf() {
+        val viewW = 1080f
+        val viewH = 2400f
+        val fitH = viewH * PORTRAIT_HANDHELD_TOP_FRACTION
+
+        // Zoom 2.5x on 16:9: base = 1080x607.5 -> scaled = 2700x1518.75 (> fitH 1200)
+        val zoomed = ViewportGeometry.applyPinchAndPan(
+            current = ViewportTransform(),
+            viewW = viewW,
+            viewH = viewH,
+            streamW = 1920,
+            streamH = 1080,
+            oldFocalX = 540f,
+            oldFocalY = 100f,
+            newFocalX = 540f,
+            newFocalY = 600f,
+            scaleFactor = 2.0f,
+            allowOverscroll = true,
+            topLockFraction = PORTRAIT_HANDHELD_TOP_FRACTION,
+        )
+        val r = ViewportGeometry.computeVideoRect(
+            viewW = viewW,
+            viewH = viewH,
+            streamW = 1920,
+            streamH = 1080,
+            transform = zoomed,
+            topLockFraction = PORTRAIT_HANDHELD_TOP_FRACTION,
+        )
+        // Trying to pull down past y=0 must clamp flush to top = 0f.
+        assertEquals(0f, r.top, 0.01f)
+
+        val panned = ViewportGeometry.panBy(
+            current = ViewportTransform(zoom = 2.5f, panX = 0f, panY = 0f),
+            viewW = viewW,
+            viewH = viewH,
+            streamW = 1920,
+            streamH = 1080,
+            dx = 0f,
+            dy = -5000f,
+            topLockFraction = PORTRAIT_HANDHELD_TOP_FRACTION,
+        )
+        val rp = ViewportGeometry.computeVideoRect(
+            viewW = viewW,
+            viewH = viewH,
+            streamW = 1920,
+            streamH = 1080,
+            transform = panned,
+            topLockFraction = PORTRAIT_HANDHELD_TOP_FRACTION,
+        )
+        assertEquals(fitH, rp.top + rp.height, 0.05f)
+
+        // Coordinate round-trip for top-locked cursor/touch mapping.
+        val (sx, sy) = ViewportGeometry.normalizedToViewCoords(
+            nx = 0.25f,
+            ny = 0.75f,
+            viewW = viewW,
+            viewH = viewH,
+            streamW = 1920,
+            streamH = 1080,
+            transform = panned,
+            topLockFraction = PORTRAIT_HANDHELD_TOP_FRACTION,
+        )
+        val (nx, ny) = ViewportGeometry.viewCoordsToNormalized(
+            px = sx,
+            py = sy,
+            viewW = viewW,
+            viewH = viewH,
+            streamW = 1920,
+            streamH = 1080,
+            transform = panned,
+            topLockFraction = PORTRAIT_HANDHELD_TOP_FRACTION,
+        )
+        assertEquals(0.25f, nx, 0.005f)
+        assertEquals(0.75f, ny, 0.005f)
+    }
 }

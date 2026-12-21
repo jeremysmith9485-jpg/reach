@@ -96,6 +96,13 @@ class ReachInputOverlayView(context: Context) : View(context) {
     var streamWidth: Int = 0
     var streamHeight: Int = 0
     var resizeFrozen: Boolean = false
+    var lockViewportToTop: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                syncViewportCursorMode()
+            }
+        }
     var transformController: ViewportTransformController? = null
     var hasLatchedModifiers: () -> Boolean = { false }
     var onConsumeLatchedModifiers: () -> Unit = {}
@@ -221,7 +228,8 @@ class ReachInputOverlayView(context: Context) : View(context) {
     }
 
     fun isCenteredPanActive(): Boolean =
-        touchMode == TouchInputMode.TRACKPAD &&
+        !lockViewportToTop &&
+            touchMode == TouchInputMode.TRACKPAD &&
             cursorMode == TrackpadCursorMode.CENTERED_PAN &&
             !isRelativeTarget() &&
             !hasPointerCapture()
@@ -323,6 +331,7 @@ class ReachInputOverlayView(context: Context) : View(context) {
                 streamH = streamHeight,
                 transform = transformController?.transform ?: ViewportTransform(),
                 allowOverscroll = false,
+                topLockFraction = transformController?.topLockFraction,
             )
         }
 
@@ -1095,6 +1104,7 @@ class ReachInputOverlayView(context: Context) : View(context) {
             streamH = streamHeight,
             transform = transformController?.transform ?: ViewportTransform(),
             allowOverscroll = transformController?.allowOverscroll ?: false,
+            topLockFraction = transformController?.topLockFraction,
         )
     }
 }

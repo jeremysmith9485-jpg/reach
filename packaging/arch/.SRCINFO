@@ -1,6 +1,6 @@
 pkgbase = reach-bin
 	pkgdesc = Low-latency remote desktop client and host for Windows, Linux/Wayland/Hyprland, and Android
-	pkgver = 0.11.0
+	pkgver = 0.11.1
 	pkgrel = 1
 	url = https://github.com/jeremysmith9485-jpg/reach
 	arch = x86_64
@@ -21,7 +21,7 @@ pkgbase = reach-bin
 	provides = reach
 	conflicts = reach
 	options = !strip
-	source = Reach-Linux-x86_64-0.11.0.tar.gz::https://github.com/jeremysmith9485-jpg/reach/releases/download/v0.11.0/Reach-Linux-x86_64.tar.gz
+	source = Reach-Linux-x86_64-0.11.1.tar.gz::https://github.com/jeremysmith9485-jpg/reach/releases/download/v0.11.1/Reach-Linux-x86_64.tar.gz
 	sha256sums = SKIP
 
 pkgname = reach-bin

@@ -38,6 +38,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
@@ -275,13 +276,6 @@ fun SessionScreen(
     var macroHaptics by remember {
         mutableStateOf(ReachThemePrefs.loadMacroHaptics(context))
     }
-    val presetViewport = remember(viewportW, viewportH, densityDpi, resolutionPreset) {
-        if (viewportW > 0 && viewportH > 0) {
-            computePresetViewport(viewportW, viewportH, densityDpi, resolutionPreset)
-        } else {
-            null
-        }
-    }
     var showControlsSheet by remember { mutableStateOf(false) }
     var showHud by remember { mutableStateOf(false) }
     var audioMuted by remember { mutableStateOf(false) }
@@ -305,6 +299,15 @@ fun SessionScreen(
     val allowMicGamepads = snapshot?.hostAllowMicGamepads != false
     var virtualGamepadRequested by remember(ticketCode) { mutableStateOf(false) }
     var virtualGamepadVisible by remember(ticketCode) { mutableStateOf(false) }
+    val showVirtualGamepad = virtualGamepadVisible && !isViewOnly && allowMicGamepads && snapshot?.state == "streaming"
+    val portraitHandheldMode = isPortraitHandheldMode(viewportW, viewportH, showVirtualGamepad)
+    val presetViewport = remember(viewportW, viewportH, densityDpi, resolutionPreset, portraitHandheldMode) {
+        if (viewportW > 0 && viewportH > 0) {
+            computeSessionViewport(viewportW, viewportH, densityDpi, resolutionPreset, portraitHandheldMode)
+        } else {
+            null
+        }
+    }
     var virtualGamepadOpacity by remember {
         mutableFloatStateOf(ReachThemePrefs.loadVirtualGamepadOpacity(context))
     }
@@ -542,7 +545,16 @@ fun SessionScreen(
         }
     }
 
-    LaunchedEffect(ticketCode, viewportW, viewportH, resolutionPreset, imeOpen) {
+    LaunchedEffect(portraitHandheldMode) {
+        transformController.topLockFraction = if (portraitHandheldMode) {
+            PORTRAIT_HANDHELD_TOP_FRACTION
+        } else {
+            null
+        }
+        inputViewRef?.lockViewportToTop = portraitHandheldMode
+    }
+
+    LaunchedEffect(ticketCode, viewportW, viewportH, resolutionPreset, portraitHandheldMode, imeOpen) {
         val pv = presetViewport ?: return@LaunchedEffect
         if (!started) {
             started = true
@@ -1083,7 +1095,7 @@ fun SessionScreen(
                                 resolutionPreset = preset
                                 ReachThemePrefs.saveResolutionPreset(context, preset)
                                 if (started && viewportW > 0 && viewportH > 0) {
-                                    val pv = computePresetViewport(viewportW, viewportH, densityDpi, preset)
+                                    val pv = computeSessionViewport(viewportW, viewportH, densityDpi, preset, portraitHandheldMode)
                                     scope.launch(Dispatchers.IO) {
                                         requestDisplayResize(
                                             widthPx = pv.widthPx.toUInt(),
@@ -1454,6 +1466,7 @@ fun SessionScreen(
                         v.sessionUsesCursorForwarding = sessionCursorForwarding
                         v.trackpadSensitivity = trackpadSensitivity
                         v.naturalScroll = naturalScroll
+                        v.lockViewportToTop = portraitHandheldMode
                         v.onPointerCaptureChangedCallback = { cap -> pointerCaptured = cap }
                         v.hasLatchedModifiers = { latchedMods.values.any { it } }
                         v.onConsumeLatchedModifiers = { releaseLatchedModifiers() }
@@ -1475,6 +1488,7 @@ fun SessionScreen(
                     v.streamWidth = snap?.streamWidth?.toInt() ?: 0
                     v.streamHeight = snap?.streamHeight?.toInt() ?: 0
                     v.resizeFrozen = snap?.resizeFrozen ?: false
+                    v.lockViewportToTop = portraitHandheldMode
                     v.onPointerCaptureChangedCallback = { cap -> pointerCaptured = cap }
                     v.hasLatchedModifiers = { latchedMods.values.any { it } }
                     v.onConsumeLatchedModifiers = { releaseLatchedModifiers() }
@@ -1482,7 +1496,7 @@ fun SessionScreen(
                 },
             )
 
-            if (virtualGamepadVisible && !isViewOnly && allowMicGamepads && snapshot?.state == "streaming") {
+            if (showVirtualGamepad) {
                 AndroidView(
                     modifier = Modifier.fillMaxSize(),
                     factory = { ctx ->
@@ -1662,14 +1676,35 @@ fun SessionScreen(
                 }
             }
 
-            // Collapsed corner pill to restore toolbar smoothly
+            // Collapsed corner pill to restore toolbar smoothly (sits in the bezel strip below video in portrait handheld mode)
+            val densityLocal = LocalDensity.current
+            val handheldBezelPillTopDp = if (portraitHandheldMode && viewportH > 0) {
+                val deckTopPx = viewportH * PORTRAIT_HANDHELD_TOP_FRACTION
+                val videoBottomPx = transformController.currentVideoRect()?.let { it.top + it.height } ?: deckTopPx
+                val gapPx = deckTopPx - videoBottomPx
+                val minGapPx = with(densityLocal) { 60.dp.toPx() }
+                if (gapPx >= minGapPx) {
+                    with(densityLocal) { (videoBottomPx + (gapPx - 48.dp.toPx()) * 0.5f).toDp() }
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
             androidx.compose.animation.AnimatedVisibility(
                 visible = !toolbarExpanded,
                 enter = fadeIn(),
                 exit = fadeOut(),
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(10.dp),
+                modifier = if (handheldBezelPillTopDp != null) {
+                    Modifier
+                        .align(Alignment.TopEnd)
+                        .offset(y = handheldBezelPillTopDp)
+                        .padding(horizontal = 10.dp)
+                } else {
+                    Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(10.dp)
+                },
             ) {
                 Surface(
                     onClick = { toolbarExpanded = true },
@@ -1782,14 +1817,19 @@ fun SessionScreen(
                 }
             }
 
-            // Floating Zoom Reset Pill when zoomed in > 1.0x
+            // Floating Zoom Reset Pill when zoomed in > 1.0x (stays above the gamepad deck in portrait handheld mode)
+            val zoomResetBottomPad = if (portraitHandheldMode && viewportH > 0) {
+                with(densityLocal) { (viewportH * (1f - PORTRAIT_HANDHELD_TOP_FRACTION)).toDp() } + 10.dp
+            } else {
+                12.dp
+            }
             androidx.compose.animation.AnimatedVisibility(
                 visible = transformController.transform.isZoomed,
                 enter = fadeIn(),
                 exit = fadeOut(),
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(12.dp),
+                    .padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = zoomResetBottomPad),
             ) {
                 Surface(
                     onClick = { inputViewRef?.resetZoomKeepingCenter() ?: transformController.reset() },
