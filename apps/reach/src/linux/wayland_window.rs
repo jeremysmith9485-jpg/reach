@@ -723,10 +723,10 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
             }
         }
 
-        // Send debounced live resize after drag stops (250ms).
+        // Send debounced live resize after drag stops (150ms).
         if app.is_live && app.live_resize && app.configured {
             if let Some(at) = app.last_size_change {
-                if at.elapsed() >= Duration::from_millis(250) {
+                if at.elapsed() >= Duration::from_millis(150) {
                     app.last_size_change = None;
                     let phys = app.physical();
                     let req = DisplayRequest {
@@ -2009,6 +2009,23 @@ impl App {
         (((w as u32) & !1).max(640), ((h as u32) & !1).max(480))
     }
 
+    fn send_force_resize(&mut self) {
+        let phys = self.physical();
+        let req = DisplayRequest {
+            width: phys.0,
+            height: phys.1,
+            scale_permille: self.effective_scale_permille(),
+            refresh_mhz: self.effective_refresh_mhz(),
+        };
+        self.last_size_change = None;
+        self.last_resize_sent = Some(req);
+        if let Ok(mut g) = self.latest_display_req.lock() {
+            *g = Some(req);
+        }
+        self.send_ctrl(ClientMsg::Resize(req));
+        self.send_ctrl(ClientMsg::ForceResize);
+    }
+
     fn send_ctrl(&self, msg: ClientMsg) {
         if let Some(tx) = &self.to_net {
             let _ = tx.send(WaylandToNet::Ctrl(msg));
@@ -2653,7 +2670,7 @@ impl App {
                 self.draw_live(qh);
             }
             QuickMenuAction::ForceResize => {
-                self.send_ctrl(ClientMsg::ForceResize);
+                self.send_force_resize();
                 self.set_quick_menu_open(false, qh);
                 self.show_toast("Display", "Requested window resize sync", [56, 152, 236, 255]);
                 self.draw_live(qh);
@@ -3800,7 +3817,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                             return;
                         }
                         KEY_R => {
-                            app.send_ctrl(ClientMsg::ForceResize);
+                            app.send_force_resize();
                             app.quick_menu_open = false;
                             app.show_toast("Display", "Requested window resize sync", [56, 152, 236, 255]);
                             app.draw_live(qh);
@@ -3890,7 +3907,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                             return;
                         }
                         KEY_R => {
-                            app.send_ctrl(ClientMsg::ForceResize);
+                            app.send_force_resize();
                             app.show_toast("Display", "Requested resize sync", [56, 152, 236, 255]);
                             tracing::info!("Ctrl+Alt+R: requested ForceResize");
                             if app.is_live {

@@ -2292,7 +2292,7 @@ fn capture_encode_loop(
             let due = {
                 let mut g = pending_resize.lock().unwrap();
                 if let Some((req, at)) = *g {
-                    if at.elapsed() >= Duration::from_millis(250) || forced {
+                    if at.elapsed() >= Duration::from_millis(100) || forced {
                         *g = None;
                         Some(req)
                     } else {
@@ -2321,15 +2321,22 @@ fn capture_encode_loop(
                 let mut mode_changed = false;
                 if allow_res_change && (rw, rh) != (cur_w & !1, cur_h & !1) {
                     let req_hz = target_refresh_hz.load(Ordering::Relaxed).clamp(30, 144);
-                    if let Err(e) = vdd::set_mode(rw, rh, req_hz) {
-                        tracing::warn!("live resize to {rw}x{rh} failed: {e:#}");
-                        if format!("{e:#}").contains("SETMODE_ACCESS_DENIED") {
-                            if let Ok(mut g) = shared.lock() {
-                                g.vdd_needs_update = true;
+                    match vdd::set_mode(rw, rh, req_hz) {
+                        Ok(elapsed) => {
+                            tracing::info!(
+                                "live resized VDD to {rw}x{rh}@{req_hz} in {:.0}ms",
+                                elapsed.as_secs_f64() * 1e3
+                            );
+                            mode_changed = true;
+                        }
+                        Err(e) => {
+                            tracing::warn!("live resize to {rw}x{rh} failed: {e:#}");
+                            if format!("{e:#}").contains("SETMODE_ACCESS_DENIED") {
+                                if let Ok(mut g) = shared.lock() {
+                                    g.vdd_needs_update = true;
+                                }
                             }
                         }
-                    } else {
-                        mode_changed = true;
                     }
                 }
                 if req.scale_permille >= 500
@@ -2351,7 +2358,7 @@ fn capture_encode_loop(
                 let due = {
                     let mut g = pending_resize.lock().unwrap();
                     if let Some((req, at)) = *g {
-                        if at.elapsed() >= Duration::from_millis(250) || forced {
+                        if at.elapsed() >= Duration::from_millis(100) || forced {
                             *g = None;
                             Some(req)
                         } else {

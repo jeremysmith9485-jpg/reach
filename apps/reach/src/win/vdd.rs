@@ -324,11 +324,18 @@ pub fn set_mode(w: u32, h: u32, hz: u32) -> Result<Duration> {
         bail!("driver rejected SETMODE {w}x{h}@{hz}: {reply}");
     }
     let wait_start = Instant::now();
+    let mut raw_seen_at: Option<Instant> = None;
     let mut listed = (false, false);
     while wait_start.elapsed() < Duration::from_millis(1200) {
         listed = mode_listed(&vd.entry.device_name, w, h, hz);
         if listed.0 {
             break;
+        }
+        if listed.1 {
+            let since_raw = raw_seen_at.get_or_insert_with(Instant::now);
+            if since_raw.elapsed() >= Duration::from_millis(150) {
+                break;
+            }
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -338,17 +345,120 @@ pub fn set_mode(w: u32, h: u32, hz: u32) -> Result<Duration> {
         listed.0,
         listed.1
     );
-    let name = wide(&vd.entry.device_name);
-    let mut dm = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
-    dm.dmPelsWidth = w;
-    dm.dmPelsHeight = h;
-    dm.dmDisplayFrequency = hz;
-    dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
-    let r = unsafe { ChangeDisplaySettingsExW(PCWSTR(name.as_ptr()), Some(&dm), None, CDS_UPDATEREGISTRY, None) };
-    if r.0 != 0 {
-        bail!("ChangeDisplaySettingsEx({w}x{h}@{hz}) returned {}", r.0);
+    if listed.0 {
+        let name = wide(&vd.entry.device_name);
+        let mut dm = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+        dm.dmPelsWidth = w;
+        dm.dmPelsHeight = h;
+        dm.dmDisplayFrequency = hz;
+        dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+        let r = unsafe { ChangeDisplaySettingsExW(PCWSTR(name.as_ptr()), Some(&dm), None, CDS_UPDATEREGISTRY, None) };
+        if r.0 == 0 {
+            return Ok(t0.elapsed());
+        }
+        tracing::warn!(
+            "ChangeDisplaySettingsEx({w}x{h}@{hz}) returned {}; trying CCD SetDisplayConfig fallback",
+            r.0
+        );
     }
+    set_mode_via_ccd(&vd.entry.device_name, w, h, hz)?;
     Ok(t0.elapsed())
+}
+
+/// Apply an arbitrary desktop resolution on an active virtual display via CCD `SetDisplayConfig`.
+///
+/// Windows `Dxgkrnl` keeps dynamic IddCx modes outside the EDID/initial descriptor list in
+/// `EDS_RAWMODE` only (pruning them from `EnumDisplaySettingsExW(0)`), which causes
+/// `ChangeDisplaySettingsExW` to fail with `DISP_CHANGE_BADMODE (-2)` for sizes such as
+/// `2222x2104@60` or `3440x1440@60`. Passing the desired `sourceMode` with
+/// `SDC_ALLOW_CHANGES` lets Windows map it onto the smallest compatible virtual target mode.
+fn set_mode_via_ccd(device: &str, w: u32, h: u32, hz: u32) -> Result<()> {
+    let active = query_active_topology()?;
+    let mut out_paths = Vec::with_capacity(active.paths.len());
+    let mut out_modes = Vec::with_capacity(active.paths.len() * 2);
+    let mut target_found = false;
+
+    for orig in &active.paths {
+        let mut p = *orig;
+        let src_idx = unsafe { orig.sourceInfo.Anonymous.modeInfoIdx } as usize;
+        let tgt_idx = unsafe { orig.targetInfo.Anonymous.modeInfoIdx } as usize;
+        let mut src_mode = *active
+            .modes
+            .get(src_idx)
+            .context("CCD source mode index out of bounds")?;
+        let mut tgt_mode = *active
+            .modes
+            .get(tgt_idx)
+            .context("CCD target mode index out of bounds")?;
+
+        if source_gdi_name(orig).eq_ignore_ascii_case(device) {
+            target_found = true;
+            unsafe {
+                src_mode.Anonymous.sourceMode.width = w;
+                src_mode.Anonymous.sourceMode.height = h;
+                let sig = &mut tgt_mode.Anonymous.targetMode.targetVideoSignalInfo;
+                sig.activeSize.cx = w;
+                sig.activeSize.cy = h;
+                sig.totalSize.cx = w;
+                sig.totalSize.cy = h;
+                sig.vSyncFreq.Numerator = hz;
+                sig.vSyncFreq.Denominator = 1;
+                sig.hSyncFreq.Numerator = hz * h;
+                sig.hSyncFreq.Denominator = 1;
+                sig.pixelRate = hz as u64 * w as u64 * h as u64;
+                sig.Anonymous.AdditionalSignalInfo = DISPLAYCONFIG_VIDEO_SIGNAL_INFO_0_0 {
+                    _bitfield: (1u32 << 16) | 255u32,
+                };
+                sig.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE;
+            }
+            p.targetInfo.scaling = DISPLAYCONFIG_SCALING_IDENTITY;
+            p.targetInfo.rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
+            p.targetInfo.refreshRate.Numerator = hz;
+            p.targetInfo.refreshRate.Denominator = 1;
+            p.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE;
+        }
+
+        let new_src_idx = out_modes.len();
+        out_modes.push(src_mode);
+        let new_tgt_idx = out_modes.len();
+        out_modes.push(tgt_mode);
+        // Clear DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE (0x8) so modeInfoIdx is a plain index.
+        p.flags = 0x0000_0001;
+        p.sourceInfo.Anonymous.modeInfoIdx = new_src_idx as u32;
+        p.targetInfo.Anonymous.modeInfoIdx = new_tgt_idx as u32;
+        out_paths.push(p);
+    }
+
+    if !target_found {
+        bail!("virtual display path '{device}' not found in active CCD topology");
+    }
+
+    let r = unsafe {
+        // Deliberately omit SDC_SAVE_TO_DATABASE so temporary stream resolutions are never persisted.
+        SetDisplayConfig(
+            Some(&out_paths),
+            Some(&out_modes),
+            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+        )
+    };
+    if r != 0 {
+        bail!("SetDisplayConfig({w}x{h}@{hz}) failed with Win32 error {r}");
+    }
+
+    // Verify Windows actually applied the requested source resolution instead of clamping it.
+    let actual = current_mode(device);
+    match actual {
+        Some((aw, ah, ahz, _, _)) if aw == w && ah == h => {
+            tracing::info!("VDD mode {w}x{h}@{hz} applied via CCD SetDisplayConfig (active={aw}x{ah}@{ahz})");
+            Ok(())
+        }
+        Some((aw, ah, ahz, _, _)) => {
+            bail!("CCD SetDisplayConfig({w}x{h}@{hz}) applied {aw}x{ah}@{ahz} instead of {w}x{h}");
+        }
+        None => {
+            bail!("CCD SetDisplayConfig({w}x{h}@{hz}) succeeded but {device} has no current mode");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1123,5 +1233,35 @@ mod tests {
         assert!(script_has_driver_payload(&script));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[ignore = "mutates live Windows display topology via ReachVDD"]
+    fn live_set_mode_switches_pruned_and_normal_resolutions() {
+        let saved = query_active_topology().expect("query active topology");
+        struct Restore(Topology);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = restore_topology_resilient(&self.0);
+            }
+        }
+        let _restore = Restore(saved);
+
+        let vd = ensure_virtual_display_active().expect("activate Reach Virtual Display");
+        for &(w, h, hz) in &[
+            (2222, 2104, 60),
+            (3440, 1440, 60),
+            (1588, 696, 60),
+            (1920, 1080, 60),
+        ] {
+            let dt = set_mode(w, h, hz).unwrap_or_else(|e| panic!("set_mode({w}x{h}@{hz}): {e:#}"));
+            let actual = current_mode(&vd.entry.device_name).expect("current mode after set_mode");
+            assert_eq!(
+                (actual.0, actual.1, actual.2),
+                (w, h, hz),
+                "unexpected active mode after set_mode({w}x{h}@{hz})"
+            );
+            println!("OK {w}x{h}@{hz} in {:.0}ms -> active={}x{}@{}", dt.as_secs_f64() * 1e3, actual.0, actual.1, actual.2);
+        }
     }
 }
