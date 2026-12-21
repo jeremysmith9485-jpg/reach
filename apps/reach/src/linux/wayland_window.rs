@@ -55,7 +55,7 @@ use smithay_client_toolkit::seat::relative_pointer::{
 };
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shell::xdg::window::{
-    Window, WindowConfigure, WindowDecorations, WindowHandler, WindowState,
+    Window, WindowConfigure, WindowDecorations, WindowHandler,
 };
 use smithay_client_toolkit::shell::xdg::XdgShell;
 use smithay_client_toolkit::shell::WaylandSurface;
@@ -3378,7 +3378,7 @@ impl WindowHandler for App {
         let w = c.new_size.0.map(|v| v.get()).unwrap_or(self.logical.0);
         let h = c.new_size.1.map(|v| v.get()).unwrap_or(self.logical.1);
         let was_resizing = self.window_resizing;
-        self.window_resizing = c.state.contains(WindowState::RESIZING);
+        self.window_resizing = c.is_resizing();
         let changed = (w, h) != self.logical || !self.configured;
         self.logical = (w, h);
         self.configured = true;
