@@ -27,7 +27,8 @@ use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 
 use crate::identity;
 use crate::state::{ActivePairingUi, HostSettings, SharedHandle};
-use crate::win::amf::{AmfEncoder, EncoderConfig, Runtime};
+use crate::win::amf::EncoderConfig;
+use crate::win::encoder::{WinEncoderRuntime, WinVideoEncoder};
 use crate::win::capture::{
     focus_host_window, list_capturable_windows, monitor_rect_for_device, resize_host_window,
     window_capture_rect, Capturer,
@@ -2080,7 +2081,7 @@ fn capture_encode_loop(
     if settings.gpu_priority {
         gpu_priority::raise(cap.device());
     }
-    let rt = Runtime::load()?;
+    let rt = WinEncoderRuntime::new();
     let mut last_cap_bps = client_max_bps.load(Ordering::Relaxed).max(3_000_000);
     let mut abr = AbrController::new(AbrConfig {
         min_bps: 4_000_000.min(last_cap_bps),
@@ -2091,7 +2092,7 @@ fn capture_encode_loop(
     let mut last_abr_tick = Instant::now();
 
     let (mut cur_w, mut cur_h) = cap.size();
-    let mut enc = AmfEncoder::new_with_input_format(
+    let mut enc = WinVideoEncoder::open(
         &rt,
         cap.device(),
         &EncoderConfig {
@@ -2114,7 +2115,7 @@ fn capture_encode_loop(
         height: cur_h & !1,
         refresh_mhz: cur_hz * 1000,
     });
-    emit_stream_color_info(&msg_tx, &active_device, stream_gen, enc.is_10bit);
+    emit_stream_color_info(&msg_tx, &active_device, stream_gen, enc.is_10bit());
     let _ = msg_tx.send(build_capture_sources_msg(&active_target));
 
     let mut frame_id = 0u32;
@@ -2208,7 +2209,7 @@ fn capture_encode_loop(
                         gen_frames = 0;
                         last_encoded_at = None;
                         pending_bp_kf = false;
-                        enc = AmfEncoder::new_with_input_format(
+                        enc = WinVideoEncoder::open(
                             &rt,
                             cap.device(),
                             &EncoderConfig {
@@ -2230,7 +2231,7 @@ fn capture_encode_loop(
                             height: cur_h & !1,
                             refresh_mhz: cur_hz * 1000,
                         });
-                        emit_stream_color_info(&msg_tx, &active_device, stream_gen, enc.is_10bit);
+                        emit_stream_color_info(&msg_tx, &active_device, stream_gen, enc.is_10bit());
                         let _ = msg_tx.send(build_capture_sources_msg(&active_target));
                     }
                     Err(e) => {
@@ -2388,7 +2389,7 @@ fn capture_encode_loop(
             gen_frames = 0;
             last_encoded_at = None;
             pending_bp_kf = false;
-            enc = AmfEncoder::new_with_input_format(
+            enc = WinVideoEncoder::open(
                 &rt,
                 cap.device(),
                 &EncoderConfig {
@@ -2410,7 +2411,7 @@ fn capture_encode_loop(
                 height: cur_h & !1,
                 refresh_mhz: cur_hz * 1000,
             });
-            emit_stream_color_info(&msg_tx, &active_device, stream_gen, enc.is_10bit);
+            emit_stream_color_info(&msg_tx, &active_device, stream_gen, enc.is_10bit());
         }
 
         // Poll cursor shape & mode even when desktop is static.
@@ -2492,7 +2493,7 @@ fn capture_encode_loop(
                     gen_frames = 0;
                     last_encoded_at = None;
                     pending_bp_kf = false;
-                    enc = AmfEncoder::new_with_input_format(
+                    enc = WinVideoEncoder::open(
                         &rt,
                         cap.device(),
                         &EncoderConfig {
@@ -2514,7 +2515,7 @@ fn capture_encode_loop(
                         height: cur_h & !1,
                         refresh_mhz: cur_hz * 1000,
                     });
-                    emit_stream_color_info(&msg_tx, &active_device, stream_gen, enc.is_10bit);
+                    emit_stream_color_info(&msg_tx, &active_device, stream_gen, enc.is_10bit());
                     let _ = msg_tx.send(build_capture_sources_msg(&active_target));
                     continue;
                 }
@@ -2525,7 +2526,7 @@ fn capture_encode_loop(
         let fw = frame.width & !1;
         let fh = frame.height & !1;
         if ((fw, fh) != (cur_w & !1, cur_h & !1) && fw >= 64 && fh >= 64)
-            || frame.dxgi_format != enc.capture_format
+            || frame.dxgi_format != enc.capture_format()
         {
             cur_w = fw;
             cur_h = fh;
@@ -2533,7 +2534,7 @@ fn capture_encode_loop(
             gen_frames = 0;
             last_encoded_at = None;
             pending_bp_kf = false;
-            enc = AmfEncoder::new_with_input_format(
+            enc = WinVideoEncoder::open(
                 &rt,
                 cap.device(),
                 &EncoderConfig {
@@ -2555,7 +2556,7 @@ fn capture_encode_loop(
                 height: cur_h,
                 refresh_mhz: cur_hz * 1000,
             });
-            emit_stream_color_info(&msg_tx, &active_device, stream_gen, enc.is_10bit);
+            emit_stream_color_info(&msg_tx, &active_device, stream_gen, enc.is_10bit());
             last_rect = target_rect_for(&active_target, &active_device);
             *active_input_rect.lock().unwrap() = last_rect;
         }
@@ -2599,6 +2600,9 @@ fn capture_encode_loop(
         // Force IDR on frame 0, frame 4, or when recovering from backpressure with headroom.
         let req_kf = force_keyframe.swap(false, Ordering::Relaxed) || gen_frames == 4 || promote_bp_kf;
         let is_kf = enc.encode_texture(&frame.texture, req_kf, &mut bits)?;
+        if bits.is_empty() {
+            continue;
+        }
         let _ = h_enc.record(t_enc0.elapsed().as_micros().max(1) as u64);
 
         let parity_permille = if settings.adaptive_bitrate {
@@ -2636,7 +2640,7 @@ fn capture_encode_loop(
             min_parity: 1,
         })?;
         let mut flag_bits = if is_kf { VideoFlags::KEYFRAME } else { 0 };
-        if enc.is_10bit {
+        if enc.is_10bit() {
             flag_bits |= VideoFlags::HDR_10BIT;
         }
         let meta = FrameMeta {
@@ -2679,15 +2683,10 @@ fn capture_encode_loop(
                 .as_ref()
                 .map(|s| format!(" | sim-drop {}/{}", s.dropped_loss, s.dropped_cap))
                 .unwrap_or_default();
-            let fmt_tag = if enc.is_10bit {
-                "P010-HDR"
-            } else if enc.bgra_direct {
-                "BGRA"
-            } else {
-                "NV12"
-            };
+            let fmt_tag = enc.format_tag();
+            let enc_backend = enc.backend_short_label();
             let line = format!(
-                "[{path_badge}] {codec:?} {cur_w}x{cur_h}@{cur_hz}Hz ({fmt_tag}) | {sent_frames} fps {mbps:.1} Mbps (target {:.1}M fec {:.0}%) | enc p50 {p50:.2}ms p99 {p99:.2}ms | bp-drops {dropped_bp}{sim_tag}",
+                "[{path_badge}] {codec:?}/{enc_backend} {cur_w}x{cur_h}@{cur_hz}Hz ({fmt_tag}) | {sent_frames} fps {mbps:.1} Mbps (target {:.1}M fec {:.0}%) | enc p50 {p50:.2}ms p99 {p99:.2}ms | bp-drops {dropped_bp}{sim_tag}",
                 abr.current_bps() as f64 / 1e6,
                 parity_permille as f64 / 10.0,
                 path_badge = path.label,

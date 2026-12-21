@@ -6,8 +6,9 @@ use hdrhistogram::Histogram;
 use reach_proto::control::Codec;
 
 use crate::state::{CaptureBackend, SharedHandle};
-use crate::win::amf::{AmfEncoder, EncoderConfig, Runtime};
+use crate::win::amf::EncoderConfig;
 use crate::win::capture::Capturer;
+use crate::win::encoder::{probe_windows_encoders, WinEncoderRuntime, WinVideoEncoder};
 use crate::win::gpu_priority;
 use crate::win::vdd::{self, SoloGuard};
 
@@ -16,7 +17,8 @@ pub fn refresh_system_sections(shared: &SharedHandle) {
     let monitors = vdd::list_monitors();
     let vdd_present = vdd::is_vdd_device_present();
     let pipe_ok = vdd::pipe_command("PING").map(|r| r.contains("PONG")).unwrap_or(false);
-    let amf_ok = Runtime::load().is_ok();
+    let enc_probe = probe_windows_encoders(false);
+    let amf_ok = enc_probe.amf_ok;
     let (svc_running, svc_status) = crate::win::service::query_service_status();
     let svc_ticket = if svc_running {
         crate::win::service::read_service_ticket()
@@ -68,6 +70,7 @@ pub fn refresh_system_sections(shared: &SharedHandle) {
     reach_log::set_section("Windows Virtual Gamepad (ViGEmBus)", &vigem_probe.summary);
     let d3d_probe = crate::win::d3d11_presenter::probe_d3d11_presenter();
     reach_log::set_section("Windows D3D11 Flip-Model & D3D11VA", &d3d_probe.summary);
+    reach_log::set_section("Windows Hardware Encoder Probe", &enc_probe.full_report);
     reach_log::set_section(
         "Windows Background Service",
         format!("ReachHost Service: {svc_status} (ticket_present={})", svc_ticket.is_some()),
@@ -115,6 +118,7 @@ pub fn refresh_system_sections(shared: &SharedHandle) {
         g.vdd_installed = vdd_present;
         g.vdd_pipe_ok = pipe_ok;
         g.d3d11_presenter_status = d3d_probe.summary;
+        g.win_encoder_status = enc_probe.summary_line;
         g.vigem_available = vigem_probe.available;
         g.vigem_status = vigem_probe.summary;
         g.virtual_mic_available = vmic_probe.available;
@@ -873,9 +877,9 @@ fn run_bench_phase(
     } else {
         "default".into()
     };
-    let rt = Runtime::load()?;
+    let rt = WinEncoderRuntime::new();
     let (mut cur_w, mut cur_h) = cap.size();
-    let mut enc = AmfEncoder::new(
+    let mut enc = WinVideoEncoder::open(
         &rt,
         cap.device(),
         &EncoderConfig {
@@ -887,6 +891,7 @@ fn run_bench_phase(
             hdr_p010: false,
         },
         true,
+        cap.dxgi_format(),
     )?;
 
     let mut h_enc = Histogram::<u64>::new_with_bounds(1, 10_000_000, 3)?;
@@ -902,23 +907,28 @@ fn run_bench_phase(
         if (fw, fh) != (cur_w & !1, cur_h & !1) && fw >= 64 && fh >= 64 {
             cur_w = fw;
             cur_h = fh;
-            enc = AmfEncoder::new(
+            enc = WinVideoEncoder::open(
                 &rt,
                 cap.device(),
                 &EncoderConfig { codec, width: cur_w, height: cur_h, fps: 60, bitrate: 30_000_000, hdr_p010: false },
                 true,
+                frame.dxgi_format,
             )?;
         }
         let t0 = Instant::now();
         enc.encode_texture(&frame.texture, frames == 0, &mut bits)?;
+        if bits.is_empty() {
+            continue;
+        }
         let _ = h_enc.record(t0.elapsed().as_micros().max(1) as u64);
         frames += 1;
     }
     let elapsed = start.elapsed().as_secs_f64();
     Ok(format!(
-        "{} {codec:?} {cur_w}x{cur_h} ({}) prio=[{prio_msg}] | {frames} frames ({:.1} fps) | enc p50 {:.2}ms p95 {:.2}ms p99 {:.2}ms max {:.2}ms",
+        "{} {codec:?}/{} {cur_w}x{cur_h} ({}) prio=[{prio_msg}] | {frames} frames ({:.1} fps) | enc p50 {:.2}ms p95 {:.2}ms p99 {:.2}ms max {:.2}ms",
         backend.label(),
-        if enc.bgra_direct { "BGRA" } else { "NV12" },
+        enc.backend_short_label(),
+        enc.format_tag(),
         frames as f64 / elapsed.max(0.1),
         h_enc.value_at_quantile(0.5) as f64 / 1e3,
         h_enc.value_at_quantile(0.95) as f64 / 1e3,
@@ -2279,8 +2289,8 @@ pub(crate) fn run_d3d11_presenter_diag() -> Result<String> {
     use windows::core::w;
     use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11_BIND_SHADER_RESOURCE, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC,
-        D3D11_USAGE_DEFAULT,
+        D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_SUBRESOURCE_DATA,
+        D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
     };
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -2356,7 +2366,7 @@ pub(crate) fn run_d3d11_presenter_diag() -> Result<String> {
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
@@ -2380,10 +2390,12 @@ pub(crate) fn run_d3d11_presenter_diag() -> Result<String> {
         let mut bits = Vec::new();
         let mut decoded_count = 0u32;
 
-        let mut enc_dec = Runtime::load().ok().and_then(|rt| {
+        let enc_rt = WinEncoderRuntime::new();
+        let mut enc_dec = {
+            let mut found = None;
             for codec in [Codec::Hevc, Codec::H264] {
-                if let Ok(enc) = AmfEncoder::new(
-                    &rt,
+                if let Ok(enc) = WinVideoEncoder::open(
+                    &enc_rt,
                     &dev,
                     &EncoderConfig {
                         codec,
@@ -2394,14 +2406,16 @@ pub(crate) fn run_d3d11_presenter_diag() -> Result<String> {
                         hdr_p010: false,
                     },
                     true,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
                 ) {
                     if let Ok(dec) = create_decoder_with_d3d11(codec, w, h, Some(dev.clone())) {
-                        return Some((codec, enc, dec));
+                        found = Some((codec, enc, dec));
+                        break;
                     }
                 }
             }
-            None
-        });
+            found
+        };
 
         let ov = render_stats_overlay(&StatsOverlayData {
             path_label: "DIRECT".into(),
@@ -2455,6 +2469,9 @@ pub(crate) fn run_d3d11_presenter_diag() -> Result<String> {
                 dec_name = dec.name().to_string();
                 codec_label = format!("{c:?}");
                 enc.encode_texture(&src_tex, i == 0, &mut bits)?;
+                if bits.is_empty() {
+                    continue;
+                }
                 let td0 = Instant::now();
                 if let Some(rf) = dec.decode_raw(&bits, (i as u64) * 16_667)? {
                     let _ = dec_hist.record(td0.elapsed().as_micros().max(1) as u64);

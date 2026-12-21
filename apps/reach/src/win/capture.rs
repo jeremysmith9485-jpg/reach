@@ -49,6 +49,28 @@ pub struct CapturedFrame {
     pub pointer_visible: Option<bool>,
 }
 
+#[allow(dead_code)]
+pub struct GpuAdapterInfo {
+    pub name: String,
+    pub vendor_id: u32,
+    pub luid_u64: u64,
+}
+
+pub fn query_adapter_info(device: &ID3D11Device) -> Result<GpuAdapterInfo> {
+    unsafe {
+        let dxgi_dev: IDXGIDevice = device.cast().context("cast IDXGIDevice")?;
+        let adapter: IDXGIAdapter = dxgi_dev.GetAdapter().context("IDXGIDevice::GetAdapter")?;
+        let desc = adapter.GetDesc().context("IDXGIAdapter::GetDesc")?;
+        let luid_u64 =
+            (desc.AdapterLuid.LowPart as u64) | ((desc.AdapterLuid.HighPart as u32 as u64) << 32);
+        Ok(GpuAdapterInfo {
+            name: from_wide(&desc.Description),
+            vendor_id: desc.VendorId,
+            luid_u64,
+        })
+    }
+}
+
 pub fn create_primary_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext, String)> {
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().context("CreateDXGIFactory1")?;

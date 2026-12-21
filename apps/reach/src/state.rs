@@ -325,6 +325,8 @@ pub struct SharedState {
     pub vdd_needs_update: bool,
     pub is_elevated: bool,
     pub d3d11_presenter_status: String,
+    #[allow(dead_code)]
+    pub win_encoder_status: String,
 
     pub vigem_available: bool,
     pub vigem_status: String,

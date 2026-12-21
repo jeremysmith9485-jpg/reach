@@ -3756,6 +3756,11 @@ impl ReachApp {
                         if snap.vdd_pipe_ok { "Ready" } else { "Not Responding" },
                         if snap.is_elevated { "Yes" } else { "No (normal user)" }
                     ));
+                    ui.label(if snap.win_encoder_status.is_empty() {
+                        "Hardware Encoder: Checking..."
+                    } else {
+                        snap.win_encoder_status.as_str()
+                    });
                     ui.label(if snap.d3d11_presenter_status.is_empty() {
                         "D3D11 Flip-Model & D3D11VA: Checking..."
                     } else {
