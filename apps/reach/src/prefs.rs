@@ -4,6 +4,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::theme::ThemeMode;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct UiPrefs {
@@ -11,6 +15,12 @@ pub struct UiPrefs {
     pub ui_scale: f32,
     pub custom_inbox_dir: Option<String>,
     pub default_show_hud: bool,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
+    #[serde(default)]
+    pub start_on_login: bool,
+    #[serde(default)]
+    pub auto_host_on_launch: bool,
 }
 
 impl Default for UiPrefs {
@@ -20,6 +30,9 @@ impl Default for UiPrefs {
             ui_scale: 1.0,
             custom_inbox_dir: None,
             default_show_hud: false,
+            minimize_to_tray: true,
+            start_on_login: false,
+            auto_host_on_launch: false,
         }
     }
 }
@@ -84,11 +97,17 @@ mod tests {
         assert_eq!(def.ui_scale, 1.0);
         assert!(!def.default_show_hud);
         assert!(def.custom_inbox_dir.is_none());
+        assert!(def.minimize_to_tray);
+        assert!(!def.start_on_login);
+        assert!(!def.auto_host_on_launch);
 
         let mut custom = def;
         custom.set_theme_mode_enum(ThemeMode::HighContrast);
         custom.ui_scale = 1.15;
         custom.default_show_hud = true;
+        custom.minimize_to_tray = false;
+        custom.start_on_login = true;
+        custom.auto_host_on_launch = true;
         custom.custom_inbox_dir = Some(dir.join("CustomInbox").to_string_lossy().into_owned());
         custom.save(&path);
 
@@ -99,6 +118,14 @@ mod tests {
             loaded.effective_inbox_dir(),
             dir.join("CustomInbox")
         );
+
+        std::fs::write(&path, r#"{"theme_mode":"light","ui_scale":1.2}"#).unwrap();
+        let legacy = UiPrefs::load(&path);
+        assert_eq!(legacy.theme_mode_enum(), ThemeMode::Light);
+        assert_eq!(legacy.ui_scale, 1.2);
+        assert!(legacy.minimize_to_tray);
+        assert!(!legacy.start_on_login);
+        assert!(!legacy.auto_host_on_launch);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

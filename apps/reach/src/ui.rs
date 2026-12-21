@@ -38,7 +38,15 @@ pub struct ReachApp {
     theme_mode: ThemeMode,
     ui_scale: f32,
     default_show_hud: bool,
+    minimize_to_tray: bool,
+    start_on_login: bool,
+    auto_host_on_launch: bool,
     theme_dirty: bool,
+    tray: Option<crate::tray::TrayHandle>,
+    last_tray_status: Option<crate::tray::TrayStatus>,
+    quitting: bool,
+    auto_host_pending: bool,
+    hide_to_tray_on_first_frame: bool,
     #[cfg(windows)]
     host_ctrl: Option<crate::win::host::HostController>,
     #[cfg(windows)]
@@ -58,20 +66,62 @@ pub struct ReachApp {
 }
 
 impl ReachApp {
-    pub fn new(shared: SharedHandle) -> Self {
+    pub fn new(
+        shared: SharedHandle,
+        ctx: &egui::Context,
+        start_minimized: bool,
+        cli_auto_host: bool,
+    ) -> Self {
         #[cfg(windows)]
         let default_tab = Tab::Host;
         #[cfg(not(windows))]
         let default_tab = Tab::Connect;
-        let (initial_relay, theme_mode, ui_scale, default_show_hud) = {
-            let g = shared.lock().unwrap();
+        let actual_autostart = crate::autostart::is_enabled();
+        let (
+            initial_relay,
+            theme_mode,
+            ui_scale,
+            default_show_hud,
+            minimize_to_tray,
+            auto_host_on_launch,
+            initial_status,
+        ) = {
+            let mut g = shared.lock().unwrap();
+            if g.ui_prefs.start_on_login != actual_autostart {
+                g.ui_prefs.start_on_login = actual_autostart;
+                g.ui_prefs.save(&crate::identity::ui_prefs_path());
+            }
+            let st = crate::tray::TrayStatus {
+                hosting: g.hosting,
+                service_running: g.service_running,
+                peer_connected: g.host_peer.is_some() || g.streaming_client,
+                status_label: g.status_badge.clone(),
+            };
             (
                 g.custom_relay_url.clone(),
                 g.ui_prefs.theme_mode_enum(),
                 g.ui_prefs.ui_scale,
                 g.ui_prefs.default_show_hud,
+                g.ui_prefs.minimize_to_tray,
+                g.ui_prefs.auto_host_on_launch,
+                st,
             )
         };
+
+        let tray = crate::tray::TrayHandle::spawn(ctx.clone(), initial_status.clone());
+        let hide_to_tray_on_first_frame = if start_minimized {
+            if tray.is_some() {
+                true
+            } else {
+                tracing::warn!(
+                    "--minimized requested, but system tray is unavailable; keeping main window visible"
+                );
+                false
+            }
+        } else {
+            false
+        };
+        let last_tray_status = tray.as_ref().map(|_| initial_status);
 
         Self {
             shared,
@@ -88,7 +138,15 @@ impl ReachApp {
             theme_mode,
             ui_scale,
             default_show_hud,
+            minimize_to_tray,
+            start_on_login: actual_autostart,
+            auto_host_on_launch,
             theme_dirty: true,
+            tray,
+            last_tray_status,
+            quitting: false,
+            auto_host_pending: cli_auto_host || auto_host_on_launch,
+            hide_to_tray_on_first_frame,
             #[cfg(windows)]
             host_ctrl: None,
             #[cfg(windows)]
@@ -123,18 +181,20 @@ impl ReachApp {
                 Err(e) => tracing::warn!("could not auto-enable virtual display: {e:#}"),
             }
         }
-        let ticket_opt = {
-            let mut g = self.shared.lock().unwrap();
-            // Never turn off physical screens when launching single-PC loopback test!
-            g.host_settings.solo_virtual_display = false;
+        let (ticket_opt, loopback_settings) = {
+            let g = self.shared.lock().unwrap();
+            // Never permanently overwrite saved host settings when launching single-PC loopback test!
+            let mut s = g.host_settings.clone();
+            s.solo_virtual_display = false;
             if let Some(virt) = g.monitors.iter().find(|m| m.is_virtual) {
-                g.host_settings.target_device = virt.device_name.clone();
+                s.target_device = virt.device_name.clone();
             }
-            if g.service_running {
+            let ticket = if g.service_running {
                 g.service_ticket.clone().or_else(|| g.host_ticket.clone())
             } else {
                 g.host_ticket.clone()
-            }
+            };
+            (ticket, s)
         };
 
         if let Some(code) = ticket_opt {
@@ -147,10 +207,9 @@ impl ReachApp {
             );
         } else {
             if !self.shared.lock().unwrap().hosting {
-                let settings = self.shared.lock().unwrap().host_settings.clone();
                 self.host_ctrl = Some(crate::win::host::HostController::start(
                     self.shared.clone(),
-                    settings,
+                    loopback_settings,
                     ctx.clone(),
                 ));
             }
@@ -319,7 +378,83 @@ impl ReachApp {
             g.ui_prefs.set_theme_mode_enum(self.theme_mode);
             g.ui_prefs.ui_scale = self.ui_scale;
             g.ui_prefs.default_show_hud = self.default_show_hud;
+            g.ui_prefs.minimize_to_tray = self.minimize_to_tray;
+            g.ui_prefs.start_on_login = self.start_on_login;
+            g.ui_prefs.auto_host_on_launch = self.auto_host_on_launch;
             g.ui_prefs.save(&crate::identity::ui_prefs_path());
+        }
+    }
+
+    fn start_hosting(&mut self, ctx: &egui::Context) {
+        #[cfg(windows)]
+        {
+            let (already_hosting, service_running, settings) = {
+                let g = self.shared.lock().unwrap();
+                (g.hosting, g.service_running, g.host_settings.clone())
+            };
+            if !already_hosting && !service_running {
+                self.host_ctrl = Some(crate::win::host::HostController::start(
+                    self.shared.clone(),
+                    settings,
+                    ctx.clone(),
+                ));
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let (already_hosting, settings) = {
+                let g = self.shared.lock().unwrap();
+                (g.hosting, g.host_settings.clone())
+            };
+            if !already_hosting {
+                self.linux_host_ctrl = Some(crate::linux::host::LinuxHostController::start(
+                    self.shared.clone(),
+                    settings,
+                    Some(ctx.clone()),
+                ));
+            }
+        }
+        #[cfg(all(not(windows), not(target_os = "linux")))]
+        let _ = ctx;
+    }
+
+    fn stop_hosting(&mut self) {
+        #[cfg(windows)]
+        {
+            self.open_loopback_when_ready = false;
+            if let Some(mut v) = self.viewer_ctrl.take() {
+                v.stop();
+            }
+            if let Some(mut c) = self.host_ctrl.take() {
+                c.stop();
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(mut ctrl) = self.linux_host_ctrl.take() {
+                ctrl.stop();
+            }
+        }
+    }
+
+    fn request_quit(&mut self, ctx: &egui::Context) {
+        self.quitting = true;
+        self.stop_hosting();
+        self.tray = None;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn sync_tray_status(&mut self, snap: &crate::state::SharedState) {
+        let Some(tray) = &self.tray else { return };
+        let next = crate::tray::TrayStatus {
+            hosting: snap.hosting,
+            service_running: snap.service_running,
+            peer_connected: snap.host_peer.is_some() || snap.streaming_client,
+            status_label: snap.status_badge.clone(),
+        };
+        if self.last_tray_status.as_ref() != Some(&next) {
+            tray.update_status(next.clone());
+            self.last_tray_status = Some(next);
         }
     }
 
@@ -373,7 +508,53 @@ impl eframe::App for ReachApp {
             }
         }
 
+        if self.hide_to_tray_on_first_frame {
+            self.hide_to_tray_on_first_frame = false;
+            if self.tray.is_some() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
+        }
+
+        while let Some(cmd) = self.tray.as_ref().and_then(|t| t.poll_command()) {
+            match cmd {
+                crate::tray::TrayCommand::ShowWindow => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                crate::tray::TrayCommand::ToggleHosting => {
+                    let is_hosting = self.shared.lock().map(|g| g.hosting).unwrap_or(false);
+                    if is_hosting {
+                        self.stop_hosting();
+                    } else {
+                        self.start_hosting(&ctx);
+                    }
+                }
+                crate::tray::TrayCommand::Quit => {
+                    self.request_quit(&ctx);
+                    return;
+                }
+            }
+        }
+
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if !self.quitting && self.minimize_to_tray && self.tray.is_some() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            } else {
+                self.quitting = true;
+                self.stop_hosting();
+                self.tray = None;
+            }
+        }
+
+        if self.auto_host_pending {
+            self.auto_host_pending = false;
+            self.start_hosting(&ctx);
+        }
+
         let snap = self.shared.lock().unwrap().clone();
+        self.sync_tray_status(&snap);
 
         // Handle OS drag-and-drop onto the Reach window.
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -533,6 +714,24 @@ impl eframe::App for ReachApp {
                 });
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .small_button("Quit Reach")
+                            .on_hover_text("Stop hosting and exit Reach completely")
+                            .clicked()
+                        {
+                            self.request_quit(&ctx);
+                        }
+                        if self.tray.is_some()
+                            && ui
+                                .small_button("Hide")
+                                .on_hover_text("Hide window to the system tray")
+                                .clicked()
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                        }
+                    });
+                    ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new("Alt+1..4 tabs · Ctrl+± zoom")
                             .size(11.0)
@@ -938,8 +1137,9 @@ impl ReachApp {
                     }
 
                     ui.separator();
-                    ui.collapsing("Stream Settings (takes effect next Start)", |ui| {
+                    ui.collapsing("Stream Settings (saved automatically; applies next Start)", |ui| {
                         let mut g = self.shared.lock().unwrap();
+                        let before = g.host_settings.clone();
                         let s = &mut g.host_settings;
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Target Output:");
@@ -1015,6 +1215,9 @@ impl ReachApp {
                             ui.checkbox(&mut s.live_resize_virtual, "Live Client-Driven Resize");
                             ui.checkbox(&mut s.freeze_on_fullscreen, "Freeze Resize in Fullscreen");
                         });
+                        if g.host_settings != before {
+                            g.host_settings.save(&crate::identity::host_settings_path(false));
+                        }
                     });
 
                     if !snap.trusted_peers.is_empty() {
@@ -1564,9 +1767,10 @@ impl ReachApp {
                 ui,
                 p,
                 "Stream Settings",
-                Some("Encoder, capture display, adaptive FEC, virtual display & audio configuration"),
+                Some("Saved automatically across restarts — encoder, display, adaptive FEC & audio"),
                 |ui| {
                     let mut g = self.shared.lock().unwrap();
+                    let before = g.host_settings.clone();
                     let monitors = g.monitors.clone();
                     let s = &mut g.host_settings;
 
@@ -1748,6 +1952,9 @@ impl ReachApp {
                         snap.virtual_mic_status.as_str()
                     };
                     ui.colored_label(mcol, format!("Virtual Mic Sink: {mtxt}"));
+                    if g.host_settings != before {
+                        g.host_settings.save(&crate::identity::host_settings_path(false));
+                    }
                 },
             );
 
@@ -2540,6 +2747,86 @@ impl ReachApp {
                         self.ui_scale = 1.0;
                         self.theme_dirty = true;
                         self.save_ui_prefs();
+                    }
+                });
+            },
+        );
+
+        theme::section_card(
+            ui,
+            p,
+            "System Tray & Startup",
+            Some("Keep Reach ready in the background across restarts and logins"),
+            |ui| {
+                let tray_available = self.tray.is_some();
+                if ui
+                    .checkbox(
+                        &mut self.minimize_to_tray,
+                        "Minimize to system tray when closing window",
+                    )
+                    .changed()
+                {
+                    self.save_ui_prefs();
+                }
+                if ui
+                    .checkbox(
+                        &mut self.start_on_login,
+                        "Start minimized to tray & auto-host on login",
+                    )
+                    .changed()
+                {
+                    let target = self.start_on_login;
+                    match crate::autostart::set_enabled(target) {
+                        Ok(()) => {
+                            self.save_ui_prefs();
+                            self.clipboard_note = Some(if target {
+                                "Enabled login autostart (minimized + auto-host).".into()
+                            } else {
+                                "Disabled login autostart.".into()
+                            });
+                        }
+                        Err(e) => {
+                            self.start_on_login = !target;
+                            self.clipboard_note =
+                                Some(format!("Could not update login autostart: {e:#}"));
+                        }
+                    }
+                }
+                if ui
+                    .checkbox(
+                        &mut self.auto_host_on_launch,
+                        "Automatically start hosting whenever Reach opens",
+                    )
+                    .changed()
+                {
+                    self.save_ui_prefs();
+                }
+                ui.add_space(4.0);
+                if tray_available {
+                    ui.colored_label(p.success_fg, "● System Tray: Active");
+                } else {
+                    ui.colored_label(
+                        p.warning_fg,
+                        "● System Tray: Unavailable on this desktop (closing window will quit)",
+                    );
+                }
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(tray_available, egui::Button::new("Hide to Tray"))
+                        .clicked()
+                    {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    }
+                    if ui
+                        .add(theme::filled_button(
+                            "Quit Reach",
+                            p.danger_fill,
+                            p.danger_on_fill,
+                        ))
+                        .clicked()
+                    {
+                        self.request_quit(ctx);
                     }
                 });
             },

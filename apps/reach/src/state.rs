@@ -1,10 +1,12 @@
 #![allow(dead_code)]
 
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use reach_proto::control::Codec;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CaptureBackend {
     Wgc,
     Dda,
@@ -19,7 +21,7 @@ impl CaptureBackend {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CodecChoice {
     Auto,
     Av1,
@@ -70,8 +72,9 @@ impl MonitorEntry {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NetSimPreset {
+    #[default]
     Off,
     Loss2Pct,
     StarlinkJitter,
@@ -119,7 +122,8 @@ pub struct AudioRenderDeviceEntry {
     pub is_virtual_cable: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HostSettings {
     pub target_device: String,
     pub capture_backend: CaptureBackend,
@@ -128,6 +132,7 @@ pub struct HostSettings {
     pub target_fps: u32,
     pub hdr_p010: bool,
     pub adaptive_bitrate: bool,
+    #[serde(skip)]
     pub net_sim: NetSimPreset,
     pub gpu_priority: bool,
     pub solo_virtual_display: bool,
@@ -138,6 +143,48 @@ pub struct HostSettings {
     pub enable_gamepads: bool,
     pub allow_client_mic: bool,
     pub virtual_mic_device_id: String,
+}
+
+impl HostSettings {
+    pub fn load(path: &Path) -> Self {
+        let Ok(raw) = std::fs::read(path) else {
+            return Self::default();
+        };
+        let mut parsed: Self = match serde_json::from_slice(&raw) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!("corrupt host settings {}: {e}; using defaults", path.display());
+                return Self::default();
+            }
+        };
+        parsed.sanitize();
+        parsed
+    }
+
+    pub fn sanitize(&mut self) {
+        self.bitrate_mbps = self.bitrate_mbps.clamp(5, 120);
+        if !matches!(self.target_fps, 0 | 30 | 60 | 120 | 144) {
+            self.target_fps = 0;
+        }
+        self.net_sim = NetSimPreset::Off;
+    }
+
+    pub fn save(&self, path: &Path) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let Ok(bytes) = serde_json::to_vec_pretty(self) else {
+            return;
+        };
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            if std::fs::rename(&tmp, path).is_ok() {
+                return;
+            }
+            let _ = std::fs::remove_file(&tmp);
+        }
+        let _ = std::fs::write(path, bytes);
+    }
 }
 
 impl Default for HostSettings {
@@ -318,6 +365,7 @@ pub fn new_shared() -> SharedHandle {
     }
     let (_mode, relay_mode_label, custom_relay_url) = crate::net_cfg::configured_relay_mode(false);
     let ui_prefs = crate::prefs::UiPrefs::load(&crate::identity::ui_prefs_path());
+    let host_settings = HostSettings::load(&crate::identity::host_settings_path(false));
     let inbox_dir = ui_prefs.effective_inbox_dir();
 
     Arc::new(Mutex::new(SharedState {
@@ -330,7 +378,69 @@ pub fn new_shared() -> SharedHandle {
         custom_relay_url,
         relay_mode_label,
         file_mgr: Some(Arc::new(reach_files::FileTransferManager::new(inbox_dir))),
+        host_settings,
         ui_prefs,
         ..Default::default()
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_settings_defaults_roundtrip_and_sanitization() {
+        let dir = std::env::temp_dir().join(format!("reach-host-settings-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("host_settings.json");
+
+        assert_eq!(HostSettings::load(&path), HostSettings::default());
+
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "{}").unwrap();
+        assert_eq!(HostSettings::load(&path), HostSettings::default());
+
+        let mut custom = HostSettings {
+            target_device: r"\\.\DISPLAY6".to_string(),
+            capture_backend: CaptureBackend::Dda,
+            codec: CodecChoice::Av1,
+            bitrate_mbps: 85,
+            target_fps: 30,
+            hdr_p010: true,
+            adaptive_bitrate: false,
+            net_sim: NetSimPreset::StarlinkJitter,
+            gpu_priority: false,
+            solo_virtual_display: false,
+            live_resize_virtual: false,
+            freeze_on_fullscreen: false,
+            enable_audio: false,
+            allow_clipboard: false,
+            enable_gamepads: false,
+            allow_client_mic: false,
+            virtual_mic_device_id: "vb-cable-123".to_string(),
+        };
+        custom.save(&path);
+
+        let loaded = HostSettings::load(&path);
+        assert_eq!(loaded.net_sim, NetSimPreset::Off);
+        custom.net_sim = NetSimPreset::Off;
+        assert_eq!(loaded, custom);
+
+        std::fs::write(
+            &path,
+            r#"{"bitrate_mbps":999,"target_fps":75}"#,
+        )
+        .unwrap();
+        let sanitized = HostSettings::load(&path);
+        assert_eq!(sanitized.bitrate_mbps, 120);
+        assert_eq!(sanitized.target_fps, 0);
+
+        std::fs::write(&path, r#"{"bitrate_mbps":1}"#).unwrap();
+        assert_eq!(HostSettings::load(&path).bitrate_mbps, 5);
+
+        std::fs::write(&path, "not valid json").unwrap();
+        assert_eq!(HostSettings::load(&path), HostSettings::default());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

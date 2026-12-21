@@ -399,11 +399,7 @@ pub fn run_session_agent() -> Result<()> {
     let shared = crate::state::new_shared();
     crate::win::diag::refresh_system_sections(&shared);
 
-    let settings = HostSettings {
-        solo_virtual_display: true,
-        live_resize_virtual: true,
-        ..Default::default()
-    };
+    let settings = HostSettings::load(&crate::identity::host_settings_path(true));
     let stop = Arc::new(AtomicBool::new(false));
     let rt = tokio::runtime::Runtime::new().context("tokio runtime for service agent")?;
     tracing::info!("Reach service session agent started (PID {})", std::process::id());

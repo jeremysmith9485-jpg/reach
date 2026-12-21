@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod autostart;
 mod clipboard;
 mod hyprland_proto;
 mod identity;
@@ -10,6 +11,7 @@ mod pairing;
 mod prefs;
 mod state;
 mod theme;
+mod tray;
 mod ui;
 mod update;
 #[cfg(windows)]
@@ -42,28 +44,17 @@ struct Cli {
     /// Run Windows native client input & OLE DnD diagnostic, print result, and exit.
     #[arg(long, hide = true)]
     diag_win_input: bool,
+    /// Start hidden in the system tray (falls back to normal window if tray is unavailable).
+    #[arg(long)]
+    minimized: bool,
+    /// Automatically start hosting on launch (unless background service is already running).
+    #[arg(long)]
+    auto_host: bool,
 }
 
 fn app_icon() -> egui::IconData {
-    let size = 32usize;
-    let mut rgba = vec![0u8; size * size * 4];
-    for y in 0..size {
-        for x in 0..size {
-            let idx = (y * size + x) * 4;
-            let dx = x as f32 - 15.5;
-            let dy = y as f32 - 15.5;
-            let r = (dx * dx + dy * dy).sqrt();
-            if r <= 14.5 {
-                let inner = r < 7.0 && dx > -3.0;
-                if inner {
-                    rgba[idx..idx + 4].copy_from_slice(&[240, 248, 255, 255]);
-                } else {
-                    rgba[idx..idx + 4].copy_from_slice(&[45, 115, 215, 255]);
-                }
-            }
-        }
-    }
-    egui::IconData { rgba, width: size as u32, height: size as u32 }
+    let (width, height, rgba) = tray::app_icon_rgba();
+    egui::IconData { rgba, width, height }
 }
 
 fn main() -> anyhow::Result<()> {
@@ -134,6 +125,12 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if tray::try_focus_existing_instance(cli.minimized) {
+        return Ok(());
+    }
+
+    let start_minimized = cli.minimized;
+    let cli_auto_host = cli.auto_host;
     let title = format!("Reach v{}", env!("CARGO_PKG_VERSION"));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -154,7 +151,12 @@ fn main() -> anyhow::Result<()> {
                 initial_prefs.theme_mode_enum(),
                 initial_prefs.ui_scale,
             );
-            Ok(Box::new(ui::ReachApp::new(shared)))
+            Ok(Box::new(ui::ReachApp::new(
+                shared,
+                &cc.egui_ctx,
+                start_minimized,
+                cli_auto_host,
+            )))
         }),
     )
     .map_err(|e| anyhow::anyhow!("eframe failed: {e}"))

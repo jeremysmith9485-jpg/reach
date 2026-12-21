@@ -132,3 +132,7 @@ pub fn relay_config_path(is_service: bool) -> PathBuf {
 pub fn ui_prefs_path() -> PathBuf {
     config_dir(false).join("ui_prefs.json")
 }
+
+pub fn host_settings_path(is_service: bool) -> PathBuf {
+    config_dir(is_service).join("host_settings.json")
+}
