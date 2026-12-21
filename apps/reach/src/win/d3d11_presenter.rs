@@ -14,8 +14,8 @@ use std::time::Instant;
 use anyhow::{bail, Context as _, Result};
 use reach_media::mf_dec::{probe_d3d11va, D3D11VaProbe};
 use reach_media::presenter_assets::{
-    compute_aspect_fit_rect, compute_overlay_rect_norm, OverlayPlacement, OverlaySurface,
-    PresenterParamsGpu,
+    compute_aspect_fit_rect, compute_content_crop_and_dims, compute_overlay_rect_norm,
+    OverlayPlacement, OverlaySurface, PresenterParamsGpu,
 };
 use reach_media::{D3D11Nv12Frame, D3D11P010Frame, DecodedFrame};
 use reach_net::hosts::PresentationMode;
@@ -46,6 +46,8 @@ cbuffer PresenterParams : register(b0) {
     uint   overlay_enabled;
     uint   color_space;
     float  max_nits;
+    float2 uv_scale;
+    float2 _pad;
 };
 
 SamplerState samp : register(s0);
@@ -92,9 +94,10 @@ float4 ps_main(VsOut inp) : SV_TARGET {
 
     float3 color = float3(0.04, 0.04, 0.05);
     if (mode != 2u && v_uv.x >= 0.0 && v_uv.x <= 1.0 && v_uv.y >= 0.0 && v_uv.y <= 1.0) {
+        float2 s_uv = v_uv * uv_scale;
         if (mode == 0u) {
-            float  y_raw  = y_tex.SampleLevel(samp, v_uv, 0.0);
-            float2 uv_raw = uv_tex.SampleLevel(samp, v_uv, 0.0);
+            float  y_raw  = y_tex.SampleLevel(samp, s_uv, 0.0);
+            float2 uv_raw = uv_tex.SampleLevel(samp, s_uv, 0.0);
             float y_val = saturate((y_raw - (16.0 / 255.0)) * (255.0 / 219.0));
             float cb = uv_raw.x - (128.0 / 255.0);
             float cr = uv_raw.y - (128.0 / 255.0);
@@ -103,8 +106,8 @@ float4 ps_main(VsOut inp) : SV_TARGET {
             float b = saturate(y_val + 2.112402 * cb);
             color = float3(r, g, b);
         } else if (mode == 3u) {
-            float  y_raw  = y_tex.SampleLevel(samp, v_uv, 0.0);
-            float2 uv_raw = uv_tex.SampleLevel(samp, v_uv, 0.0);
+            float  y_raw  = y_tex.SampleLevel(samp, s_uv, 0.0);
+            float2 uv_raw = uv_tex.SampleLevel(samp, s_uv, 0.0);
             float y_val = saturate((y_raw - (64.0 / 1023.0)) * (1023.0 / 876.0));
             float cb = (uv_raw.x - (512.0 / 1023.0)) * (1023.0 / 896.0);
             float cr = (uv_raw.y - (512.0 / 1023.0)) * (1023.0 / 896.0);
@@ -129,7 +132,7 @@ float4 ps_main(VsOut inp) : SV_TARGET {
                 }
             }
         } else {
-            color = bgra_tex.SampleLevel(samp, v_uv, 0.0).rgb;
+            color = bgra_tex.SampleLevel(samp, s_uv, 0.0).rgb;
         }
     }
 
@@ -491,6 +494,7 @@ pub struct D3D11Presenter {
     swapchain_hdr_passthrough: bool,
     hdr_max_nits: f32,
     video_size: (u32, u32),
+    content_size: (u32, u32),
     color_path_label: &'static str,
 }
 
@@ -649,6 +653,7 @@ impl D3D11Presenter {
             swapchain_hdr_passthrough: false,
             hdr_max_nits: 1000.0,
             video_size: (0, 0),
+            content_size: (0, 0),
             color_path_label: "Init",
         };
         p.create_backbuffer_rtv()?;
@@ -689,6 +694,10 @@ impl D3D11Presenter {
 
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    pub fn set_content_size(&mut self, w: u32, h: u32) {
+        self.content_size = (w, h);
     }
 
     fn create_backbuffer_rtv(&mut self) -> Result<()> {
@@ -1098,9 +1107,15 @@ impl D3D11Presenter {
             bail!("D3D11 backbuffer RTV missing");
         };
 
-        let vid_rect = compute_aspect_fit_rect(
+        let ((vis_w, vis_h), uv_scale) = compute_content_crop_and_dims(
             self.video_size.0,
             self.video_size.1,
+            self.content_size.0,
+            self.content_size.1,
+        );
+        let vid_rect = compute_aspect_fit_rect(
+            vis_w,
+            vis_h,
             self.width,
             self.height,
             preserve_aspect,
@@ -1139,6 +1154,8 @@ impl D3D11Presenter {
             overlay_enabled: u32::from(has_ov),
             color_space: color_space_id,
             max_nits: self.hdr_max_nits,
+            uv_scale,
+            _pad: [0.0; 2],
         };
 
         let (y_srv, uv_srv) = match self.active_source {

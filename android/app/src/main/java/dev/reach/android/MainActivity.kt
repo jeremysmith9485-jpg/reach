@@ -615,7 +615,7 @@ fun ReachAndroidApp(
                                         "Reach",
                                         style = MaterialTheme.typography.titleLarge,
                                     )
-                                    val ver = coreInfo?.version ?: "0.11.5"
+                                    val ver = coreInfo?.version ?: "0.11.6"
                                     Surface(
                                         shape = RoundedCornerShape(999.dp),
                                         color = MaterialTheme.colorScheme.surfaceVariant,

@@ -2644,7 +2644,16 @@ impl ReachApp {
             .color(p.text_secondary),
         );
         if !snap.client_status_line.is_empty() {
-            ui.monospace(&snap.client_status_line);
+            let is_err = snap.client_status_line.starts_with("Client error:")
+                || snap.client_status_line.starts_with("Disconnected:")
+                || snap.client_status_line.starts_with("Viewer disconnected:");
+            if is_err {
+                theme::elevated_row_frame(p).show(ui, |ui| {
+                    ui.colored_label(p.warning_fg, &snap.client_status_line);
+                });
+            } else {
+                ui.monospace(&snap.client_status_line);
+            }
         }
         ui.add_space(6.0);
 
@@ -2958,6 +2967,15 @@ impl ReachApp {
                                         p.warning_fg,
                                         p.warning_fg,
                                         "Unpaired",
+                                    );
+                                }
+                                if !saved.settings.live_resize {
+                                    theme::status_pill(
+                                        ui,
+                                        p.warning_bg,
+                                        p.warning_fg,
+                                        p.warning_fg,
+                                        "Fixed Size",
                                     );
                                 }
 

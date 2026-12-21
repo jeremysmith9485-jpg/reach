@@ -287,9 +287,68 @@ fn is_program_files_install(exe_path: &Path) -> bool {
 }
 
 #[cfg(windows)]
+fn terminate_other_same_session_reach_processes() {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+
+    let my_pid = std::process::id();
+    let mut my_session = 0u32;
+    let have_my_session = unsafe { ProcessIdToSessionId(my_pid, &mut my_session).is_ok() };
+    if !have_my_session {
+        return;
+    }
+
+    let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return;
+    };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    if unsafe { Process32FirstW(snap, &mut entry).is_ok() } {
+        loop {
+            let pid = entry.th32ProcessID;
+            if pid != my_pid {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                if name.eq_ignore_ascii_case("Reach.exe") {
+                    let mut other_session = u32::MAX;
+                    if unsafe { ProcessIdToSessionId(pid, &mut other_session).is_ok() }
+                        && other_session == my_session
+                    {
+                        if let Ok(hproc) = unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) } {
+                            let _ = unsafe { TerminateProcess(hproc, 0) };
+                            let _ = unsafe { CloseHandle(hproc) };
+                            tracing::info!("terminated stale Reach.exe pid={pid} before update");
+                        }
+                    }
+                }
+            }
+            if unsafe { Process32NextW(snap, &mut entry).is_err() } {
+                break;
+            }
+        }
+    }
+    let _ = unsafe { CloseHandle(snap) };
+}
+
+#[cfg(windows)]
 fn apply_and_restart(staging_dir: &Path, staged_asset: &Path, asset_name: &str) -> Result<()> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    // Close any stale same-session Reach.exe processes so updates never leave zombie listeners
+    // holding UDP discovery port 49872 (never touches ReachHost service running in Session 0).
+    terminate_other_same_session_reach_processes();
 
     if asset_name.to_ascii_lowercase().ends_with(".msi") {
         std::process::Command::new("msiexec.exe")

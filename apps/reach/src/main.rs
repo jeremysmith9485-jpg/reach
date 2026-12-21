@@ -58,6 +58,15 @@ fn app_icon() -> egui::IconData {
 }
 
 fn main() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    unsafe {
+        // Must run before any HWND (including eframe) is created so monitor rects and
+        // GetSystemMetrics(SM_CXVIRTUALSCREEN) always report true physical pixels.
+        let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+            windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        );
+    }
+
     let cli = Cli::parse();
 
     #[cfg(windows)]
@@ -106,6 +115,15 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
+    let _instance_guard = if !cli.self_check {
+        let Some(guard) = tray::acquire_single_instance_guard(cli.minimized) else {
+            return Ok(());
+        };
+        Some(guard)
+    } else {
+        None
+    };
+
     reach_log::init("reach");
     let shared = state::new_shared();
 
@@ -122,10 +140,6 @@ fn main() -> anyhow::Result<()> {
             );
         }
         print!("{}", reach_log::build_full_report());
-        return Ok(());
-    }
-
-    if tray::try_focus_existing_instance(cli.minimized) {
         return Ok(());
     }
 

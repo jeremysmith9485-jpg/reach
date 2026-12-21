@@ -95,10 +95,13 @@ fn wake_show_window(ctx: &egui::Context) {
     ctx.request_repaint();
 }
 
-/// Check whether another Reach instance is already running with a tray helper window.
-/// If found, wake its window (unless launched with `--minimized`) and return `true`.
-pub fn try_focus_existing_instance(minimized: bool) -> bool {
-    platform::try_focus_existing_instance(minimized)
+/// RAII handle holding the OS single-instance lock for the GUI process.
+pub struct SingleInstanceGuard(#[allow(dead_code)] platform::SingleInstanceHandle);
+
+/// Acquire the process-wide single-instance guard before running startup probes.
+/// If another instance is already running, focuses it (unless `minimized`) and returns `None`.
+pub fn acquire_single_instance_guard(minimized: bool) -> Option<SingleInstanceGuard> {
+    platform::acquire_single_instance_guard(minimized).map(SingleInstanceGuard)
 }
 
 pub struct TrayHandle {
@@ -133,13 +136,15 @@ mod platform {
     use std::thread::JoinHandle;
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::{
-        ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM,
+        CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HANDLE, HWND,
+        LPARAM, LRESULT, POINT, WPARAM,
     };
     use windows::Win32::Graphics::Gdi::{
         CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPV5HEADER, BI_BITFIELDS,
         DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Threading::CreateMutexW;
     use windows::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
         NOTIFYICONDATAW,
@@ -156,6 +161,7 @@ mod platform {
     };
 
     const TRAY_CLASS_NAME: PCWSTR = w!("ReachTrayHelperWindow_v1");
+    const SINGLE_INSTANCE_MUTEX: PCWSTR = w!("Local\\ReachDesktopAppSingleInstance_v1");
     const TRAY_ICON_ID: u32 = 1;
     const WM_REACH_TRAY_CB: u32 = WM_APP + 1;
     const WM_REACH_SHOW_WINDOW: u32 = WM_APP + 2;
@@ -173,21 +179,49 @@ mod platform {
         hicon: HICON,
         wm_taskbar_created: u32,
         nid: NOTIFYICONDATAW,
+        nid_added: bool,
     }
 
-    pub fn try_focus_existing_instance(minimized: bool) -> bool {
+    pub struct SingleInstanceHandle(HANDLE);
+
+    impl Drop for SingleInstanceHandle {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+                self.0 = HANDLE::default();
+            }
+        }
+    }
+
+    pub fn acquire_single_instance_guard(minimized: bool) -> Option<SingleInstanceHandle> {
         unsafe {
-            let Ok(hwnd) = FindWindowW(TRAY_CLASS_NAME, PCWSTR::null()) else {
-                return false;
+            let Ok(handle) = CreateMutexW(None, false, SINGLE_INSTANCE_MUTEX) else {
+                return Some(SingleInstanceHandle(HANDLE::default()));
             };
-            if hwnd.is_invalid() {
-                return false;
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                if !minimized {
+                    // Retry briefly in case the primary instance is still running startup probes.
+                    for _ in 0..10 {
+                        if let Ok(hwnd) = FindWindowW(TRAY_CLASS_NAME, PCWSTR::null()) {
+                            if !hwnd.is_invalid() {
+                                let _ = PostMessageW(
+                                    Some(hwnd),
+                                    WM_REACH_SHOW_WINDOW,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                                break;
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                }
+                let _ = CloseHandle(handle);
+                return None;
             }
-            if !minimized {
-                let _ = PostMessageW(Some(hwnd), WM_REACH_SHOW_WINDOW, WPARAM(0), LPARAM(0));
-            }
-            tracing::info!("existing Reach instance detected (minimized={minimized}); exiting duplicate");
-            true
+            Some(SingleInstanceHandle(handle))
         }
     }
 
@@ -335,7 +369,7 @@ mod platform {
         if !ptr.is_null() {
             let st = &mut *ptr;
             if msg == st.wm_taskbar_created && st.wm_taskbar_created != 0 {
-                let _ = Shell_NotifyIconW(NIM_ADD, &st.nid);
+                st.nid_added = Shell_NotifyIconW(NIM_ADD, &st.nid).as_bool();
                 return LRESULT(0);
             }
             match msg {
@@ -357,12 +391,19 @@ mod platform {
                 WM_REACH_UPDATE_TIP => {
                     if let Ok(snap) = st.status.lock() {
                         write_tip(&mut st.nid.szTip, &snap.tooltip());
-                        let _ = Shell_NotifyIconW(NIM_MODIFY, &st.nid);
+                        if st.nid_added {
+                            let _ = Shell_NotifyIconW(NIM_MODIFY, &st.nid);
+                        } else {
+                            st.nid_added = Shell_NotifyIconW(NIM_ADD, &st.nid).as_bool();
+                        }
                     }
                     return LRESULT(0);
                 }
                 WM_REACH_DESTROY => {
-                    let _ = Shell_NotifyIconW(NIM_DELETE, &st.nid);
+                    if st.nid_added {
+                        let _ = Shell_NotifyIconW(NIM_DELETE, &st.nid);
+                        st.nid_added = false;
+                    }
                     let _ = DestroyWindow(hwnd);
                     PostQuitMessage(0);
                     return LRESULT(0);
@@ -453,14 +494,11 @@ mod platform {
                         write_tip(&mut nid.szTip, &snap.tooltip());
                     }
 
-                    if !Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
-                        tracing::warn!("Shell_NotifyIconW(NIM_ADD) failed");
-                        if !hicon.is_invalid() {
-                            let _ = DestroyIcon(hicon);
-                        }
-                        let _ = DestroyWindow(hwnd);
-                        let _ = ready_tx.send(None);
-                        return;
+                    let nid_added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+                    if !nid_added {
+                        tracing::warn!(
+                            "Shell_NotifyIconW(NIM_ADD) failed; keeping helper window alive for single-instance wake"
+                        );
                     }
 
                     let state = Box::new(TrayWindowState {
@@ -470,6 +508,7 @@ mod platform {
                         hicon,
                         wm_taskbar_created,
                         nid,
+                        nid_added,
                     });
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
                     let _ = ready_tx.send(Some(hwnd.0 as usize));
@@ -530,8 +569,10 @@ mod platform {
     use ksni::blocking::TrayMethods;
     use ksni::{Icon, MenuItem, ToolTip, Tray};
 
-    pub fn try_focus_existing_instance(_minimized: bool) -> bool {
-        false
+    pub struct SingleInstanceHandle;
+
+    pub fn acquire_single_instance_guard(_minimized: bool) -> Option<SingleInstanceHandle> {
+        Some(SingleInstanceHandle)
     }
 
     struct LinuxReachTray {
@@ -671,8 +712,10 @@ mod platform {
 mod platform {
     use super::*;
 
-    pub fn try_focus_existing_instance(_minimized: bool) -> bool {
-        false
+    pub struct SingleInstanceHandle;
+
+    pub fn acquire_single_instance_guard(_minimized: bool) -> Option<SingleInstanceHandle> {
+        Some(SingleInstanceHandle)
     }
 
     pub struct PlatformTray;

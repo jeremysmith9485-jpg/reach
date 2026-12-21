@@ -17,8 +17,8 @@ use reach_files::{
 };
 use reach_input::{evdev_to_hid, HID_LEFT_META, HID_RIGHT_META};
 use reach_media::presenter_assets::{
-    blend_overlay_into_bgra, map_window_point_to_overlay, map_window_point_to_video_norm,
-    render_clickable_quick_menu,
+    blend_overlay_into_bgra, compute_content_crop_and_dims, map_window_point_to_overlay,
+    map_window_point_to_video_norm, render_clickable_quick_menu, render_connecting_overlay,
     render_corner_pill_overlay, render_reconnecting_overlay, render_stats_overlay,
     render_toast_overlay, render_view_only_badge_overlay, OverlayPlacement, OverlaySurface,
     QuickMenuAction, QuickMenuLayout, QuickMenuOverlayData, StatsOverlayData, CORNER_PILL_HEIGHT,
@@ -55,7 +55,7 @@ use smithay_client_toolkit::seat::relative_pointer::{
 };
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shell::xdg::window::{
-    Window, WindowConfigure, WindowDecorations, WindowHandler,
+    Window, WindowConfigure, WindowDecorations, WindowHandler, WindowState,
 };
 use smithay_client_toolkit::shell::xdg::XdgShell;
 use smithay_client_toolkit::shell::WaylandSurface;
@@ -315,6 +315,14 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
     let window_focused = Arc::new(AtomicBool::new(true));
     let is_live = matches!(mode, WindowMode::LiveStream { .. });
 
+    let (init_host_name, init_endpoint_id, init_max_bps) = match &mode {
+        WindowMode::OfflineHyprlandTest => (String::new(), String::new(), 30),
+        WindowMode::LiveStream { ticket, prefs, .. } => (
+            ticket.host_name.clone(),
+            ticket.endpoint_id.clone(),
+            prefs.max_bitrate_mbps,
+        ),
+    };
     let (default_show_hud, default_corner_pill) = shared
         .lock()
         .ok()
@@ -380,6 +388,7 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         logical: (1280, 720),
         scale120: 120,
         configured: false,
+        window_resizing: false,
         pointer: None,
         keyboard: None,
         relative: None,
@@ -397,8 +406,17 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         stream_refresh_hz: 60,
         stream_bit_depth: 8,
         stream_hdr: false,
-        stream_dims: (0, 0),
-        base_host_name: String::new(),
+        stream_declared_dims: (0, 0),
+        last_frame_dims: (0, 0),
+        session_ready: false,
+        connect_status_detail: if is_live {
+            "Opening secure connection...".into()
+        } else {
+            String::new()
+        },
+        host_endpoint_id: init_endpoint_id,
+        max_bitrate_mbps: init_max_bps,
+        base_host_name: init_host_name,
         remote_monitors: Vec::new(),
         remote_windows: Vec::new(),
         active_monitor_id: String::new(),
@@ -464,8 +482,7 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         app.configured = true;
     }
 
-    let (init_phys_w, init_phys_h) = app.physical();
-    let init_scale_permille = app.effective_scale_permille();
+    let (init_phys_w, init_phys_h) = app.surface_pixels();
     app.last_size_change = None;
 
     app.vulkan = if matches!(mode, WindowMode::LiveStream { .. }) {
@@ -500,14 +517,51 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         None
     };
 
+    // Commit a dark connecting frame immediately so Hyprland maps the window into its real
+    // master/stack tile right away (instead of staying invisible during iroh connect).
+    if app.is_live {
+        app.draw_live(&qh);
+        let _ = conn.flush();
+        let map_deadline = Instant::now() + Duration::from_millis(80);
+        while !app.exit && Instant::now() < map_deadline {
+            queue.dispatch_pending(&mut app)?;
+            let _ = conn.flush();
+            if app.exit {
+                break;
+            }
+            if let Some(guard) = conn.prepare_read() {
+                let conn_fd = conn.as_fd();
+                let mut fds = [PollFd::new(&conn_fd, PollFlags::IN)];
+                let ts = Timespec { tv_sec: 0, tv_nsec: 15_000_000 };
+                let _ = poll(&mut fds, Some(&ts));
+                let wl_ready = !fds[0].revents().is_empty();
+                drop(fds);
+                if wl_ready {
+                    let _ = guard.read();
+                } else {
+                    drop(guard);
+                }
+            }
+            queue.dispatch_pending(&mut app)?;
+        }
+        if app.exit {
+            app.vulkan = None;
+            return Ok(());
+        }
+        app.last_size_change = None;
+    }
+
+    let (init_remote_w, init_remote_h) = app.remote_desktop_size();
+    let init_scale_permille = app.effective_scale_permille();
+
     let net_thread = match mode {
         WindowMode::OfflineHyprlandTest => None,
         WindowMode::LiveStream { ticket, prefs, initial_launch_app } => {
             let (tx, rx) = mpsc::channel::<WaylandToNet>();
             app.to_net = Some(tx);
             let initial_display = DisplayRequest {
-                width: init_phys_w,
-                height: init_phys_h,
+                width: init_remote_w,
+                height: init_remote_h,
                 scale_permille: init_scale_permille,
                 refresh_mhz: app.effective_refresh_mhz(),
             };
@@ -617,6 +671,11 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
                 }
                 NetToWayland::HostMsg(msg) => app.on_host_msg(msg, &qh),
                 NetToWayland::Status(s) => {
+                    if app.latest_frame.is_none() {
+                        app.connect_status_detail = s.clone();
+                        app.overlay_dirty = true;
+                        got_frame = true;
+                    }
                     if let Ok(mut g) = shared.lock() {
                         g.client_status_line = s;
                     }
@@ -723,23 +782,28 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
             }
         }
 
-        // Send debounced live resize after drag stops (150ms).
+        // Send debounced live resize: fast (40ms) for Hyprland tile swaps, gentler (160ms) while dragging.
         if app.is_live && app.live_resize && app.configured {
             if let Some(at) = app.last_size_change {
-                if at.elapsed() >= Duration::from_millis(150) {
+                let debounce = if app.window_resizing {
+                    Duration::from_millis(160)
+                } else {
+                    Duration::from_millis(40)
+                };
+                if at.elapsed() >= debounce {
                     app.last_size_change = None;
-                    let phys = app.physical();
+                    let remote = app.remote_desktop_size();
                     let req = DisplayRequest {
-                        width: phys.0,
-                        height: phys.1,
+                        width: remote.0,
+                        height: remote.1,
                         scale_permille: app.effective_scale_permille(),
                         refresh_mhz: app.effective_refresh_mhz(),
                     };
-                    if app.last_resize_sent != Some(req) {
+                    if let Ok(mut g) = app.latest_display_req.lock() {
+                        *g = Some(req);
+                    }
+                    if app.session_ready && app.last_resize_sent != Some(req) {
                         app.last_resize_sent = Some(req);
-                        if let Ok(mut g) = app.latest_display_req.lock() {
-                            *g = Some(req);
-                        }
                         app.send_ctrl(ClientMsg::Resize(req));
                     }
                 }
@@ -784,8 +848,8 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         let summary = format!(
             "Offline Hyprland Input Test finished: abs_events={}, last_physical={}x{} @ scale {:.2}",
             app.offline_abs_events,
-            app.physical().0,
-            app.physical().1,
+            app.surface_pixels().0,
+            app.surface_pixels().1,
             app.scale120 as f64 / 120.0
         );
         reach_log::set_section("Hyprland Offline Input Test", &summary);
@@ -820,7 +884,7 @@ struct WlAttemptOutcome {
 
 #[allow(clippy::too_many_arguments)]
 async fn run_net_client(
-    ticket: ConnectionTicket,
+    mut ticket: ConnectionTicket,
     prefs: PerHostSettings,
     mut pending_launch_app: Option<String>,
     initial_display: DisplayRequest,
@@ -973,6 +1037,7 @@ async fn run_net_client(
 
     let mut backoff = ReconnectBackoff::default();
     let mut had_connected = false;
+    let mut first_attempt_failed = false;
     let mut last_err: Option<String> = None;
 
     while !user_stop.load(Ordering::Relaxed) {
@@ -982,7 +1047,7 @@ async fn run_net_client(
                 .remaining_at(Instant::now())
                 .clamp(Duration::from_secs(2), Duration::from_secs(8))
         } else {
-            Duration::from_secs(8)
+            Duration::from_secs(5)
         };
         let outcome = run_net_attempt(
             &ticket,
@@ -1019,6 +1084,24 @@ async fn run_net_client(
             break;
         }
         if !had_connected {
+            if !first_attempt_failed && !user_stop.load(Ordering::Relaxed) {
+                first_attempt_failed = true;
+                if let Some(refreshed) = shared.lock().ok().and_then(|g| {
+                    g.saved_hosts
+                        .iter()
+                        .find(|h| h.endpoint_id == ticket.endpoint_id)
+                        .map(|h| h.last_ticket.clone())
+                }) {
+                    ticket = refreshed;
+                }
+                tracing::info!(
+                    "Linux initial connect failed ({}); retrying once with refreshed ticket",
+                    outcome.reason
+                );
+                let _ = to_wl.send(NetToWayland::Status("Retrying connection...".into()));
+                wake_up(&mut wake);
+                continue;
+            }
             last_err = Some(outcome.reason);
             break;
         }
@@ -1122,7 +1205,12 @@ async fn run_net_attempt(
             };
         }
     };
-    let _ = tokio::time::timeout(Duration::from_secs(3), ep.online()).await;
+    let online_wait = if ticket.addrs.is_empty() {
+        Duration::from_millis(2500)
+    } else {
+        Duration::from_millis(350)
+    };
+    let _ = tokio::time::timeout(online_wait, ep.online()).await;
 
     let ticket_for_auth = ticket.clone();
     let id: EndpointId = match ticket.endpoint_id.parse() {
@@ -1950,6 +2038,7 @@ struct App {
     logical: (u32, u32),
     scale120: u32,
     configured: bool,
+    window_resizing: bool,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     relative: Option<zwp_relative_pointer_v1::ZwpRelativePointerV1>,
@@ -1967,7 +2056,12 @@ struct App {
     stream_refresh_hz: u32,
     stream_bit_depth: u8,
     stream_hdr: bool,
-    stream_dims: (u32, u32),
+    stream_declared_dims: (u32, u32),
+    last_frame_dims: (u32, u32),
+    session_ready: bool,
+    connect_status_detail: String,
+    host_endpoint_id: String,
+    max_bitrate_mbps: u32,
     base_host_name: String,
     remote_monitors: Vec<HostMonitorInfo>,
     remote_windows: Vec<HostWindowInfo>,
@@ -2003,17 +2097,51 @@ struct App {
 }
 
 impl App {
-    fn physical(&self) -> (u32, u32) {
+    fn surface_pixels(&self) -> (u32, u32) {
         let w = (self.logical.0 as u64 * self.scale120 as u64 + 60) / 120;
         let h = (self.logical.1 as u64 * self.scale120 as u64 + 60) / 120;
-        (((w as u32) & !1).max(640), ((h as u32) & !1).max(480))
+        ((w as u32).max(2), (h as u32).max(2))
+    }
+
+    fn remote_desktop_size(&self) -> (u32, u32) {
+        let (sw, sh) = self.surface_pixels();
+        if sw < 640 || sh < 480 {
+            let scale = (640.0 / sw as f64).max(480.0 / sh as f64);
+            let rw = ((sw as f64 * scale).round() as u32 & !1).clamp(640, 7680);
+            let rh = ((sh as f64 * scale).round() as u32 & !1).clamp(480, 4320);
+            (rw, rh)
+        } else {
+            ((sw & !1).clamp(640, 7680), (sh & !1).clamp(480, 4320))
+        }
+    }
+
+    fn effective_video_dims(&self) -> (u32, u32) {
+        if self.last_frame_dims.0 > 0 && self.last_frame_dims.1 > 0 {
+            compute_content_crop_and_dims(
+                self.last_frame_dims.0,
+                self.last_frame_dims.1,
+                self.stream_declared_dims.0,
+                self.stream_declared_dims.1,
+            )
+            .0
+        } else {
+            self.stream_declared_dims
+        }
     }
 
     fn send_force_resize(&mut self) {
-        let phys = self.physical();
+        if self.is_live && !self.live_resize {
+            self.live_resize = true;
+            self.send_ctrl(ClientMsg::SetStreamPrefs {
+                max_bitrate_mbps: self.max_bitrate_mbps,
+                live_resize: true,
+            });
+            self.persist_live_resize_pref(true);
+        }
+        let remote = self.remote_desktop_size();
         let req = DisplayRequest {
-            width: phys.0,
-            height: phys.1,
+            width: remote.0,
+            height: remote.1,
             scale_permille: self.effective_scale_permille(),
             refresh_mhz: self.effective_refresh_mhz(),
         };
@@ -2024,6 +2152,22 @@ impl App {
         }
         self.send_ctrl(ClientMsg::Resize(req));
         self.send_ctrl(ClientMsg::ForceResize);
+    }
+
+    fn persist_live_resize_pref(&self, enabled: bool) {
+        if !self.is_live || self.host_endpoint_id.is_empty() {
+            return;
+        }
+        if let Ok(mut store) = SavedHostStore::load(crate::identity::saved_hosts_path()) {
+            if let Some(h) = store.get(&self.host_endpoint_id) {
+                let mut s = h.settings.clone();
+                s.live_resize = enabled;
+                let _ = store.update_settings(&self.host_endpoint_id, s);
+                if let Ok(mut g) = self.shared.lock() {
+                    g.saved_hosts = store.hosts().to_vec();
+                }
+            }
+        }
     }
 
     fn send_ctrl(&self, msg: ClientMsg) {
@@ -2074,18 +2218,18 @@ impl App {
     }
 
     fn norm_from_surface(&self, x: f64, y: f64) -> (u16, u16) {
-        if self.is_live && self.vulkan.is_some() && self.stream_dims.0 > 0 && self.stream_dims.1 > 0
-        {
-            let (phys_w, phys_h) = self.physical();
-            let px = x * phys_w.max(1) as f64 / self.logical.0.max(1) as f64;
-            let py = y * phys_h.max(1) as f64 / self.logical.1.max(1) as f64;
+        let vid = self.effective_video_dims();
+        if self.is_live && self.vulkan.is_some() && vid.0 > 0 && vid.1 > 0 {
+            let (surf_w, surf_h) = self.surface_pixels();
+            let px = x * surf_w.max(1) as f64 / self.logical.0.max(1) as f64;
+            let py = y * surf_h.max(1) as f64 / self.logical.1.max(1) as f64;
             return map_window_point_to_video_norm(
                 px,
                 py,
-                phys_w.max(1),
-                phys_h.max(1),
-                self.stream_dims.0,
-                self.stream_dims.1,
+                surf_w.max(1),
+                surf_h.max(1),
+                vid.0,
+                vid.1,
                 true,
             );
         }
@@ -2097,12 +2241,29 @@ impl App {
     fn on_host_msg(&mut self, msg: HostMsg, qh: &QueueHandle<Self>) {
         match msg {
             HostMsg::Welcome { host_name, .. } => {
+                self.session_ready = true;
                 self.base_host_name = host_name.clone();
                 if self.remote_active_label.is_empty() {
                     self.window.set_title(&format!("Reach — {host_name}"));
                 } else {
                     self.window
                         .set_title(&format!("Reach — {host_name} [{}]", self.remote_active_label));
+                }
+                if self.live_resize {
+                    let remote = self.remote_desktop_size();
+                    let req = DisplayRequest {
+                        width: remote.0,
+                        height: remote.1,
+                        scale_permille: self.effective_scale_permille(),
+                        refresh_mhz: self.effective_refresh_mhz(),
+                    };
+                    if let Ok(mut g) = self.latest_display_req.lock() {
+                        *g = Some(req);
+                    }
+                    if self.last_resize_sent != Some(req) {
+                        self.last_resize_sent = Some(req);
+                        self.send_ctrl(ClientMsg::Resize(req));
+                    }
                 }
             }
             HostMsg::CaptureSources { monitors, windows, active } => {
@@ -2155,7 +2316,7 @@ impl App {
             }
             HostMsg::StreamStart { width, height, refresh_mhz, .. } => {
                 if width > 0 && height > 0 {
-                    self.stream_dims = (width, height);
+                    self.stream_declared_dims = (width, height);
                 }
                 self.stream_refresh_hz = (refresh_mhz / 1000).clamp(30, 144);
                 self.overlay_dirty = true;
@@ -2672,6 +2833,28 @@ impl App {
                 self.show_toast("Cursor", "Unlocked to Hyprland", [56, 200, 140, 255]);
                 self.draw_live(qh);
             }
+            QuickMenuAction::ToggleLiveResize => {
+                self.live_resize = !self.live_resize;
+                self.send_ctrl(ClientMsg::SetStreamPrefs {
+                    max_bitrate_mbps: self.max_bitrate_mbps,
+                    live_resize: self.live_resize,
+                });
+                self.persist_live_resize_pref(self.live_resize);
+                if self.live_resize {
+                    self.send_force_resize();
+                }
+                self.show_toast(
+                    "Display Fit",
+                    if self.live_resize {
+                        "Auto-resize to tile: ON"
+                    } else {
+                        "Auto-resize to tile: OFF (Fixed)"
+                    },
+                    [56, 152, 236, 255],
+                );
+                self.overlay_dirty = true;
+                self.draw_live(qh);
+            }
             QuickMenuAction::ForceResize => {
                 self.send_force_resize();
                 self.set_quick_menu_open(false, qh);
@@ -2781,6 +2964,7 @@ impl App {
             target_fps: self.target_fps_override,
             stream_fps: self.latest_stats.fps as u32,
             low_latency_mode: self.presentation_mode == PresentationMode::LowestLatency,
+            live_resize: self.live_resize,
             audio_muted: self.audio_muted.load(Ordering::Relaxed),
             mic_supported: true,
             mic_enabled: self.mic_enabled.load(Ordering::Relaxed),
@@ -2827,6 +3011,62 @@ impl App {
 
     fn draw_live(&mut self, _qh: &QueueHandle<Self>) {
         if !self.configured {
+            return;
+        }
+        if self.latest_frame.is_none() {
+            let overlay_surf = if let Some((attempt, rem, detail)) = &self.reconnecting {
+                let host_lbl = if self.base_host_name.is_empty() {
+                    "Host"
+                } else {
+                    &self.base_host_name
+                };
+                render_reconnecting_overlay(host_lbl, *attempt, *rem, detail)
+            } else {
+                render_connecting_overlay(&self.base_host_name, &self.connect_status_detail)
+            };
+            let ov_dirty = self.overlay_dirty || self.overlay_surface.is_none();
+            if ov_dirty {
+                self.overlay_surface = Some(overlay_surf);
+                self.overlay_dirty = false;
+            }
+            let (surf_w, surf_h) = self.surface_pixels();
+            if let Some(vp) = &self.viewport {
+                vp.set_destination(self.logical.0 as i32, self.logical.1 as i32);
+                let _ = self.conn.flush();
+            }
+            if let Some(vk) = self.vulkan.as_mut() {
+                if let Err(e) = vk.present_blank_overlay(
+                    surf_w,
+                    surf_h,
+                    self.overlay_surface.as_ref(),
+                    ov_dirty,
+                ) {
+                    tracing::error!("Vulkan connecting present failed, dropping to wl_shm: {e:#}");
+                    self.vulkan = None;
+                } else {
+                    return;
+                }
+            }
+            let (w, h) = (surf_w.max(2), surf_h.max(2));
+            let stride = w as i32 * 4;
+            if let Ok((buffer, canvas)) =
+                self.pool.create_buffer(w as i32, h as i32, stride, wl_shm::Format::Xrgb8888)
+            {
+                for px in canvas.chunks_exact_mut(4) {
+                    px.copy_from_slice(&[13, 10, 10, 255]);
+                }
+                if let Some(ov) = self.overlay_surface.as_ref() {
+                    blend_overlay_into_bgra(canvas, w, h, ov);
+                }
+                let surface = self.window.wl_surface();
+                if let Some(vp) = &self.viewport {
+                    vp.set_destination(self.logical.0 as i32, self.logical.1 as i32);
+                }
+                let _ = buffer.attach_to(surface);
+                surface.damage_buffer(0, 0, w as i32, h as i32);
+                surface.commit();
+                self.current_buffer = Some(buffer);
+            }
             return;
         }
         let Some(frame) = self.latest_frame.as_ref() else {
@@ -2937,10 +3177,10 @@ impl App {
                 None
             };
 
-            let (phys_w, phys_h) = self.physical();
+            let (surf_w, surf_h) = self.surface_pixels();
             let (fw, fh) = (frame.width(), frame.height());
             if fw > 0 && fh > 0 {
-                self.stream_dims = (fw, fh);
+                self.last_frame_dims = (fw, fh);
             }
             if let Some(vp) = &self.viewport {
                 vp.set_destination(self.logical.0 as i32, self.logical.1 as i32);
@@ -2948,8 +3188,9 @@ impl App {
             }
             let present_res = self.vulkan.as_mut().expect("vk").present_frame(
                 frame,
-                phys_w,
-                phys_h,
+                self.stream_declared_dims,
+                surf_w,
+                surf_h,
                 true,
                 ov_ref,
                 ov_dirty,
@@ -2997,7 +3238,15 @@ impl App {
             },
             DecodedFrame::GpuNv12(_) => return,
         };
-        let (w, h) = (frame.width.max(2), frame.height.max(2));
+        let (fw, fh) = (frame.width.max(2), frame.height.max(2));
+        self.last_frame_dims = (fw, fh);
+        let (w, h) = compute_content_crop_and_dims(
+            fw,
+            fh,
+            self.stream_declared_dims.0,
+            self.stream_declared_dims.1,
+        )
+        .0;
         let show_pill = self.show_corner_pill_pref();
         let want_overlay = self.reconnecting.is_some()
             || self.quick_menu_open
@@ -3037,8 +3286,18 @@ impl App {
         else {
             return;
         };
-        let n = canvas.len().min(frame.data.len());
-        canvas[..n].copy_from_slice(&frame.data[..n]);
+        let src_row_bytes = frame.stride.max(w as usize * 4);
+        let dst_row_bytes = w as usize * 4;
+        for row in 0..h as usize {
+            let src_start = row * src_row_bytes;
+            let dst_start = row * dst_row_bytes;
+            if src_start + dst_row_bytes <= frame.data.len()
+                && dst_start + dst_row_bytes <= canvas.len()
+            {
+                canvas[dst_start..dst_start + dst_row_bytes]
+                    .copy_from_slice(&frame.data[src_start..src_start + dst_row_bytes]);
+            }
+        }
         if want_overlay {
             if let Some(ov) = self.overlay_surface.as_ref() {
                 blend_overlay_into_bgra(canvas, w, h, ov);
@@ -3058,7 +3317,7 @@ impl App {
         if !self.configured {
             return;
         }
-        let (w, h) = if self.viewport.is_some() { self.physical() } else { self.logical };
+        let (w, h) = if self.viewport.is_some() { self.surface_pixels() } else { self.logical };
         let (w, h) = (w.max(2), h.max(2));
         let Ok((buffer, canvas)) =
             self.pool.create_buffer(w as i32, h as i32, w as i32 * 4, wl_shm::Format::Xrgb8888)
@@ -3118,18 +3377,23 @@ impl WindowHandler for App {
     fn configure(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &Window, c: WindowConfigure, _: u32) {
         let w = c.new_size.0.map(|v| v.get()).unwrap_or(self.logical.0);
         let h = c.new_size.1.map(|v| v.get()).unwrap_or(self.logical.1);
+        let was_resizing = self.window_resizing;
+        self.window_resizing = c.state.contains(WindowState::RESIZING);
         let changed = (w, h) != self.logical || !self.configured;
         self.logical = (w, h);
         self.configured = true;
-        if changed {
+        if changed || (was_resizing && !self.window_resizing) {
             self.last_size_change = Some(Instant::now());
             tracing::info!(
-                "Wayland configure: logical={}x{} -> physical={}x{} (scale {:.2})",
+                "Wayland configure: logical={}x{} -> surface={}x{} remote={}x{} (scale {:.2}, resizing={})",
                 w,
                 h,
-                self.physical().0,
-                self.physical().1,
-                self.scale120 as f64 / 120.0
+                self.surface_pixels().0,
+                self.surface_pixels().1,
+                self.remote_desktop_size().0,
+                self.remote_desktop_size().1,
+                self.scale120 as f64 / 120.0,
+                self.window_resizing
             );
         }
         if self.is_live {
@@ -3421,7 +3685,7 @@ impl PointerHandler for App {
                     let scale = self.scale120 as f32 / 120.0;
                     let px = ev.position.0 as f32 * scale;
                     let py = ev.position.1 as f32 * scale;
-                    let (pw, ph) = self.physical();
+                    let (pw, ph) = self.surface_pixels();
                     if self.is_live && self.quick_menu_open {
                         let next_hover = map_window_point_to_overlay(
                             px,
@@ -3484,8 +3748,8 @@ impl PointerHandler for App {
                                 g.client_status_line = format!(
                                     "Offline test (Absolute): {} events, physical {}x{}",
                                     self.offline_abs_events,
-                                    self.physical().0,
-                                    self.physical().1
+                                    self.surface_pixels().0,
+                                    self.surface_pixels().1
                                 );
                             }
                             self.egui_ctx.request_repaint();
@@ -3498,7 +3762,7 @@ impl PointerHandler for App {
                     let scale = self.scale120 as f32 / 120.0;
                     let px = self.last_cursor_logical.0 as f32 * scale;
                     let py = self.last_cursor_logical.1 as f32 * scale;
-                    let (pw, ph) = self.physical();
+                    let (pw, ph) = self.surface_pixels();
                     if self.is_live && self.quick_menu_open {
                         if button == BTN_LEFT && down {
                             let hit = map_window_point_to_overlay(
@@ -3683,7 +3947,12 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                     _ => {}
                 }
 
-                if app.is_live && down && app.reconnecting.is_some() && key == KEY_ESC && !(app.held_ctrl && app.held_alt) {
+                if app.is_live
+                    && down
+                    && (app.reconnecting.is_some() || app.latest_frame.is_none())
+                    && key == KEY_ESC
+                    && !(app.held_ctrl && app.held_alt)
+                {
                     app.exit = true;
                     return;
                 }

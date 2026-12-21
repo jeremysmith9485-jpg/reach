@@ -2170,6 +2170,128 @@ fn capture_encode_loop(
     let mut resize_frozen = false;
     let mut deferred_resize: Option<DisplayRequest> = None;
 
+    // Dedicated coalescing worker thread for virtual-display mode/DPI switches so live
+    // Hyprland tile moves/swaps never stall video capture or cursor polling.
+    struct VddResizeJob {
+        device: String,
+        target_w: u32,
+        target_h: u32,
+        target_hz: u32,
+        change_mode: bool,
+        scale_permille: u16,
+        change_dpi: bool,
+    }
+    struct VddResizeWorker {
+        slot: std::sync::Arc<(Mutex<Option<VddResizeJob>>, std::sync::Condvar)>,
+        rect_dirty: std::sync::Arc<AtomicBool>,
+        stop: std::sync::Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+    impl VddResizeWorker {
+        fn spawn(
+            shared: SharedHandle,
+            active_input_rect: Arc<Mutex<RECT>>,
+            sess_stop: Arc<AtomicBool>,
+            master_stop: Arc<AtomicBool>,
+        ) -> Self {
+            let slot: Arc<(Mutex<Option<VddResizeJob>>, std::sync::Condvar)> =
+                Arc::new((Mutex::new(None), std::sync::Condvar::new()));
+            let rect_dirty = Arc::new(AtomicBool::new(false));
+            let stop = Arc::new(AtomicBool::new(false));
+            let slot_t = slot.clone();
+            let dirty_t = rect_dirty.clone();
+            let stop_t = stop.clone();
+            let thread = std::thread::Builder::new()
+                .name("reach-host-vdd-resize".into())
+                .spawn(move || {
+                    loop {
+                        let job = {
+                            let (lock, cv) = &*slot_t;
+                            let mut g = lock.lock().unwrap();
+                            loop {
+                                if stop_t.load(Ordering::Relaxed)
+                                    || sess_stop.load(Ordering::Relaxed)
+                                    || master_stop.load(Ordering::Relaxed)
+                                {
+                                    return;
+                                }
+                                if let Some(j) = g.take() {
+                                    break j;
+                                }
+                                let (ng, _) = cv.wait_timeout(g, Duration::from_millis(100)).unwrap();
+                                g = ng;
+                            }
+                        };
+                        let mut changed = false;
+                        if job.change_mode {
+                            match vdd::set_mode(job.target_w, job.target_h, job.target_hz) {
+                                Ok(elapsed) => {
+                                    tracing::info!(
+                                        "live resized VDD to {}x{}@{} in {:.0}ms",
+                                        job.target_w,
+                                        job.target_h,
+                                        job.target_hz,
+                                        elapsed.as_secs_f64() * 1e3
+                                    );
+                                    changed = true;
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "live resize to {}x{} failed: {e:#}",
+                                        job.target_w,
+                                        job.target_h
+                                    );
+                                    if format!("{e:#}").contains("SETMODE_ACCESS_DENIED") {
+                                        if let Ok(mut sg) = shared.lock() {
+                                            sg.vdd_needs_update = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if job.scale_permille >= 500 && (changed || job.change_dpi) {
+                            if let Err(e) =
+                                vdd::set_display_dpi_scale(&job.device, job.scale_permille)
+                            {
+                                tracing::warn!("live VDD DPI scale update failed: {e:#}");
+                            }
+                            changed = true;
+                        }
+                        if changed {
+                            let r = monitor_rect_for_device(&job.device);
+                            *active_input_rect.lock().unwrap() = r;
+                            dirty_t.store(true, Ordering::Release);
+                        }
+                    }
+                })
+                .ok();
+            Self { slot, rect_dirty, stop, thread }
+        }
+        fn submit(&self, job: VddResizeJob) {
+            let (lock, cv) = &*self.slot;
+            if let Ok(mut g) = lock.lock() {
+                *g = Some(job);
+                cv.notify_one();
+            }
+        }
+    }
+    impl Drop for VddResizeWorker {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            self.slot.1.notify_all();
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+    let vdd_resize_worker = VddResizeWorker::spawn(
+        shared.clone(),
+        active_input_rect.clone(),
+        sess_stop.clone(),
+        master_stop.clone(),
+    );
+    let mut last_requested_vdd_mode: (u32, u32) = (cur_w & !1, cur_h & !1);
+
     while !sess_stop.load(Ordering::Relaxed) && !master_stop.load(Ordering::Relaxed) {
         let want_capture_cursor = capture_cursor.load(Ordering::Relaxed);
         if want_capture_cursor != cur_capture_cursor {
@@ -2316,11 +2438,15 @@ fn capture_encode_loop(
                 }
             }
 
+            if vdd_resize_worker.rect_dirty.swap(false, Ordering::AcqRel) {
+                last_rect = target_rect_for(&active_target, &active_device);
+                *active_input_rect.lock().unwrap() = last_rect;
+            }
             let forced = force_resize_now.swap(false, Ordering::Relaxed);
             let due = {
                 let mut g = pending_resize.lock().unwrap();
                 if let Some((req, at)) = *g {
-                    if at.elapsed() >= Duration::from_millis(100) || forced {
+                    if at.elapsed() >= Duration::from_millis(25) || forced {
                         *g = None;
                         Some(req)
                     } else {
@@ -2346,38 +2472,28 @@ fn capture_encode_loop(
             if let Some(req) = apply_req {
                 let rw = (req.width & !1).clamp(640, 7680);
                 let rh = (req.height & !1).clamp(480, 4320);
-                let mut mode_changed = false;
-                if allow_res_change && (rw, rh) != (cur_w & !1, cur_h & !1) {
+                let can_resize_mode =
+                    (allow_res_change || (forced && settings.live_resize_virtual))
+                        && ((rw, rh) != last_requested_vdd_mode || forced);
+                let change_dpi = req.scale_permille >= 500
+                    && (can_resize_mode || req.scale_permille != cur_scale_permille);
+                if can_resize_mode || change_dpi {
                     let req_hz = target_refresh_hz.load(Ordering::Relaxed).clamp(30, 144);
-                    match vdd::set_mode(rw, rh, req_hz) {
-                        Ok(elapsed) => {
-                            tracing::info!(
-                                "live resized VDD to {rw}x{rh}@{req_hz} in {:.0}ms",
-                                elapsed.as_secs_f64() * 1e3
-                            );
-                            mode_changed = true;
-                        }
-                        Err(e) => {
-                            tracing::warn!("live resize to {rw}x{rh} failed: {e:#}");
-                            if format!("{e:#}").contains("SETMODE_ACCESS_DENIED") {
-                                if let Ok(mut g) = shared.lock() {
-                                    g.vdd_needs_update = true;
-                                }
-                            }
-                        }
+                    if can_resize_mode {
+                        last_requested_vdd_mode = (rw, rh);
                     }
-                }
-                if req.scale_permille >= 500
-                    && (mode_changed || req.scale_permille != cur_scale_permille)
-                {
-                    match vdd::set_display_dpi_scale(&active_device, req.scale_permille) {
-                        Ok(_) => cur_scale_permille = req.scale_permille,
-                        Err(e) => tracing::warn!("live VDD DPI scale update failed: {e:#}"),
+                    if req.scale_permille >= 500 {
+                        cur_scale_permille = req.scale_permille;
                     }
-                }
-                if mode_changed || req.scale_permille != cur_scale_permille {
-                    last_rect = target_rect_for(&active_target, &active_device);
-                    *active_input_rect.lock().unwrap() = last_rect;
+                    vdd_resize_worker.submit(VddResizeJob {
+                        device: active_device.clone(),
+                        target_w: rw,
+                        target_h: rh,
+                        target_hz: req_hz,
+                        change_mode: can_resize_mode,
+                        scale_permille: req.scale_permille,
+                        change_dpi,
+                    });
                 }
             }
         } else if let CaptureTarget::Window(hwnd) = active_target {
@@ -2565,6 +2681,7 @@ fn capture_encode_loop(
         {
             cur_w = fw;
             cur_h = fh;
+            last_requested_vdd_mode = (fw, fh);
             stream_gen = stream_gen.wrapping_add(1);
             gen_frames = 0;
             last_encoded_at = None;

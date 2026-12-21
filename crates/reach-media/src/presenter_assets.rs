@@ -21,6 +21,8 @@ struct PresenterParams {
     overlay_enabled: u32,
     color_space: u32,
     max_nits: f32,
+    uv_scale: vec2<f32>,
+    _pad: vec2<f32>,
 };
 
 @group(0) @binding(0) var samp: sampler;
@@ -69,10 +71,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let v_uv = (in.uv - params.video_rect.xy) / v_span;
 
     var color = vec3<f32>(0.04, 0.04, 0.05);
-    if (v_uv.x >= 0.0 && v_uv.x <= 1.0 && v_uv.y >= 0.0 && v_uv.y <= 1.0) {
+    if (params.mode != 2u && v_uv.x >= 0.0 && v_uv.x <= 1.0 && v_uv.y >= 0.0 && v_uv.y <= 1.0) {
+        let s_uv = v_uv * params.uv_scale;
         if (params.mode == 0u) {
-            let y_raw = textureSampleLevel(y_tex, samp, v_uv, 0.0).r;
-            let uv_raw = textureSampleLevel(uv_tex, samp, v_uv, 0.0).rg;
+            let y_raw = textureSampleLevel(y_tex, samp, s_uv, 0.0).r;
+            let uv_raw = textureSampleLevel(uv_tex, samp, s_uv, 0.0).rg;
             let y_val = clamp((y_raw - (16.0 / 255.0)) * (255.0 / 219.0), 0.0, 1.0);
             let cb = uv_raw.x - (128.0 / 255.0);
             let cr = uv_raw.y - (128.0 / 255.0);
@@ -81,8 +84,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let b = clamp(y_val + 2.112402 * cb, 0.0, 1.0);
             color = vec3<f32>(r, g, b);
         } else if (params.mode == 3u) {
-            let y_raw = textureSampleLevel(y_tex, samp, v_uv, 0.0).r;
-            let uv_raw = textureSampleLevel(uv_tex, samp, v_uv, 0.0).rg;
+            let y_raw = textureSampleLevel(y_tex, samp, s_uv, 0.0).r;
+            let uv_raw = textureSampleLevel(uv_tex, samp, s_uv, 0.0).rg;
             let y_val = clamp((y_raw - (64.0 / 1023.0)) * (1023.0 / 876.0), 0.0, 1.0);
             let cb = (uv_raw.x - (512.0 / 1023.0)) * (1023.0 / 896.0);
             let cr = (uv_raw.y - (512.0 / 1023.0)) * (1023.0 / 896.0);
@@ -107,7 +110,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 }
             }
         } else {
-            color = textureSampleLevel(bgra_tex, samp, v_uv, 0.0).rgb;
+            color = textureSampleLevel(bgra_tex, samp, s_uv, 0.0).rgb;
         }
     }
 
@@ -134,6 +137,8 @@ pub struct PresenterParamsGpu {
     pub overlay_enabled: u32,
     pub color_space: u32,
     pub max_nits: f32,
+    pub uv_scale: [f32; 2],
+    pub _pad: [f32; 2],
 }
 
 impl PresenterParamsGpu {
@@ -144,6 +149,34 @@ impl PresenterParamsGpu {
                 std::mem::size_of::<Self>(),
             )
         }
+    }
+}
+
+/// Compute the visible (unpadded) content dimensions and UV crop scale `[u_max, v_max]`
+/// when a hardware encoder pads coded frames to block alignment (e.g. RDNA 3 AV1 64×16 alignment
+/// padding `1610x540` up to `1664x544`).
+pub fn compute_content_crop_and_dims(
+    frame_w: u32,
+    frame_h: u32,
+    stream_w: u32,
+    stream_h: u32,
+) -> ((u32, u32), [f32; 2]) {
+    if stream_w >= 2
+        && stream_h >= 2
+        && frame_w >= stream_w
+        && (frame_w - stream_w) < 128
+        && frame_h >= stream_h
+        && (frame_h - stream_h) < 128
+    {
+        (
+            (stream_w, stream_h),
+            [
+                stream_w as f32 / frame_w.max(1) as f32,
+                stream_h as f32 / frame_h.max(1) as f32,
+            ],
+        )
+    } else {
+        ((frame_w.max(2), frame_h.max(2)), [1.0, 1.0])
     }
 }
 
@@ -311,6 +344,7 @@ pub enum QuickMenuAction {
     ToggleForwardKeys,
     SetMousePolicy(u8), // 0 = Auto, 1 = ForceAbsolute, 2 = ForceRelative
     UnlockMouse,
+    ToggleLiveResize,
     ForceResize,
     RefreshSources,
     SelectMonitor(usize),
@@ -357,6 +391,7 @@ pub struct QuickMenuOverlayData {
     pub target_fps: u32,
     pub stream_fps: u32,
     pub low_latency_mode: bool,
+    pub live_resize: bool,
     pub audio_muted: bool,
     pub mic_supported: bool,
     pub mic_enabled: bool,
@@ -933,11 +968,12 @@ pub fn render_clickable_quick_menu(d: &QuickMenuOverlayData) -> (OverlaySurface,
     let r2 = 98u32;
     draw_text(&mut rgba, width, height, label_x, r2 + 11, "STREAM", label_fg);
     let hud_lbl = if d.stats_enabled { "HUD: ON" } else { "HUD: OFF" };
+    let fit_lbl = if d.live_resize { "Fit: ON" } else { "Fit: OFF" };
     let r2_items = [
         ("Low-Lat", d.low_latency_mode, QuickMenuAction::SetLowLatency(true)),
         ("Smooth", !d.low_latency_mode, QuickMenuAction::SetLowLatency(false)),
         (hud_lbl, d.stats_enabled, QuickMenuAction::ToggleHud),
-        ("Resize", false, QuickMenuAction::ForceResize),
+        (fit_lbl, d.live_resize, QuickMenuAction::ToggleLiveResize),
     ];
     for (i, (lbl, act, action)) in r2_items.iter().enumerate() {
         let bx = ctrl_x + i as u32 * (w4 + gap);
@@ -1200,6 +1236,34 @@ pub fn render_quick_menu_overlay(d: &QuickMenuOverlayData) -> OverlaySurface {
     render_clickable_quick_menu(d).0
 }
 
+/// Rasterize a clean centered connecting banner (`RGBA8`) shown immediately while the stream opens.
+pub fn render_connecting_overlay(host_name: &str, detail: &str) -> OverlaySurface {
+    let accent = [56u8, 152, 236, 255];
+    let target = if host_name.trim().is_empty() {
+        "HOST".to_string()
+    } else {
+        host_name.to_uppercase()
+    };
+    let title = format!("CONNECTING TO {target}");
+    let subtitle = "Establishing secure low-latency stream  |  Press Esc to cancel";
+    let trimmed = detail.trim();
+    if trimmed.is_empty() {
+        let lines = [
+            (title.as_str(), [248u8, 250, 252, 255]),
+            (subtitle, [147u8, 197, 253, 255]),
+        ];
+        render_card_lines(&lines, accent, 58, OverlayPlacement::Center)
+    } else {
+        let short_detail: String = trimmed.chars().take(72).collect();
+        let lines = [
+            (title.as_str(), [248u8, 250, 252, 255]),
+            (subtitle, [147u8, 197, 253, 255]),
+            (short_detail.as_str(), [186u8, 204, 226, 255]),
+        ];
+        render_card_lines(&lines, accent, 62, OverlayPlacement::Center)
+    }
+}
+
 /// Rasterize a crisp translucent reconnecting banner (`RGBA8`) shown over the last video frame.
 pub fn render_reconnecting_overlay(
     host_name: &str,
@@ -1433,7 +1497,7 @@ mod tests {
         assert!(fs.len() > 32, "fragment SPIR-V too short: {}", fs.len());
         assert_eq!(vs[0], 0x0723_0203, "invalid vertex SPIR-V magic");
         assert_eq!(fs[0], 0x0723_0203, "invalid fragment SPIR-V magic");
-        assert_eq!(std::mem::size_of::<PresenterParamsGpu>(), 48);
+        assert_eq!(std::mem::size_of::<PresenterParamsGpu>(), 64);
     }
 
     #[test]
@@ -1476,6 +1540,7 @@ mod tests {
             target_fps: 30,
             stream_fps: 30,
             low_latency_mode: true,
+            live_resize: true,
             audio_muted: false,
             mic_supported: true,
             mic_enabled: true,
@@ -1511,6 +1576,11 @@ mod tests {
         assert_eq!(reconn.placement, OverlayPlacement::Center);
         assert!(reconn.width >= 350 && reconn.height >= 48);
         assert_eq!(reconn.rgba.len(), (reconn.width * reconn.height * 4) as usize);
+
+        let conn = render_connecting_overlay("RYZEN-PC", "Negotiating direct LAN path");
+        assert_eq!(conn.placement, OverlayPlacement::Center);
+        assert!(conn.width >= 350 && conn.height >= 48);
+        assert_eq!(conn.rgba.len(), (conn.width * conn.height * 4) as usize);
     }
 
     #[test]
@@ -1571,6 +1641,7 @@ mod tests {
             target_fps: 60,
             stream_fps: 60,
             low_latency_mode: true,
+            live_resize: true,
             audio_muted: false,
             mic_supported: true,
             mic_enabled: false,
@@ -1677,5 +1748,29 @@ mod tests {
         assert_eq!(map_window_point_to_video_norm(960.0, 1080.0, 1920, 2160, 1920, 1080, true), (32767, 32767));
         assert_eq!(map_window_point_to_video_norm(960.0, 1620.0, 1920, 2160, 1920, 1080, true), (32767, 65535));
         assert_eq!(map_window_point_to_video_norm(960.0, 2000.0, 1920, 2160, 1920, 1080, true), (32767, 65535));
+    }
+
+    #[test]
+    fn content_crop_handles_av1_block_padding_and_transitional_frames() {
+        // RDNA 3 AV1 64x16 padding: 1610x540 -> 1664x544.
+        let (dims, uv) = compute_content_crop_and_dims(1664, 544, 1610, 540);
+        assert_eq!(dims, (1610, 540));
+        assert!((uv[0] - 1610.0 / 1664.0).abs() < 1e-6);
+        assert!((uv[1] - 540.0 / 544.0).abs() < 1e-6);
+
+        // RDNA 3 AV1 64x16 padding: 2222x2104 -> 2240x2112.
+        let (dims2, uv2) = compute_content_crop_and_dims(2240, 2112, 2222, 2104);
+        assert_eq!(dims2, (2222, 2104));
+        assert!((uv2[0] - 2222.0 / 2240.0).abs() < 1e-6);
+        assert!((uv2[1] - 2104.0 / 2112.0).abs() < 1e-6);
+
+        // Exact match -> no crop.
+        assert_eq!(compute_content_crop_and_dims(1920, 1080, 1920, 1080), ((1920, 1080), [1.0, 1.0]));
+
+        // Transitional frame (old 1664x544 frame while StreamStart already declared 2222x2104).
+        assert_eq!(compute_content_crop_and_dims(1664, 544, 2222, 2104), ((1664, 544), [1.0, 1.0]));
+
+        // Large mismatch (>= 128px difference) -> do not crop.
+        assert_eq!(compute_content_crop_and_dims(2560, 1440, 1920, 1080), ((2560, 1440), [1.0, 1.0]));
     }
 }

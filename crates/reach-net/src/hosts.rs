@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::ticket::ConnectionTicket;
 use crate::trust::{now_unix_secs, short_id};
 
-const HOSTS_STORE_VERSION: u32 = 1;
+const HOSTS_STORE_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum CodecPref {
@@ -196,7 +196,17 @@ impl SavedHostStore {
                 return Ok(Self { path, hosts: Vec::new() });
             }
         };
-        Ok(Self { path, hosts: parsed.hosts })
+        let mut hosts = parsed.hosts;
+        if parsed.version < 2 {
+            // Heal v1 stores where dropdown clicks near the live_resize checkbox could leave it false.
+            for h in &mut hosts {
+                h.settings.live_resize = true;
+            }
+            let store = Self { path, hosts };
+            let _ = store.save();
+            return Ok(store);
+        }
+        Ok(Self { path, hosts })
     }
 
     pub fn path(&self) -> &Path {
@@ -553,6 +563,49 @@ mod tests {
             .unwrap()
             .pinned_apps
             .is_empty());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn v1_saved_hosts_migrates_live_resize_once_and_v2_preserves_false() {
+        let path = temp_hosts_path("migrate-v2");
+        let _ = std::fs::remove_file(&path);
+
+        let v1_json = serde_json::json!({
+            "version": 1,
+            "hosts": [{
+                "endpoint_id": "legacy_host",
+                "name": "DESKTOP",
+                "last_ticket": sample_ticket("legacy_host", "DESKTOP"),
+                "paired": true,
+                "last_connected_unix": 123,
+                "settings": {
+                    "codec": "Auto",
+                    "max_bitrate_mbps": 30,
+                    "presentation": "LowestLatency",
+                    "audio_enabled": true,
+                    "live_resize": false,
+                    "allow_files": true,
+                    "allow_clipboard": true,
+                    "target_fps": 30,
+                    "display_scale_pct": 0,
+                    "hdr_enabled": false
+                }
+            }]
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&v1_json).unwrap()).unwrap();
+
+        let mut migrated = SavedHostStore::load(&path).unwrap();
+        assert!(migrated.get("legacy_host").unwrap().settings.live_resize);
+
+        // Once saved as v2, explicitly disabling live_resize must persist across reloads.
+        let mut s = migrated.get("legacy_host").unwrap().settings.clone();
+        s.live_resize = false;
+        assert!(migrated.update_settings("legacy_host", s).unwrap());
+
+        let reloaded = SavedHostStore::load(&path).unwrap();
+        assert!(!reloaded.get("legacy_host").unwrap().settings.live_resize);
 
         let _ = std::fs::remove_file(&path);
     }

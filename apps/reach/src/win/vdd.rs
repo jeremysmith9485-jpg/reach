@@ -367,6 +367,12 @@ fn set_mode_via_ccd(device: &str, w: u32, h: u32, hz: u32, keep_solo: bool) -> R
         (7680, 4320),
     ];
 
+    let target = PRESET_TARGETS
+        .iter()
+        .copied()
+        .find(|&(tw, th)| tw >= w && th >= h)
+        .unwrap_or((7680, 4320));
+
     let apply_ccd_attempt = |explicit_target: Option<(u32, u32)>| -> Result<()> {
         let active = query_active_topology()?;
         let mut out_paths = Vec::with_capacity(active.paths.len());
@@ -406,17 +412,20 @@ fn set_mode_via_ccd(device: &str, w: u32, h: u32, hz: u32, keep_solo: bool) -> R
                 p.sourceInfo.Anonymous.modeInfoIdx = new_src_idx as u32;
 
                 if let Some((tw, th)) = explicit_target {
+                    // ReachVDD preset target descriptors in vdd_settings.xml are registered at 60 Hz;
+                    // match the preset's listed refresh rate so 30 Hz / 120 Hz streams don't fail CCD.
+                    let target_hz = if mode_listed(device, tw, th, hz).1 { hz } else { 60 };
                     unsafe {
                         let sig = &mut tgt_mode.Anonymous.targetMode.targetVideoSignalInfo;
                         sig.activeSize.cx = tw;
                         sig.activeSize.cy = th;
                         sig.totalSize.cx = tw;
                         sig.totalSize.cy = th;
-                        sig.vSyncFreq.Numerator = hz;
+                        sig.vSyncFreq.Numerator = target_hz;
                         sig.vSyncFreq.Denominator = 1;
-                        sig.hSyncFreq.Numerator = hz * th;
+                        sig.hSyncFreq.Numerator = target_hz * th;
                         sig.hSyncFreq.Denominator = 1;
-                        sig.pixelRate = hz as u64 * tw as u64 * th as u64;
+                        sig.pixelRate = target_hz as u64 * tw as u64 * th as u64;
                         sig.Anonymous.AdditionalSignalInfo = DISPLAYCONFIG_VIDEO_SIGNAL_INFO_0_0 {
                             _bitfield: (1u32 << 16) | 255u32,
                         };
@@ -427,7 +436,7 @@ fn set_mode_via_ccd(device: &str, w: u32, h: u32, hz: u32, keep_solo: bool) -> R
                     p.targetInfo.Anonymous.modeInfoIdx = new_tgt_idx as u32;
                     p.targetInfo.scaling = DISPLAYCONFIG_SCALING_IDENTITY;
                     p.targetInfo.rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
-                    p.targetInfo.refreshRate.Numerator = hz;
+                    p.targetInfo.refreshRate.Numerator = target_hz;
                     p.targetInfo.refreshRate.Denominator = 1;
                     p.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE;
                 } else {
@@ -465,18 +474,33 @@ fn set_mode_via_ccd(device: &str, w: u32, h: u32, hz: u32, keep_solo: bool) -> R
             bail!("SetDisplayConfig({w}x{h}@{hz}, target={explicit_target:?}) failed with Win32 error {r}");
         }
 
-        // Wait briefly for any async IddCx swapchain settle or rejection.
-        std::thread::sleep(Duration::from_millis(120));
-        if find_virtual_display().is_none() {
-            bail!("Reach Virtual Display dropped offline after SetDisplayConfig({w}x{h}@{hz}, target={explicit_target:?})");
-        }
-        match current_mode(device) {
-            Some((aw, ah, ahz, _, _)) if aw == w && ah == h => {
-                tracing::info!(
-                    "VDD mode {w}x{h}@{hz} applied via CCD SetDisplayConfig (target={explicit_target:?}, active={aw}x{ah}@{ahz})"
-                );
-                Ok(())
+        // Brief settle followed by fast polling so live Hyprland tile swaps complete immediately
+        // while still catching async IddCx rejections.
+        std::thread::sleep(Duration::from_millis(35));
+        let poll_start = Instant::now();
+        let mut last_seen = None;
+        loop {
+            if find_virtual_display().is_none() {
+                bail!("Reach Virtual Display dropped offline after SetDisplayConfig({w}x{h}@{hz}, target={explicit_target:?})");
             }
+            if let Some(m) = current_mode(device) {
+                last_seen = Some(m);
+                if m.0 == w && m.1 == h {
+                    tracing::info!(
+                        "VDD mode {w}x{h}@{hz} applied via CCD SetDisplayConfig (target={explicit_target:?}, active={}x{}@{})",
+                        m.0,
+                        m.1,
+                        m.2
+                    );
+                    return Ok(());
+                }
+            }
+            if poll_start.elapsed() >= Duration::from_millis(150) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        match last_seen {
             Some((aw, ah, ahz, _, _)) => {
                 bail!("CCD SetDisplayConfig({w}x{h}@{hz}, target={explicit_target:?}) applied {aw}x{ah}@{ahz} instead of {w}x{h}");
             }
@@ -486,23 +510,19 @@ fn set_mode_via_ccd(device: &str, w: u32, h: u32, hz: u32, keep_solo: bool) -> R
         }
     };
 
-    // Attempt 1: source mode only, let Windows pick a valid descriptor target mode.
-    let err1 = match apply_ccd_attempt(None) {
+    // Attempt 1: pair requested source mode with the smallest ReachVDD preset descriptor target >= (w, h).
+    // Trying this first avoids the ~270ms wasted bounce when source-only mode snaps to a stale SETMODE size.
+    let err1 = match apply_ccd_attempt(Some(target)) {
         Ok(()) => return Ok(()),
         Err(e) => {
-            tracing::warn!("CCD source-only mode switch failed ({e:#}); trying preset target mode");
+            tracing::warn!("CCD preset target {target:?} switch failed ({e:#}); trying source-only mode");
             e
         }
     };
 
-    // Attempt 2: pair requested source mode with the smallest ReachVDD preset descriptor target >= (w, h).
-    let target = PRESET_TARGETS
-        .iter()
-        .copied()
-        .find(|&(tw, th)| tw >= w && th >= h)
-        .unwrap_or((7680, 4320));
-    apply_ccd_attempt(Some(target))
-        .with_context(|| format!("CCD fallback failed after source-only error: {err1:#}"))
+    // Attempt 2: source mode only, let Windows pick a valid descriptor target mode.
+    apply_ccd_attempt(None)
+        .with_context(|| format!("CCD source-only fallback failed after preset target error: {err1:#}"))
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -14,10 +14,11 @@ use iroh::{EndpointAddr, EndpointId, RelayUrl, TransportAddr};
 use reach_input::win_scancode_to_hid;
 use reach_media::audio::{peak_dbfs, AudioOpusDecoder};
 use reach_media::presenter_assets::{
-    compute_aspect_fit_rect, map_window_point_to_overlay, render_clickable_quick_menu,
-    render_corner_pill_overlay, render_reconnecting_overlay, render_stats_overlay,
-    render_toast_overlay, render_view_only_badge_overlay, OverlayPlacement, QuickMenuAction,
-    QuickMenuLayout, QuickMenuOverlayData, StatsOverlayData, CORNER_PILL_HEIGHT, CORNER_PILL_WIDTH,
+    compute_aspect_fit_rect, compute_content_crop_and_dims, map_window_point_to_overlay,
+    render_clickable_quick_menu, render_corner_pill_overlay, render_reconnecting_overlay,
+    render_stats_overlay, render_toast_overlay, render_view_only_badge_overlay, OverlayPlacement,
+    QuickMenuAction, QuickMenuLayout, QuickMenuOverlayData, StatsOverlayData, CORNER_PILL_HEIGHT,
+    CORNER_PILL_WIDTH,
 };
 use reach_media::{create_decoder_with_d3d11_hdr, supported_client_codecs, DecodedFrame};
 use reach_net::fec::Reassembler;
@@ -86,6 +87,10 @@ enum HostEvent {
         is_hdr: bool,
         metadata: Option<HdrStaticMetadata>,
     },
+    StreamStart {
+        width: u32,
+        height: u32,
+    },
     CaptureSources {
         monitors: Vec<HostMonitorInfo>,
         windows: Vec<HostWindowInfo>,
@@ -127,6 +132,7 @@ struct ViewerShared {
     decoder_name: String,
     codec: Option<Codec>,
     stream_size: (u32, u32),
+    stream_declared_size: (u32, u32),
     stream_refresh_hz: u32,
     stream_hdr: bool,
     resize_frozen: bool,
@@ -154,6 +160,7 @@ impl Default for ViewerShared {
             decoder_name: "init".into(),
             codec: None,
             stream_size: (0, 0),
+            stream_declared_size: (0, 0),
             stream_refresh_hz: 60,
             stream_hdr: false,
             resize_frozen: false,
@@ -236,6 +243,7 @@ impl WinViewerController {
         let hwnd_win = hwnd_raw.clone();
         let ctx_win = ctx.clone();
         let prefs_win = prefs.clone();
+        let endpoint_id_win = ticket.endpoint_id.clone();
         let drag_acc_win = drag_in_accepted.clone();
         let sess_win = session_conn.clone();
         let disp_req_win = latest_display_req.clone();
@@ -245,6 +253,7 @@ impl WinViewerController {
             .spawn(move || {
                 if let Err(e) = run_d3d11_window(
                     base_title,
+                    endpoint_id_win,
                     is_local_loopback,
                     prefs_win,
                     mute_initial,
@@ -416,6 +425,8 @@ struct WindowState {
     latest_display_req: Arc<Mutex<Option<DisplayRequest>>>,
     latest_frame: Arc<Mutex<Option<DecodedFrame>>>,
     is_local_loopback: bool,
+    endpoint_id: String,
+    max_bitrate_mbps: u32,
     live_resize: bool,
     forward_input: bool,
     host_allow_input: bool,
@@ -574,6 +585,7 @@ impl WindowState {
                     stream_fps: snap.fps as u32,
                     low_latency_mode: self.presenter.presentation_mode()
                         == PresentationMode::LowestLatency,
+                    live_resize: self.live_resize,
                     audio_muted: self.mute_speakers,
                     mic_supported: false,
                     mic_enabled: false,
@@ -758,6 +770,32 @@ impl WindowState {
         }
     }
 
+    fn send_resize_sync_now(&mut self) {
+        let dpi = unsafe { GetDpiForWindow(self.hwnd).max(96) };
+        let native_permille = ((dpi as f32 / 96.0) * 1000.0).round() as u16;
+        let ov = reach_net::hosts::PerHostSettings::normalize_display_scale_pct(
+            self.display_scale_pct,
+        );
+        let scale_permille = if ov > 0 {
+            ov * 10
+        } else {
+            native_permille.clamp(500, 3000)
+        };
+        let req = DisplayRequest {
+            width: self.last_phys.0,
+            height: self.last_phys.1,
+            scale_permille,
+            refresh_mhz: self.target_hz * 1000,
+        };
+        self.last_resize_at = None;
+        self.last_sent_req = Some(req);
+        if let Ok(mut g) = self.latest_display_req.lock() {
+            *g = Some(req);
+        }
+        let _ = self.to_net.send(ToNet::Ctrl(ClientMsg::Resize(req)));
+        let _ = self.to_net.send(ToNet::Ctrl(ClientMsg::ForceResize));
+    }
+
     fn show_corner_pill_pref(&self) -> bool {
         self.shared
             .lock()
@@ -868,8 +906,47 @@ impl WindowState {
                 self.show_toast("Input", "Unlocked & paused (Ctrl+Alt+I to resume)", [56, 200, 140, 255]);
                 self.present_now();
             }
+            QuickMenuAction::ToggleLiveResize if !self.is_local_loopback => {
+                self.live_resize = !self.live_resize;
+                let _ = self.to_net.send(ToNet::Ctrl(ClientMsg::SetStreamPrefs {
+                    max_bitrate_mbps: self.max_bitrate_mbps,
+                    live_resize: self.live_resize,
+                }));
+                if let Ok(mut store) = SavedHostStore::load(crate::identity::saved_hosts_path()) {
+                    if let Some(h) = store.get(&self.endpoint_id) {
+                        let mut s = h.settings.clone();
+                        s.live_resize = self.live_resize;
+                        let _ = store.update_settings(&self.endpoint_id, s);
+                        if let Ok(mut g) = self.shared.lock() {
+                            g.saved_hosts = store.hosts().to_vec();
+                        }
+                    }
+                }
+                if self.live_resize {
+                    self.send_resize_sync_now();
+                }
+                self.show_toast(
+                    "Display Fit",
+                    if self.live_resize {
+                        "Auto-resize to window: ON"
+                    } else {
+                        "Auto-resize to window: OFF (Fixed)"
+                    },
+                    [56, 152, 236, 255],
+                );
+                self.mark_overlay_dirty();
+                self.present_now();
+            }
+            QuickMenuAction::ToggleLiveResize => {}
             QuickMenuAction::ForceResize => {
-                let _ = self.to_net.send(ToNet::Ctrl(ClientMsg::ForceResize));
+                if !self.is_local_loopback && !self.live_resize {
+                    self.live_resize = true;
+                    let _ = self.to_net.send(ToNet::Ctrl(ClientMsg::SetStreamPrefs {
+                        max_bitrate_mbps: self.max_bitrate_mbps,
+                        live_resize: true,
+                    }));
+                }
+                self.send_resize_sync_now();
                 self.set_quick_menu_open(false);
                 self.show_toast("Display", "Requested resize sync", [56, 152, 236, 255]);
                 self.present_now();
@@ -959,6 +1036,7 @@ impl WindowState {
 #[allow(clippy::too_many_arguments)]
 fn run_d3d11_window(
     base_title: String,
+    endpoint_id: String,
     is_local_loopback: bool,
     prefs: PerHostSettings,
     mute_initial: bool,
@@ -1126,6 +1204,8 @@ fn run_d3d11_window(
         latest_display_req,
         latest_frame,
         is_local_loopback,
+        endpoint_id,
+        max_bitrate_mbps: prefs.max_bitrate_mbps,
         live_resize: prefs.live_resize,
         forward_input: !is_local_loopback,
         host_allow_input: true,
@@ -1276,6 +1356,18 @@ extern "system" fn viewer_wnd_proc(
                             st.presenter.set_stream_color(is_hdr, metadata);
                             st.sync_overlay_and_title(true);
                             st.present_now();
+                        }
+                        HostEvent::StreamStart { width, height } => {
+                            if width > 0 && height > 0 {
+                                st.presenter.set_content_size(width, height);
+                                if let Ok(mut g) = st.vs.lock() {
+                                    g.stream_declared_size = (width, height);
+                                    g.stream_size = (width, height);
+                                    g.overlay_dirty = true;
+                                }
+                                st.sync_overlay_and_title(true);
+                                st.present_now();
+                            }
                         }
                         HostEvent::CaptureSources {
                             monitors,
@@ -2115,8 +2207,15 @@ extern "system" fn viewer_wnd_proc(
                             true
                         }
                         0x52 => {
-                            // Ctrl+Alt+R -> Force Resize
-                            let _ = st.to_net.send(ToNet::Ctrl(ClientMsg::ForceResize));
+                            // Ctrl+Alt+R -> Enable live resize & Force Resize
+                            if !st.is_local_loopback && !st.live_resize {
+                                st.live_resize = true;
+                                let _ = st.to_net.send(ToNet::Ctrl(ClientMsg::SetStreamPrefs {
+                                    max_bitrate_mbps: st.max_bitrate_mbps,
+                                    live_resize: true,
+                                }));
+                            }
+                            st.send_resize_sync_now();
                             st.show_toast("Display", "Requested resize sync", [56, 152, 236, 255]);
                             st.present_now();
                             true
@@ -2774,6 +2873,7 @@ async fn run_viewer_attempt(
                                 if let Ok(mut g) = vs_vdec.lock() {
                                     g.decoder_name = d.name().to_string();
                                     g.codec = Some(c);
+                                    g.stream_declared_size = (w, h);
                                     g.stream_size = (w, h);
                                     g.overlay_dirty = true;
                                 }
@@ -2808,8 +2908,15 @@ async fn run_viewer_attempt(
                                     *g = Some(raw_frame);
                                 }
                                 if let Ok(mut g) = vs_vdec.lock() {
-                                    if g.stream_size != (fw, fh) {
-                                        g.stream_size = (fw, fh);
+                                    let (vis_w, vis_h) = compute_content_crop_and_dims(
+                                        fw,
+                                        fh,
+                                        g.stream_declared_size.0,
+                                        g.stream_declared_size.1,
+                                    )
+                                    .0;
+                                    if g.stream_size != (vis_w, vis_h) {
+                                        g.stream_size = (vis_w, vis_h);
                                         g.overlay_dirty = true;
                                     }
                                 }
@@ -3061,7 +3168,15 @@ async fn run_viewer_attempt(
                                     last_stream_cfg = Some((codec, width, height, hdr));
                                     if let Ok(mut g) = vs.lock() {
                                         g.stream_refresh_hz = (refresh_mhz / 1000).max(30);
+                                        if width > 0 && height > 0 {
+                                            g.stream_declared_size = (width, height);
+                                            g.stream_size = (width, height);
+                                        }
                                         g.overlay_dirty = true;
+                                    }
+                                    if width > 0 && height > 0 {
+                                        let _ = host_ev_tx.send(HostEvent::StreamStart { width, height });
+                                        post_host_event(&hwnd_raw);
                                     }
                                     let _ = vcodec_tx.send((codec, width, height, hdr));
                                 }

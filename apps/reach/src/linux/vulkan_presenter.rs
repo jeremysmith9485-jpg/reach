@@ -15,8 +15,8 @@ use std::sync::mpsc;
 use anyhow::{bail, Context, Result};
 use ash::vk::{self, Handle};
 use reach_media::presenter_assets::{
-    compile_presenter_spirv, compute_aspect_fit_rect, compute_overlay_rect_norm, OverlaySurface,
-    PresenterParamsGpu,
+    compile_presenter_spirv, compute_aspect_fit_rect, compute_content_crop_and_dims,
+    compute_overlay_rect_norm, OverlaySurface, PresenterParamsGpu,
 };
 use reach_media::{DecodedFrame, ExternalNv12SlotDesc};
 use reach_net::hosts::PresentationMode;
@@ -488,9 +488,209 @@ impl VulkanPresenter {
         }
     }
 
+    pub fn present_blank_overlay(
+        &mut self,
+        surface_w: u32,
+        surface_h: u32,
+        overlay: Option<&OverlaySurface>,
+        overlay_changed: bool,
+    ) -> Result<()> {
+        let target_w = surface_w.max(2);
+        let target_h = surface_h.max(2);
+        if self.swapchain.is_null()
+            || target_w != self.swapchain_extent.width
+            || target_h != self.swapchain_extent.height
+        {
+            self.recreate_swapchain(target_w, target_h, self.presentation_mode)?;
+        }
+
+        let fi = self.frame_cursor;
+        let fence = self.frames[fi].in_flight;
+        unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX) }?;
+
+        if let Some((gen_id, slot_idx)) = self.frames[fi].pending_ext_slot.take() {
+            if let Some(ring) = &self.ext_ring {
+                if ring.generation == gen_id {
+                    let _ = ring.free_tx.send(slot_idx);
+                }
+            }
+        }
+
+        let mut desc_dirty = false;
+        if overlay_changed {
+            self.overlay_dirty_frames = FRAMES_IN_FLIGHT;
+        }
+        let mut upload_overlay = false;
+        if let Some(ov) = overlay {
+            if ov.width > 0 && ov.height > 0 {
+                if self.overlay_tex.width != ov.width || self.overlay_tex.height != ov.height {
+                    self.replace_overlay_texture(ov.width, ov.height)?;
+                    desc_dirty = true;
+                    self.overlay_dirty_frames = FRAMES_IN_FLIGHT;
+                }
+                if self.overlay_dirty_frames > 0 {
+                    upload_overlay = true;
+                    self.overlay_dirty_frames -= 1;
+                }
+            }
+        }
+        if desc_dirty {
+            self.update_all_descriptors();
+        }
+
+        let ov_bytes = if upload_overlay {
+            overlay.map(|o| o.rgba.len()).unwrap_or(0)
+        } else {
+            0
+        };
+        self.ensure_staging(fi, (ov_bytes.max(64)) as u64)?;
+        let staging_buf = self.frames[fi].staging.as_ref().expect("staging").buffer;
+        let mapped = self.frames[fi].staging.as_ref().expect("staging").mapped;
+        if upload_overlay {
+            if let Some(ov) = overlay {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(ov.rgba.as_ptr(), mapped, ov.rgba.len());
+                }
+            }
+        }
+
+        let acquire_res = unsafe {
+            self.swapchain_loader.acquire_next_image(
+                self.swapchain,
+                u64::MAX,
+                self.frames[fi].image_available,
+                vk::Fence::null(),
+            )
+        };
+        let img_idx = match acquire_res {
+            Ok((idx, _suboptimal)) => idx,
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                self.recreate_swapchain(target_w, target_h, self.presentation_mode)?;
+                return Ok(());
+            }
+            Err(e) => bail!("vkAcquireNextImageKHR failed: {e}"),
+        };
+
+        let ext_w = self.swapchain_extent.width.max(1);
+        let ext_h = self.swapchain_extent.height.max(1);
+        let overlay_rect = if let Some(ov) = overlay {
+            compute_overlay_rect_norm(ov.width, ov.height, ext_w, ext_h, ov.placement)
+        } else {
+            [0.0, 0.0, 0.0, 0.0]
+        };
+        let params = PresenterParamsGpu {
+            video_rect: [0.0, 0.0, 1.0, 1.0],
+            overlay_rect,
+            mode: 2,
+            overlay_enabled: u32::from(overlay.is_some()),
+            color_space: 0,
+            max_nits: self.stream_max_nits.max(200.0),
+            uv_scale: [1.0, 1.0],
+            _pad: [0.0, 0.0],
+        };
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                params.as_bytes().as_ptr(),
+                self.frames[fi].ubo_mapped,
+                std::mem::size_of::<PresenterParamsGpu>(),
+            );
+        }
+
+        let cmd = self.frames[fi].cmd;
+        unsafe {
+            self.device
+                .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
+            self.device.begin_command_buffer(
+                cmd,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+        }
+        if upload_overlay {
+            if let Some(ov) = overlay {
+                self.record_overlay_upload(cmd, staging_buf, 0, ov.width, ov.height);
+            }
+        }
+
+        let clear = [vk::ClearValue {
+            color: vk::ClearColorValue {
+                float32: [0.04, 0.04, 0.05, 1.0],
+            },
+        }];
+        let rp_begin = vk::RenderPassBeginInfo::default()
+            .render_pass(self.render_pass)
+            .framebuffer(self.framebuffers[img_idx as usize])
+            .render_area(vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: self.swapchain_extent,
+            })
+            .clear_values(&clear);
+        let viewport = vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: self.swapchain_extent.width as f32,
+            height: self.swapchain_extent.height as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        let scissor = vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: self.swapchain_extent,
+        };
+        unsafe {
+            self.device
+                .cmd_begin_render_pass(cmd, &rp_begin, vk::SubpassContents::INLINE);
+            self.device
+                .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
+            self.device.cmd_set_viewport(cmd, 0, &[viewport]);
+            self.device.cmd_set_scissor(cmd, 0, &[scissor]);
+            self.device.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.pipeline_layout,
+                0,
+                &[self.frames[fi].desc_set],
+                &[],
+            );
+            self.device.cmd_draw(cmd, 3, 1, 0, 0);
+            self.device.cmd_end_render_pass(cmd);
+            self.device.end_command_buffer(cmd)?;
+        }
+
+        unsafe { self.device.reset_fences(&[fence]) }?;
+        let wait_sems = [self.frames[fi].image_available];
+        let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
+        let sig_sems = [self.render_finished[img_idx as usize]];
+        let cmds = [cmd];
+        let submit = vk::SubmitInfo::default()
+            .wait_semaphores(&wait_sems)
+            .wait_dst_stage_mask(&wait_stages)
+            .command_buffers(&cmds)
+            .signal_semaphores(&sig_sems);
+        unsafe { self.device.queue_submit(self.queue, &[submit], fence) }?;
+
+        let swapchains = [self.swapchain];
+        let indices = [img_idx];
+        let present = vk::PresentInfoKHR::default()
+            .wait_semaphores(&sig_sems)
+            .swapchains(&swapchains)
+            .image_indices(&indices);
+        match unsafe { self.swapchain_loader.queue_present(self.queue, &present) } {
+            Ok(false) => {}
+            Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                self.recreate_swapchain(target_w, target_h, self.presentation_mode)?;
+            }
+            Err(e) => bail!("vkQueuePresentKHR failed: {e}"),
+        }
+
+        self.frame_cursor = (self.frame_cursor + 1) % FRAMES_IN_FLIGHT;
+        Ok(())
+    }
+
     pub fn present_frame(
         &mut self,
         frame: &DecodedFrame,
+        content_dims: (u32, u32),
         surface_w: u32,
         surface_h: u32,
         resize_frozen: bool,
@@ -633,7 +833,9 @@ impl VulkanPresenter {
         // Update this frame's UBO parameters.
         let ext_w = self.swapchain_extent.width.max(1);
         let ext_h = self.swapchain_extent.height.max(1);
-        let video_rect = compute_aspect_fit_rect(fw, fh, ext_w, ext_h, resize_frozen);
+        let ((vis_w, vis_h), uv_scale) =
+            compute_content_crop_and_dims(fw, fh, content_dims.0, content_dims.1);
+        let video_rect = compute_aspect_fit_rect(vis_w, vis_h, ext_w, ext_h, resize_frozen);
         let overlay_rect = if let Some(ov) = overlay {
             compute_overlay_rect_norm(ov.width, ov.height, ext_w, ext_h, ov.placement)
         } else {
@@ -655,6 +857,8 @@ impl VulkanPresenter {
             overlay_enabled: u32::from(overlay.is_some()),
             color_space: if hdr_tonemap { 1 } else { 0 },
             max_nits: self.stream_max_nits.max(200.0),
+            uv_scale,
+            _pad: [0.0, 0.0],
         };
         unsafe {
             std::ptr::copy_nonoverlapping(

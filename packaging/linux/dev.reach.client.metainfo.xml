@@ -22,6 +22,11 @@
     <binary>reach</binary>
   </provides>
   <releases>
+    <release version="0.11.6" date="2026-12-21">
+      <description>
+        <p>Crop hardware encoder block padding (e.g. AV1 64x16) in shaders and pointer mapping for exact 1:1 mouse alignment, move Windows ReachVDD mode switches to a coalescing background worker with 60 Hz preset target fallback for fast non-blocking Hyprland live resize, migrate saved hosts to enable auto-resize once (with a Quick Menu Fit: ON/OFF toggle), show an immediate Wayland connecting window with faster connect and stale-port retry, and enforce single-instance + clean same-session updates on Windows.</p>
+      </description>
+    </release>
     <release version="0.11.5" date="2026-12-21">
       <description>
         <p>Fix solo virtual display dropout, mouse coordinate misalignment, and live resize by switching exclusively via CCD SetDisplayConfig (preserving solo topology across SETMODE updates), removing silent WGC/input monitor fallbacks, ensuring SoloGuard always restores physical displays on exit, and scaling Wayland pointer coordinates to swapchain space.</p>
