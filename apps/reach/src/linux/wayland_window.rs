@@ -2838,6 +2838,36 @@ impl App {
             DecodedFrame::GpuNv12(_) => return,
         };
         let (w, h) = (frame.width.max(2), frame.height.max(2));
+        let show_pill = self.show_corner_pill_pref();
+        let want_overlay = self.reconnecting.is_some()
+            || self.quick_menu_open
+            || self.overlay_enabled
+            || self.toast.is_some()
+            || show_pill;
+        if want_overlay && (self.overlay_dirty || self.overlay_surface.is_none()) {
+            let surface = if let Some((attempt, rem, detail)) = &self.reconnecting {
+                let host_lbl = if self.base_host_name.is_empty() {
+                    "Host"
+                } else {
+                    &self.base_host_name
+                };
+                render_reconnecting_overlay(host_lbl, *attempt, *rem, detail)
+            } else if self.quick_menu_open {
+                let qdata = self.build_quick_menu_data();
+                let (surf, layout) = render_clickable_quick_menu(&qdata);
+                self.quick_menu_layout = layout;
+                surf
+            } else if self.overlay_enabled {
+                let data = self.build_overlay_data("wl_shm");
+                render_stats_overlay(&data)
+            } else if let Some((title, detail, accent, _)) = &self.toast {
+                render_toast_overlay(title, detail, *accent)
+            } else {
+                render_corner_pill_overlay(self.corner_pill_hovered)
+            };
+            self.overlay_surface = Some(surface);
+            self.overlay_dirty = false;
+        }
         let stride = w as i32 * 4;
         let Ok((buffer, canvas)) =
             self.pool.create_buffer(w as i32, h as i32, stride, wl_shm::Format::Xrgb8888)
@@ -2846,37 +2876,7 @@ impl App {
         };
         let n = canvas.len().min(frame.data.len());
         canvas[..n].copy_from_slice(&frame.data[..n]);
-        let show_pill = self.show_corner_pill_pref();
-        let want_overlay = self.reconnecting.is_some()
-            || self.quick_menu_open
-            || self.overlay_enabled
-            || self.toast.is_some()
-            || show_pill;
         if want_overlay {
-            if self.overlay_dirty || self.overlay_surface.is_none() {
-                let surface = if let Some((attempt, rem, detail)) = &self.reconnecting {
-                    let host_lbl = if self.base_host_name.is_empty() {
-                        "Host"
-                    } else {
-                        &self.base_host_name
-                    };
-                    render_reconnecting_overlay(host_lbl, *attempt, *rem, detail)
-                } else if self.quick_menu_open {
-                    let qdata = self.build_quick_menu_data();
-                    let (surf, layout) = render_clickable_quick_menu(&qdata);
-                    self.quick_menu_layout = layout;
-                    surf
-                } else if self.overlay_enabled {
-                    let data = self.build_overlay_data("wl_shm");
-                    render_stats_overlay(&data)
-                } else if let Some((title, detail, accent, _)) = &self.toast {
-                    render_toast_overlay(title, detail, *accent)
-                } else {
-                    render_corner_pill_overlay(self.corner_pill_hovered)
-                };
-                self.overlay_surface = Some(surface);
-                self.overlay_dirty = false;
-            }
             if let Some(ov) = self.overlay_surface.as_ref() {
                 blend_overlay_into_bgra(canvas, w, h, ov);
             }
