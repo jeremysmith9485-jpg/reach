@@ -104,6 +104,7 @@ pub struct SavedHostInfo {
     pub audio_enabled: bool,
     pub live_resize: bool,
     pub target_fps: u32,
+    pub display_scale_pct: u32,
     pub hdr_enabled: bool,
 }
 
@@ -238,6 +239,7 @@ pub struct SessionSnapshot {
     pub stream_height: u32,
     pub stream_refresh_hz: u32,
     pub target_fps: u32,
+    pub display_scale_pct: u32,
     pub stream_bit_depth: u32,
     pub stream_hdr: bool,
     pub active_target_label: String,
@@ -303,6 +305,7 @@ impl Default for SessionSnapshot {
             stream_height: 0,
             stream_refresh_hz: 0,
             target_fps: 0,
+            display_scale_pct: 0,
             stream_bit_depth: 8,
             stream_hdr: false,
             active_target_label: String::new(),
@@ -531,6 +534,7 @@ struct ActiveSession {
     capture_sources: Arc<Mutex<CaptureSourcesSnapshot>>,
     live_resize: bool,
     target_fps: Arc<AtomicU32>,
+    display_scale_pct: Arc<AtomicU32>,
     hdr_enabled: bool,
     last_resize: Arc<Mutex<Option<DisplayRequest>>>,
     video_queue: Arc<VideoFrameQueue>,
@@ -681,6 +685,7 @@ fn saved_host_to_info(h: &SavedHost) -> SavedHostInfo {
         audio_enabled: h.settings.audio_enabled,
         live_resize: h.settings.live_resize,
         target_fps: h.settings.target_fps,
+        display_scale_pct: h.settings.display_scale_pct as u32,
         hdr_enabled: h.settings.hdr_enabled,
     }
 }
@@ -868,6 +873,7 @@ pub fn update_host_settings(
     audio_enabled: bool,
     live_resize: bool,
     target_fps: u32,
+    display_scale_pct: u32,
     hdr_enabled: bool,
 ) -> Result<SavedHostInfo, ReachCoreError> {
     with_core_state(|state| {
@@ -885,6 +891,9 @@ pub fn update_host_settings(
             audio_enabled,
             live_resize,
             target_fps: target_fps.min(144),
+            display_scale_pct: PerHostSettings::normalize_display_scale_pct(
+                display_scale_pct.min(u16::MAX as u32) as u16,
+            ),
             hdr_enabled,
             allow_files,
             allow_clipboard,
@@ -1200,6 +1209,7 @@ pub fn start_session(
     let advertised_codecs = settings.codec.apply_to_supported(&parsed_codecs);
 
     let target = compute_android_display_target(width_px, height_px, density_dpi, refresh_hz);
+    let init_scale_permille = settings.resolve_scale_permille(target.scale_permille as u16);
     let init_refresh_mhz = if settings.target_fps > 0 {
         (settings.target_fps * 1000).clamp(30_000, 144_000)
     } else {
@@ -1208,7 +1218,7 @@ pub fn start_session(
     let init_display = DisplayRequest {
         width: target.width,
         height: target.height,
-        scale_permille: target.scale_permille as u16,
+        scale_permille: init_scale_permille,
         refresh_mhz: init_refresh_mhz,
     };
 
@@ -1219,8 +1229,9 @@ pub fn start_session(
         status_message: format!("Connecting to {}...", ticket.host_name),
         requested_width: target.width,
         requested_height: target.height,
-        requested_scale_permille: target.scale_permille,
+        requested_scale_permille: init_scale_permille as u32,
         target_fps: settings.target_fps,
+        display_scale_pct: settings.display_scale_pct as u32,
         ..SessionSnapshot::default()
     };
 
@@ -1259,6 +1270,7 @@ pub fn start_session(
             capture_sources: capture_sources.clone(),
             live_resize: settings.live_resize,
             target_fps: Arc::new(AtomicU32::new(settings.target_fps)),
+            display_scale_pct: Arc::new(AtomicU32::new(settings.display_scale_pct as u32)),
             hdr_enabled: settings.hdr_enabled,
             last_resize: last_resize.clone(),
             video_queue: video_queue.clone(),
@@ -2274,10 +2286,18 @@ pub fn request_display_resize(
     } else {
         target.refresh_mhz
     };
+    let active_scale_ov = PerHostSettings::normalize_display_scale_pct(
+        active.display_scale_pct.load(Ordering::Relaxed).min(u16::MAX as u32) as u16,
+    );
+    let req_scale_permille = if active_scale_ov > 0 {
+        active_scale_ov * 10
+    } else {
+        target.scale_permille as u16
+    };
     let req = DisplayRequest {
         width: target.width,
         height: target.height,
-        scale_permille: target.scale_permille as u16,
+        scale_permille: req_scale_permille,
         refresh_mhz: req_refresh_mhz,
     };
     if let Ok(mut last) = active.last_resize.lock() {
@@ -2302,6 +2322,62 @@ pub fn request_display_resize(
         return true;
     }
     false
+}
+
+#[uniffi::export]
+pub fn set_session_display_scale(
+    scale_pct: u32,
+    width_px: u32,
+    height_px: u32,
+    density_dpi: u32,
+    refresh_hz: f32,
+) -> bool {
+    let norm = PerHostSettings::normalize_display_scale_pct(scale_pct.min(u16::MAX as u32) as u16);
+    let Ok(slot) = session_slot().lock() else {
+        return false;
+    };
+    let Some(active) = slot.as_ref() else {
+        return false;
+    };
+    if active.stop.load(Ordering::Relaxed) {
+        return false;
+    }
+    active.display_scale_pct.store(norm as u32, Ordering::Relaxed);
+    let target = compute_android_display_target(width_px, height_px, density_dpi, refresh_hz);
+    let req_scale_permille = if norm > 0 {
+        norm * 10
+    } else {
+        target.scale_permille as u16
+    };
+    let active_target_fps = active.target_fps.load(Ordering::Relaxed);
+    let req_refresh_mhz = if active_target_fps > 0 {
+        (active_target_fps * 1000).clamp(30_000, 144_000)
+    } else {
+        target.refresh_mhz
+    };
+    let req = DisplayRequest {
+        width: target.width,
+        height: target.height,
+        scale_permille: req_scale_permille,
+        refresh_mhz: req_refresh_mhz,
+    };
+    if let Ok(mut last) = active.last_resize.lock() {
+        *last = Some(req);
+    }
+    if let Ok(mut snap) = active.snapshot.lock() {
+        snap.display_scale_pct = norm as u32;
+        snap.requested_scale_permille = req_scale_permille as u32;
+    }
+    tracing::info!(
+        "Android live display scale -> {} (requesting {}%)",
+        if norm == 0 {
+            "Auto".to_string()
+        } else {
+            format!("{norm}%")
+        },
+        req_scale_permille / 10
+    );
+    active.ctrl_tx.send(ClientMsg::Resize(req)).is_ok()
 }
 
 #[uniffi::export]
@@ -2947,12 +3023,14 @@ mod tests {
             false,
             false,
             144,
+            150,
             true,
         )
         .unwrap();
         assert_eq!(updated.codec_pref, "av1");
         assert_eq!(updated.max_bitrate_mbps, 100);
         assert_eq!(updated.target_fps, 144);
+        assert_eq!(updated.display_scale_pct, 150);
         assert!(updated.hdr_enabled);
         assert_eq!(updated.presentation_mode, "smooth");
         assert!(!updated.audio_enabled);
@@ -2966,10 +3044,12 @@ mod tests {
             true,
             true,
             30,
+            0,
             false,
         )
         .unwrap();
         assert_eq!(stable.target_fps, 30);
+        assert_eq!(stable.display_scale_pct, 0);
 
         assert!(remove_saved_host(saved.endpoint_id).unwrap());
         assert!(list_saved_hosts().is_empty());
@@ -3002,6 +3082,20 @@ mod tests {
         assert_eq!(
             (tiny.width, tiny.height, tiny.scale_permille, tiny.refresh_mhz),
             (640, 480, 1000, 30_000)
+        );
+
+        let override_150 = PerHostSettings {
+            display_scale_pct: 150,
+            ..Default::default()
+        };
+        assert_eq!(
+            override_150.resolve_scale_permille(land.scale_permille as u16),
+            1500
+        );
+        let auto = PerHostSettings::default();
+        assert_eq!(
+            auto.resolve_scale_permille(land.scale_permille as u16),
+            2000
         );
     }
 

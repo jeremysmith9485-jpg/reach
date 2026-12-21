@@ -99,9 +99,31 @@ pub struct PerHostSettings {
     /// Target refresh rate in Hz (`0` = match client display up to 144Hz, or `30`/`60`/`120`/`144`).
     #[serde(default)]
     pub target_fps: u32,
+    /// Display DPI scaling override percentage (`0` = Auto match client DPI, or `100`/`125`/`150`/`175`/`200`/`225`/`250`).
+    #[serde(default)]
+    pub display_scale_pct: u16,
     /// Enable 10-bit P010 HDR10 (BT.2020 ST.2084 PQ) streaming when supported.
     #[serde(default)]
     pub hdr_enabled: bool,
+}
+
+impl PerHostSettings {
+    pub fn normalize_display_scale_pct(pct: u16) -> u16 {
+        match pct {
+            100 | 125 | 150 | 175 | 200 | 225 | 250 => pct,
+            _ => 0,
+        }
+    }
+
+    /// Resolve the `scale_permille` to send in `DisplayRequest` given the client's detected native scale.
+    pub fn resolve_scale_permille(&self, native_scale_permille: u16) -> u16 {
+        let ov = Self::normalize_display_scale_pct(self.display_scale_pct);
+        if ov > 0 {
+            ov * 10
+        } else {
+            native_scale_permille.clamp(500, 3000)
+        }
+    }
 }
 
 impl Default for PerHostSettings {
@@ -115,6 +137,7 @@ impl Default for PerHostSettings {
             allow_files: true,
             allow_clipboard: true,
             target_fps: 0,
+            display_scale_pct: 0,
             hdr_enabled: false,
         }
     }
@@ -330,6 +353,7 @@ mod tests {
             allow_files: false,
             allow_clipboard: false,
             target_fps: 144,
+            display_scale_pct: 150,
             hdr_enabled: true,
         };
         assert!(store.update_settings("host_1", custom.clone()).unwrap());
@@ -385,5 +409,36 @@ mod tests {
             CodecPref::Av1.apply_to_supported(&[Codec::Hevc, Codec::H264]),
             vec![Codec::Hevc, Codec::H264]
         );
+    }
+
+    #[test]
+    fn display_scale_override_resolution_and_legacy_defaults() {
+        let auto = PerHostSettings::default();
+        assert_eq!(auto.display_scale_pct, 0);
+        assert_eq!(auto.resolve_scale_permille(1250), 1250);
+        assert_eq!(auto.resolve_scale_permille(2000), 2000);
+        assert_eq!(auto.resolve_scale_permille(200), 500);
+        assert_eq!(auto.resolve_scale_permille(5000), 3000);
+
+        for pct in [100u16, 125, 150, 175, 200, 225, 250] {
+            let s = PerHostSettings {
+                display_scale_pct: pct,
+                ..Default::default()
+            };
+            assert_eq!(s.resolve_scale_permille(1500), pct * 10);
+        }
+
+        let invalid = PerHostSettings {
+            display_scale_pct: 133,
+            ..Default::default()
+        };
+        assert_eq!(PerHostSettings::normalize_display_scale_pct(133), 0);
+        assert_eq!(invalid.resolve_scale_permille(1750), 1750);
+
+        let legacy: PerHostSettings = serde_json::from_str(
+            r#"{"codec":"Auto","max_bitrate_mbps":30,"presentation":"LowestLatency","audio_enabled":true,"live_resize":true}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.display_scale_pct, 0);
     }
 }

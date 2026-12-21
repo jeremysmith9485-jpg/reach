@@ -2558,6 +2558,31 @@ impl ReachApp {
                                             ui.selectable_value(&mut edited.target_fps, hz, lbl);
                                         }
                                     });
+                                    let scale_lbl = match edited.display_scale_pct {
+                                        0 => "Auto (Match Client DPI)".to_string(),
+                                        pct => format!("{pct}%"),
+                                    };
+                                    egui::ComboBox::from_id_salt(format!(
+                                        "scale_{}",
+                                        saved.endpoint_id
+                                    ))
+                                    .selected_text(format!("Display Scale: {scale_lbl}"))
+                                    .show_ui(ui, |ui| {
+                                        for (pct, lbl) in [
+                                            (0u16, "Auto (Match Client DPI)"),
+                                            (100, "100%"),
+                                            (125, "125%"),
+                                            (150, "150%"),
+                                            (175, "175%"),
+                                            (200, "200%"),
+                                        ] {
+                                            ui.selectable_value(
+                                                &mut edited.display_scale_pct,
+                                                pct,
+                                                lbl,
+                                            );
+                                        }
+                                    });
                                     egui::ComboBox::from_id_salt(format!(
                                         "pres_{}",
                                         saved.endpoint_id

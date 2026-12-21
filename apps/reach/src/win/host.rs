@@ -830,7 +830,7 @@ async fn handle_session(
         || vdd::is_device_virtual(&settings.target_device))
         && vdd::is_vdd_device_present();
 
-    let (target_device, is_virtual, mut solo_guard) = if wants_virtual {
+    let (target_device, is_virtual, mut solo_guard, mut dpi_guard) = if wants_virtual {
         if settings.live_resize_virtual {
             let rw = (initial_display.width & !1).clamp(640, 7680);
             let rh = (initial_display.height & !1).clamp(480, 4320);
@@ -855,6 +855,7 @@ async fn handle_session(
         };
 
         let mut switched_dev = None;
+        let mut init_dpi_guard = None;
         if let Some(vd) = vdd::find_virtual_display() {
             if settings.live_resize_virtual {
                 let target_w = (initial_display.width & !1).clamp(640, 7680);
@@ -875,6 +876,15 @@ async fn handle_session(
             if guard.as_ref().is_some() {
                 std::thread::sleep(Duration::from_millis(150));
             }
+            if initial_display.scale_permille >= 500 {
+                match vdd::VirtualDisplayDpiGuard::enter(
+                    &vd.entry.device_name,
+                    initial_display.scale_permille,
+                ) {
+                    Ok(dg) => init_dpi_guard = Some(dg),
+                    Err(e) => tracing::warn!("initial VDD DPI scaling skipped: {e:#}"),
+                }
+            }
             switched_dev = Some((vd.entry.device_name, true));
         }
 
@@ -884,15 +894,16 @@ async fn handle_session(
         request_repaint(egui_ctx.as_ref());
 
         if let Some((dev, is_v)) = switched_dev {
-            (dev, is_v, guard)
+            (dev, is_v, guard, init_dpi_guard)
         } else {
+            drop(init_dpi_guard);
             drop(guard);
             let monitors = vdd::list_monitors();
             let fallback = monitors
                 .first()
                 .map(|m| (m.entry.device_name.clone(), m.entry.is_virtual))
                 .unwrap_or_else(|| (r"\\.\DISPLAY1".into(), false));
-            (fallback.0, fallback.1, None)
+            (fallback.0, fallback.1, None, None)
         }
     } else {
         let mut dev = settings.target_device.clone();
@@ -910,7 +921,7 @@ async fn handle_session(
             .find(|m| m.entry.device_name == dev)
             .map(|m| m.entry.is_virtual)
             .unwrap_or(false);
-        (dev, is_virt, None)
+        (dev, is_virt, None, None)
     };
 
     let _ = msg_tx.send(HostMsg::Welcome {
@@ -1455,6 +1466,7 @@ async fn handle_session(
         let active_input_rect = active_input_rect.clone();
         let requested_target = requested_target.clone();
         let list_sources_now = list_sources_now.clone();
+        let initial_scale_permille = initial_display.scale_permille;
         std::thread::Builder::new()
             .name("reach-host-capture".into())
             .spawn(move || {
@@ -1477,6 +1489,7 @@ async fn handle_session(
                     client_max_bps,
                     client_live_resize,
                     target_refresh_hz,
+                    initial_scale_permille,
                     client_hdr_supported,
                     client_hdr_enabled,
                     active_input_rect,
@@ -1513,8 +1526,10 @@ async fn handle_session(
         }
     })
     .await;
-    if audio_mute_guard.is_some() || solo_guard.is_some() {
+    if dpi_guard.is_some() || audio_mute_guard.is_some() || solo_guard.is_some() {
         let _ = tokio::task::spawn_blocking(move || {
+            // Restore virtual display DPI while the virtual path is still active, before SoloGuard restores topology.
+            drop(dpi_guard.take());
             drop(audio_mute_guard.take());
             drop(solo_guard.take());
         })
@@ -1687,6 +1702,7 @@ fn capture_encode_loop(
     client_max_bps: Arc<AtomicU64>,
     client_live_resize: Arc<AtomicBool>,
     target_refresh_hz: Arc<AtomicU32>,
+    initial_scale_permille: u16,
     client_hdr_supported: Arc<AtomicBool>,
     client_hdr_enabled: Arc<AtomicBool>,
     active_input_rect: Arc<Mutex<RECT>>,
@@ -1704,6 +1720,7 @@ fn capture_encode_loop(
     let mut active_is_virtual = is_virtual;
     let mut active_target = CaptureTarget::Monitor(active_device.clone());
     let mut cur_hz = target_refresh_hz.load(Ordering::Relaxed).clamp(30, 144);
+    let mut cur_scale_permille = initial_scale_permille;
     let initial_hdr = (settings.hdr_p010 || client_hdr_enabled.load(Ordering::Relaxed))
         && client_hdr_supported.load(Ordering::Relaxed)
         && codec != Codec::H264;
@@ -1895,9 +1912,10 @@ fn capture_encode_loop(
             abr.set_max_bps(cur_cap_bps);
             enc.set_bitrate(abr.current_bps());
         }
-        // Poll fullscreen app freeze state & apply debounced live resize requests.
-        if active_is_virtual && client_live_resize.load(Ordering::Relaxed) {
-            if settings.freeze_on_fullscreen && last_fs_poll.elapsed() >= Duration::from_millis(250) {
+        // Poll fullscreen app freeze state & apply debounced live resize / DPI scale requests.
+        if active_is_virtual {
+            let allow_res_change = client_live_resize.load(Ordering::Relaxed);
+            if allow_res_change && settings.freeze_on_fullscreen && last_fs_poll.elapsed() >= Duration::from_millis(250) {
                 last_fs_poll = Instant::now();
                 if is_service {
                     crate::win::service::attach_to_input_desktop();
@@ -1938,46 +1956,47 @@ fn capture_encode_loop(
                     None
                 }
             };
-            if let Some(req) = due {
-                if resize_frozen && !forced {
+            let apply_req = if let Some(req) = due {
+                if allow_res_change && resize_frozen && !forced {
                     deferred_resize = Some(req);
+                    None
                 } else {
                     deferred_resize = None;
-                    let rw = (req.width & !1).clamp(640, 7680);
-                    let rh = (req.height & !1).clamp(480, 4320);
-                    if (rw, rh) != (cur_w & !1, cur_h & !1) {
-                        let req_hz = target_refresh_hz.load(Ordering::Relaxed).clamp(30, 144);
-                        if let Err(e) = vdd::set_mode(rw, rh, req_hz) {
-                            tracing::warn!("live resize to {rw}x{rh} failed: {e:#}");
-                            if format!("{e:#}").contains("SETMODE_ACCESS_DENIED") {
-                                if let Ok(mut g) = shared.lock() {
-                                    g.vdd_needs_update = true;
-                                }
-                            }
-                        } else {
-                            last_rect = target_rect_for(&active_target, &active_device);
-                            *active_input_rect.lock().unwrap() = last_rect;
-                        }
-                    }
+                    Some(req)
                 }
             } else if (!resize_frozen || forced) && deferred_resize.is_some() {
-                if let Some(req) = deferred_resize.take() {
-                    let rw = (req.width & !1).clamp(640, 7680);
-                    let rh = (req.height & !1).clamp(480, 4320);
-                    if (rw, rh) != (cur_w & !1, cur_h & !1) {
-                        let req_hz = target_refresh_hz.load(Ordering::Relaxed).clamp(30, 144);
-                        if let Err(e) = vdd::set_mode(rw, rh, req_hz) {
-                            tracing::warn!("deferred resize to {rw}x{rh} failed: {e:#}");
-                            if format!("{e:#}").contains("SETMODE_ACCESS_DENIED") {
-                                if let Ok(mut g) = shared.lock() {
-                                    g.vdd_needs_update = true;
-                                }
+                deferred_resize.take()
+            } else {
+                None
+            };
+            if let Some(req) = apply_req {
+                let rw = (req.width & !1).clamp(640, 7680);
+                let rh = (req.height & !1).clamp(480, 4320);
+                let mut mode_changed = false;
+                if allow_res_change && (rw, rh) != (cur_w & !1, cur_h & !1) {
+                    let req_hz = target_refresh_hz.load(Ordering::Relaxed).clamp(30, 144);
+                    if let Err(e) = vdd::set_mode(rw, rh, req_hz) {
+                        tracing::warn!("live resize to {rw}x{rh} failed: {e:#}");
+                        if format!("{e:#}").contains("SETMODE_ACCESS_DENIED") {
+                            if let Ok(mut g) = shared.lock() {
+                                g.vdd_needs_update = true;
                             }
-                        } else {
-                            last_rect = target_rect_for(&active_target, &active_device);
-                            *active_input_rect.lock().unwrap() = last_rect;
                         }
+                    } else {
+                        mode_changed = true;
                     }
+                }
+                if req.scale_permille >= 500
+                    && (mode_changed || req.scale_permille != cur_scale_permille)
+                {
+                    match vdd::set_display_dpi_scale(&active_device, req.scale_permille) {
+                        Ok(_) => cur_scale_permille = req.scale_permille,
+                        Err(e) => tracing::warn!("live VDD DPI scale update failed: {e:#}"),
+                    }
+                }
+                if mode_changed || req.scale_permille != cur_scale_permille {
+                    last_rect = target_rect_for(&active_target, &active_device);
+                    *active_input_rect.lock().unwrap() = last_rect;
                 }
             }
         } else if let CaptureTarget::Window(hwnd) = active_target {

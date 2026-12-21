@@ -556,6 +556,212 @@ fn source_gdi_name(p: &DISPLAYCONFIG_PATH_INFO) -> String {
     from_wide(&name.viewGdiDeviceName)
 }
 
+pub const WINDOWS_DPI_SCALES: [u32; 12] =
+    [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
+const DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE: i32 = -3;
+const DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE: i32 = -4;
+
+#[repr(C)]
+struct DisplayConfigSourceDpiScaleGet {
+    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    min_scale_rel: i32,
+    cur_scale_rel: i32,
+    max_scale_rel: i32,
+}
+
+#[repr(C)]
+struct DisplayConfigSourceDpiScaleSet {
+    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    scale_rel: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisplayDpiInfo {
+    pub min_scale_rel: i32,
+    pub cur_scale_rel: i32,
+    pub max_scale_rel: i32,
+    pub recommended_pct: u32,
+    pub current_pct: u32,
+    pub max_pct: u32,
+}
+
+pub fn decode_dpi_info(min_scale_rel: i32, cur_scale_rel: i32, max_scale_rel: i32) -> DisplayDpiInfo {
+    let last_idx = (WINDOWS_DPI_SCALES.len() - 1) as i32;
+    let rec_idx = (-min_scale_rel).clamp(0, last_idx) as usize;
+    let max_idx = (rec_idx as i32 + max_scale_rel).clamp(0, last_idx) as usize;
+    let cur_idx = (rec_idx as i32 + cur_scale_rel).clamp(0, max_idx as i32) as usize;
+    DisplayDpiInfo {
+        min_scale_rel,
+        cur_scale_rel,
+        max_scale_rel,
+        recommended_pct: WINDOWS_DPI_SCALES[rec_idx],
+        current_pct: WINDOWS_DPI_SCALES[cur_idx],
+        max_pct: WINDOWS_DPI_SCALES[max_idx],
+    }
+}
+
+pub fn compute_target_scale_rel(info: DisplayDpiInfo, desired_scale_permille: u16) -> (i32, u32) {
+    let desired_pct = ((desired_scale_permille as u32 + 5) / 10).clamp(100, 250) as i32;
+    let last_idx = (WINDOWS_DPI_SCALES.len() - 1) as i32;
+    let rec_idx = (-info.min_scale_rel).clamp(0, last_idx) as usize;
+    let max_idx = (rec_idx as i32 + info.max_scale_rel).clamp(0, last_idx) as usize;
+
+    let mut best_idx = 0usize;
+    let mut best_diff = i32::MAX;
+    for (i, &pct) in WINDOWS_DPI_SCALES.iter().enumerate().take(max_idx + 1) {
+        let diff = (pct as i32 - desired_pct).abs();
+        if diff < best_diff {
+            best_diff = diff;
+            best_idx = i;
+        }
+    }
+    let rel = (best_idx as i32 - rec_idx as i32).clamp(info.min_scale_rel, info.max_scale_rel);
+    (rel, WINDOWS_DPI_SCALES[best_idx])
+}
+
+fn find_active_source_for_device(
+    device_name: &str,
+) -> Result<(windows::Win32::Foundation::LUID, u32)> {
+    let active = query_active_topology()?;
+    let path = active
+        .paths
+        .iter()
+        .find(|p| source_gdi_name(p).eq_ignore_ascii_case(device_name))
+        .with_context(|| format!("active display path not found for {device_name}"))?;
+    Ok((path.sourceInfo.adapterId, path.sourceInfo.id))
+}
+
+/// Read-only query of a monitor's current / recommended / max Windows DPI scale percentages.
+pub fn query_display_dpi_scale(device_name: &str) -> Result<DisplayDpiInfo> {
+    let (adapter_id, source_id) = find_active_source_for_device(device_name)?;
+    let mut pkt = DisplayConfigSourceDpiScaleGet {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE),
+            size: std::mem::size_of::<DisplayConfigSourceDpiScaleGet>() as u32,
+            adapterId: adapter_id,
+            id: source_id,
+        },
+        min_scale_rel: 0,
+        cur_scale_rel: 0,
+        max_scale_rel: 0,
+    };
+    let rc = unsafe { DisplayConfigGetDeviceInfo(&mut pkt.header) };
+    if rc != 0 {
+        bail!("DisplayConfigGetDeviceInfo(GET_DPI_SCALE) failed for {device_name}: error {rc}");
+    }
+    Ok(decode_dpi_info(
+        pkt.min_scale_rel,
+        pkt.cur_scale_rel,
+        pkt.max_scale_rel,
+    ))
+}
+
+fn set_display_dpi_scale_rel(device_name: &str, scale_rel: i32) -> Result<()> {
+    let (adapter_id, source_id) = find_active_source_for_device(device_name)?;
+    let pkt = DisplayConfigSourceDpiScaleSet {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE),
+            size: std::mem::size_of::<DisplayConfigSourceDpiScaleSet>() as u32,
+            adapterId: adapter_id,
+            id: source_id,
+        },
+        scale_rel,
+    };
+    let rc = unsafe { DisplayConfigSetDeviceInfo(&pkt.header) };
+    if rc != 0 {
+        bail!("DisplayConfigSetDeviceInfo(SET_DPI_SCALE) failed for {device_name}: error {rc}");
+    }
+    Ok(())
+}
+
+/// Apply DPI scaling to the Reach Virtual Display only (never mutates physical monitors).
+pub fn set_display_dpi_scale(device_name: &str, scale_permille: u16) -> Result<u32> {
+    if !is_device_virtual(device_name) {
+        bail!("refusing to change DPI scale on non-virtual monitor {device_name}");
+    }
+    let info = query_display_dpi_scale(device_name)?;
+    let (target_rel, applied_pct) = compute_target_scale_rel(info, scale_permille);
+    if target_rel != info.cur_scale_rel {
+        set_display_dpi_scale_rel(device_name, target_rel)?;
+        tracing::info!(
+            "VDD DPI scale on {device_name} -> {applied_pct}% (rel {} -> {target_rel}, rec {}%)",
+            info.cur_scale_rel,
+            info.recommended_pct
+        );
+    }
+    Ok(applied_pct)
+}
+
+/// RAII guard that applies client-matched DPI scaling on the Reach Virtual Display and restores
+/// its original DPI scale step on session disconnect (while the virtual display is still active).
+pub struct VirtualDisplayDpiGuard {
+    device_name: String,
+    original_scale_rel: Option<i32>,
+    last_applied_pct: u32,
+}
+
+impl VirtualDisplayDpiGuard {
+    pub fn enter(device_name: &str, desired_scale_permille: u16) -> Result<Self> {
+        if !is_device_virtual(device_name) {
+            bail!("refusing to guard DPI scale on non-virtual monitor {device_name}");
+        }
+        let info = query_display_dpi_scale(device_name)?;
+        let (target_rel, applied_pct) = compute_target_scale_rel(info, desired_scale_permille);
+        if target_rel != info.cur_scale_rel {
+            set_display_dpi_scale_rel(device_name, target_rel)?;
+            tracing::info!(
+                "VDD DPI scale on {device_name} -> {applied_pct}% (rel {} -> {target_rel}, rec {}%)",
+                info.cur_scale_rel,
+                info.recommended_pct
+            );
+        } else {
+            tracing::info!(
+                "VDD DPI scale on {device_name} already at {applied_pct}% (rec {}%)",
+                info.recommended_pct
+            );
+        }
+        Ok(Self {
+            device_name: device_name.to_string(),
+            original_scale_rel: Some(info.cur_scale_rel),
+            last_applied_pct: applied_pct,
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn apply(&mut self, desired_scale_permille: u16) -> Result<u32> {
+        let pct = set_display_dpi_scale(&self.device_name, desired_scale_permille)?;
+        self.last_applied_pct = pct;
+        Ok(pct)
+    }
+
+    #[allow(dead_code)]
+    pub fn last_applied_pct(&self) -> u32 {
+        self.last_applied_pct
+    }
+}
+
+impl Drop for VirtualDisplayDpiGuard {
+    fn drop(&mut self) {
+        if let Some(orig_rel) = self.original_scale_rel.take() {
+            if let Ok(info) = query_display_dpi_scale(&self.device_name) {
+                let clamped = orig_rel.clamp(info.min_scale_rel, info.max_scale_rel);
+                if info.cur_scale_rel != clamped {
+                    match set_display_dpi_scale_rel(&self.device_name, clamped) {
+                        Ok(()) => tracing::info!(
+                            "restored VDD DPI scale on {} to rel {clamped}",
+                            self.device_name
+                        ),
+                        Err(e) => tracing::warn!(
+                            "failed to restore VDD DPI scale on {}: {e:#}",
+                            self.device_name
+                        ),
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub struct SoloGuard {
     saved: Option<Topology>,
 }
@@ -793,5 +999,35 @@ mod tests {
         let mut shifted = vec![(3440, 0), (5360, 120)];
         normalize_origin(&mut shifted);
         assert_eq!(shifted, vec![(0, 0), (1920, 120)]);
+    }
+
+    #[test]
+    fn dpi_scale_decoding_and_relative_target_math() {
+        // Recommended = 100% (min=0, cur=0, max=4 -> max=200%)
+        let rec100 = decode_dpi_info(0, 0, 4);
+        assert_eq!((rec100.recommended_pct, rec100.current_pct, rec100.max_pct), (100, 100, 200));
+        assert_eq!(compute_target_scale_rel(rec100, 1000), (0, 100));
+        assert_eq!(compute_target_scale_rel(rec100, 1250), (1, 125));
+        assert_eq!(compute_target_scale_rel(rec100, 1500), (2, 150));
+        assert_eq!(compute_target_scale_rel(rec100, 2000), (4, 200));
+        // Clamp above max supported (200%)
+        assert_eq!(compute_target_scale_rel(rec100, 2500), (4, 200));
+        assert_eq!(compute_target_scale_rel(rec100, 3000), (4, 200));
+
+        // Recommended = 150% (min=-2, cur=0, max=3 -> max=225%)
+        let rec150 = decode_dpi_info(-2, 0, 3);
+        assert_eq!((rec150.recommended_pct, rec150.current_pct, rec150.max_pct), (150, 150, 225));
+        assert_eq!(compute_target_scale_rel(rec150, 1000), (-2, 100));
+        assert_eq!(compute_target_scale_rel(rec150, 1250), (-1, 125));
+        assert_eq!(compute_target_scale_rel(rec150, 1500), (0, 150));
+        assert_eq!(compute_target_scale_rel(rec150, 1750), (1, 175));
+        assert_eq!(compute_target_scale_rel(rec150, 2000), (2, 200));
+        assert_eq!(compute_target_scale_rel(rec150, 2500), (3, 225));
+
+        // Recommended = 175% (min=-3, cur=-1 -> 150%, max=3 -> max=250% clamped by target)
+        let rec175 = decode_dpi_info(-3, -1, 3);
+        assert_eq!((rec175.recommended_pct, rec175.current_pct, rec175.max_pct), (175, 150, 250));
+        assert_eq!(compute_target_scale_rel(rec175, 1000), (-3, 100));
+        assert_eq!(compute_target_scale_rel(rec175, 2500), (3, 250));
     }
 }

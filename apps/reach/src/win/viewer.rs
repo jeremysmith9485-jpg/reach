@@ -399,6 +399,7 @@ struct WindowState {
     last_phys: (u32, u32),
     target_hz: u32,
     default_target_hz: u32,
+    display_scale_pct: u16,
     hdr_enabled: bool,
     last_sent_req: Option<DisplayRequest>,
     last_resize_at: Option<Instant>,
@@ -840,6 +841,7 @@ fn run_d3d11_window(
         last_phys: (cw, ch),
         target_hz,
         default_target_hz: target_hz,
+        display_scale_pct: prefs.display_scale_pct,
         hdr_enabled: prefs.hdr_enabled,
         last_sent_req: None,
         last_resize_at: None,
@@ -1179,7 +1181,15 @@ extern "system" fn viewer_wnd_proc(
                     if at.elapsed() >= Duration::from_millis(250) {
                         st.last_resize_at = None;
                         let dpi = GetDpiForWindow(hwnd).max(96);
-                        let scale_permille = ((dpi as f32 / 96.0) * 1000.0).round() as u16;
+                        let native_permille = ((dpi as f32 / 96.0) * 1000.0).round() as u16;
+                        let ov = reach_net::hosts::PerHostSettings::normalize_display_scale_pct(
+                            st.display_scale_pct,
+                        );
+                        let scale_permille = if ov > 0 {
+                            ov * 10
+                        } else {
+                            native_permille.clamp(500, 3000)
+                        };
                         let req = DisplayRequest {
                             width: st.last_phys.0,
                             height: st.last_phys.1,
@@ -1798,7 +1808,7 @@ async fn run_viewer_client(
         display: DisplayRequest {
             width: 1280,
             height: 720,
-            scale_permille: 1000,
+            scale_permille: prefs.resolve_scale_permille(1000),
             refresh_mhz: init_hz * 1000,
         },
     };

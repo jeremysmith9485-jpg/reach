@@ -80,6 +80,7 @@ pub fn refresh_system_sections(shared: &SharedHandle) {
         format!("AMD AMF Runtime (amfrt64.dll): {amf_ok}"),
         format!("Active Monitors ({}):", monitors.len()),
     ];
+    let mut dpi_lines = Vec::new();
     for m in &monitors {
         let (is_hdr, max_nits) = vdd::query_monitor_hdr_info(&m.entry.device_name);
         let hdr_tag = if is_hdr {
@@ -88,9 +89,17 @@ pub fn refresh_system_sections(shared: &SharedHandle) {
             String::new()
         };
         lines.push(format!("  - {}{hdr_tag}", m.entry.display_label()));
+        match vdd::query_display_dpi_scale(&m.entry.device_name) {
+            Ok(info) => dpi_lines.push(format!(
+                "  - {}: {}% (recommended {}%, max {}%)",
+                m.entry.device_name, info.current_pct, info.recommended_pct, info.max_pct
+            )),
+            Err(e) => dpi_lines.push(format!("  - {}: unavailable ({e:#})", m.entry.device_name)),
+        }
     }
     let report = lines.join("\n");
     reach_log::set_section("Windows Display & VDD", &report);
+    reach_log::set_section("Windows Display DPI", dpi_lines.join("\n"));
 
     if let Ok(mut g) = shared.lock() {
         g.is_elevated = elevated;

@@ -259,6 +259,10 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         WindowMode::OfflineHyprlandTest => 0,
         WindowMode::LiveStream { prefs, .. } => prefs.target_fps,
     };
+    let display_scale_pct = match &mode {
+        WindowMode::OfflineHyprlandTest => 0,
+        WindowMode::LiveStream { prefs, .. } => prefs.display_scale_pct,
+    };
     let hdr_enabled = match &mode {
         WindowMode::OfflineHyprlandTest => false,
         WindowMode::LiveStream { prefs, .. } => prefs.hdr_enabled,
@@ -366,6 +370,7 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         detected_refresh_mhz: 60_000,
         target_fps_override,
         default_target_fps_override: target_fps_override,
+        display_scale_pct,
         hdr_enabled,
         stream_refresh_hz: 60,
         stream_bit_depth: 8,
@@ -430,7 +435,7 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
     }
 
     let (init_phys_w, init_phys_h) = app.physical();
-    let init_scale_permille = ((app.scale120 as u32 * 1000 + 60) / 120) as u16;
+    let init_scale_permille = app.effective_scale_permille();
     app.last_size_change = None;
 
     app.vulkan = if matches!(mode, WindowMode::LiveStream { .. }) {
@@ -657,7 +662,7 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
                     let req = DisplayRequest {
                         width: phys.0,
                         height: phys.1,
-                        scale_permille: ((app.scale120 as u32 * 1000 + 60) / 120) as u16,
+                        scale_permille: app.effective_scale_permille(),
                         refresh_mhz: app.effective_refresh_mhz(),
                     };
                     if app.last_resize_sent != Some(req) {
@@ -1465,6 +1470,7 @@ struct App {
     detected_refresh_mhz: u32,
     target_fps_override: u32,
     default_target_fps_override: u32,
+    display_scale_pct: u16,
     hdr_enabled: bool,
     stream_refresh_hz: u32,
     stream_bit_depth: u8,
@@ -1514,6 +1520,16 @@ impl App {
             (self.target_fps_override * 1000).clamp(30_000, 144_000)
         } else {
             self.detected_refresh_mhz.clamp(30_000, 144_000)
+        }
+    }
+
+    fn effective_scale_permille(&self) -> u16 {
+        let native = ((self.scale120 as u32 * 1000 + 60) / 120) as u16;
+        let ov = reach_net::hosts::PerHostSettings::normalize_display_scale_pct(self.display_scale_pct);
+        if ov > 0 {
+            ov * 10
+        } else {
+            native.clamp(500, 3000)
         }
     }
 

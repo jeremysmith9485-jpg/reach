@@ -44,6 +44,7 @@ fun HostSettingsDialog(
         audio: Boolean,
         liveResize: Boolean,
         targetFps: Int,
+        displayScalePct: Int,
         hdrEnabled: Boolean,
     ) -> Unit,
     onForget: () -> Unit,
@@ -55,6 +56,7 @@ fun HostSettingsDialog(
     var audio by remember(host) { mutableStateOf(host.audioEnabled) }
     var liveResize by remember(host) { mutableStateOf(host.liveResize) }
     var targetFps by remember(host) { mutableIntStateOf(host.targetFps.toInt()) }
+    var displayScalePct by remember(host) { mutableIntStateOf(host.displayScalePct.toInt()) }
     var hdrEnabled by remember(host) { mutableStateOf(host.hdrEnabled) }
 
     AlertDialog(
@@ -126,6 +128,28 @@ fun HostSettingsDialog(
                     }
                 }
 
+                Text("Display Scale (DPI)", style = MaterialTheme.typography.labelLarge)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf(
+                        0 to "Auto",
+                        100 to "100%",
+                        125 to "125%",
+                        150 to "150%",
+                        175 to "175%",
+                        200 to "200%",
+                    ).forEach { (pct, label) ->
+                        FilterChip(
+                            selected = displayScalePct == pct,
+                            onClick = { displayScalePct = pct },
+                            label = { Text(label) },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        )
+                    }
+                }
+
                 Text("Presentation Mode", style = MaterialTheme.typography.labelLarge)
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -174,7 +198,7 @@ fun HostSettingsDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    onSave(codec, bitrate.roundToInt(), presentation, audio, liveResize, targetFps, hdrEnabled)
+                    onSave(codec, bitrate.roundToInt(), presentation, audio, liveResize, targetFps, displayScalePct, hdrEnabled)
                 },
                 modifier = Modifier.heightIn(min = 44.dp),
             ) {

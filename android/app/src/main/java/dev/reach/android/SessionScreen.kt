@@ -151,6 +151,7 @@ import uniffi.reach_android.setAllowIncomingFiles
 import uniffi.reach_android.setAudioMuted
 import uniffi.reach_android.setMicEnabled
 import uniffi.reach_android.setMouseModePolicy
+import uniffi.reach_android.setSessionDisplayScale
 import uniffi.reach_android.setSessionTargetFps
 import uniffi.reach_android.startSession
 import uniffi.reach_android.stopSession
@@ -263,6 +264,8 @@ fun SessionScreen(
     var mousePolicy by remember { mutableStateOf("auto") }
     var targetFps by remember(ticketCode) { mutableIntStateOf(0) }
     var targetFpsSynced by remember(ticketCode) { mutableStateOf(false) }
+    var displayScalePct by remember(ticketCode) { mutableIntStateOf(0) }
+    var displayScaleSynced by remember(ticketCode) { mutableStateOf(false) }
     var showKeysBar by remember { mutableStateOf(false) }
     var pointerCaptured by remember { mutableStateOf(false) }
     var hasRenderedVideo by remember(ticketCode) { mutableStateOf(false) }
@@ -462,6 +465,10 @@ fun SessionScreen(
                 if (!targetFpsSynced) {
                     targetFps = it.targetFps.toInt()
                     targetFpsSynced = true
+                }
+                if (!displayScaleSynced) {
+                    displayScalePct = it.displayScalePct.toInt()
+                    displayScaleSynced = true
                 }
             }
                 .onFailure { startError = it.message ?: it.toString() }
@@ -873,6 +880,46 @@ fun SessionScreen(
                 val streamHzNow = snap?.streamRefreshHz ?: 0u
                 Text(
                     "Active stream: ${if (streamHzNow > 0u) "$streamHzNow Hz" else "connecting"} • 30 fps reduces bandwidth & GPU load for steadier streaming.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                Text("Display Scale (DPI)", style = MaterialTheme.typography.titleSmall)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf(
+                        0 to "Auto",
+                        100 to "100%",
+                        125 to "125%",
+                        150 to "150%",
+                        175 to "175%",
+                        200 to "200%",
+                    ).forEach { (pct, label) ->
+                        FilterChip(
+                            selected = displayScalePct == pct,
+                            onClick = {
+                                displayScalePct = pct
+                                displayScaleSynced = true
+                                scope.launch(Dispatchers.IO) {
+                                    setSessionDisplayScale(
+                                        pct.toUInt(),
+                                        viewportW.toUInt(),
+                                        viewportH.toUInt(),
+                                        densityDpi.toUInt(),
+                                        refreshHz,
+                                    )
+                                }
+                            },
+                            label = { Text(label) },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        )
+                    }
+                }
+                val activeScalePct = (snap?.requestedScalePermille ?: 1000u) / 10u
+                Text(
+                    "Requested scale: $activeScalePct% (Windows virtual display adjusts automatically).",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
