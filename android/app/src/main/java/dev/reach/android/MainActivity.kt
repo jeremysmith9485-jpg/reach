@@ -786,7 +786,7 @@ fun ReachAndroidApp(
                                 }
                                 res.onSuccess { pr ->
                                     hostProbeResults = hostProbeResults + (epId to pr)
-                                    statusBanner = "${pr.hostName}: ${pr.pathBadge} (%.1f ms)".format(pr.rttMs)
+                                    statusBanner = "${pr.hostName}: ${pr.pathBadge} (${"%.1f".format(pr.rttMs)} ms)"
                                 }.onFailure { err ->
                                     statusBanner = "Probe failed: ${err.message}"
                                 }
@@ -1149,6 +1149,21 @@ private fun HostsTab(
     }
 }
 
+internal fun formatDisplayTargetSummary(
+    previewW: Int,
+    previewH: Int,
+    densityDpi: Int,
+    refreshHz: Float,
+    targetW: UInt,
+    targetH: UInt,
+    scalePermille: UInt,
+    refreshMhz: UInt,
+): String {
+    val hzStr = "%.1f".format(java.util.Locale.US, refreshHz)
+    return "Viewport: ${previewW}x${previewH} px @ $densityDpi dpi ($hzStr Hz)\n" +
+        "Windows Target: ${targetW}x${targetH} @ ${scalePermille / 10u}% (${refreshMhz / 1000u} Hz)"
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SettingsTab(
@@ -1373,7 +1388,16 @@ private fun SettingsTab(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
-                        text = "Viewport: ${previewW}x${previewH} px @ $densityDpi dpi (%.1f Hz)\nWindows Target: ${target.width}x${target.height} @ ${target.scalePermille / 10u}% (${target.refreshMhz / 1000u} Hz)".format(refreshHz),
+                        text = formatDisplayTargetSummary(
+                            previewW = previewW,
+                            previewH = previewH,
+                            densityDpi = densityDpi,
+                            refreshHz = refreshHz,
+                            targetW = target.width,
+                            targetH = target.height,
+                            scalePermille = target.scalePermille,
+                            refreshMhz = target.refreshMhz,
+                        ),
                         fontFamily = FontFamily.Monospace,
                         fontSize = 12.sp,
                         lineHeight = 18.sp,

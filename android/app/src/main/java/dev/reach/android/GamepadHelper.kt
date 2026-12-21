@@ -72,7 +72,7 @@ class AndroidGamepadManager(
                     @Suppress("DEPRECATION")
                     "vibrator=${dev.vibrator.hasVibrator()}"
                 }
-                lines.add("${dev.name} (vid=0x%04x pid=0x%04x, $vibSummary)".format(dev.vendorId, dev.productId))
+                lines.add("${dev.name} (vid=0x${"%04x".format(dev.vendorId)} pid=0x${"%04x".format(dev.productId)}, $vibSummary)")
             }
             return if (lines.isEmpty()) {
                 "Gamepads: none connected"

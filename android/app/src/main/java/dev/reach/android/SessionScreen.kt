@@ -1474,7 +1474,7 @@ fun SessionScreen(
                             text = buildString {
                                 val hdrBadge = if (snap.streamHdr) " HDR10" else if (snap.streamBitDepth >= 10u) " 10b" else ""
                                 val zoomTag = if (transformController.transform.isZoomed) " | %.1f×".format(curZoom) else ""
-                                appendLine("${snap.pathBadge} %.1f ms | ${snap.streamCodec} ${snap.streamWidth}x${snap.streamHeight}@${snap.streamRefreshHz}Hz$hdrBadge$zoomTag".format(snap.rttMs))
+                                appendLine("${snap.pathBadge} ${"%.1f".format(snap.rttMs)} ms | ${snap.streamCodec} ${snap.streamWidth}x${snap.streamHeight}@${snap.streamRefreshHz}Hz$hdrBadge$zoomTag")
                                 if (snap.activeTargetLabel.isNotEmpty()) {
                                     appendLine("Target: ${snap.activeTargetLabel}")
                                 }
