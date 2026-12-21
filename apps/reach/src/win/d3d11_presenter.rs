@@ -14,7 +14,8 @@ use std::time::Instant;
 use anyhow::{bail, Context as _, Result};
 use reach_media::mf_dec::{probe_d3d11va, D3D11VaProbe};
 use reach_media::presenter_assets::{
-    compute_aspect_fit_rect, OverlaySurface, PresenterParamsGpu,
+    compute_aspect_fit_rect, compute_overlay_rect_norm, OverlayPlacement, OverlaySurface,
+    PresenterParamsGpu,
 };
 use reach_media::{D3D11Nv12Frame, D3D11P010Frame, DecodedFrame};
 use reach_net::hosts::PresentationMode;
@@ -482,6 +483,7 @@ pub struct D3D11Presenter {
     // Stats overlay RGBA8 texture
     overlay_tex: Option<(u32, u32, ID3D11Texture2D, ID3D11ShaderResourceView)>,
     overlay_size: (u32, u32),
+    overlay_placement: OverlayPlacement,
 
     active_source: ActiveSource,
     src_using_gpu_nv12: bool,
@@ -640,6 +642,7 @@ impl D3D11Presenter {
             dyn_bgra_tex: None,
             overlay_tex: None,
             overlay_size: (0, 0),
+            overlay_placement: OverlayPlacement::TopLeft,
             active_source: ActiveSource::None,
             src_using_gpu_nv12: false,
             stream_is_hdr_pq: false,
@@ -1077,6 +1080,7 @@ impl D3D11Presenter {
             upload_dynamic_rows(&self.ctx, tex, h, (w as usize) * 4, (w as usize) * 4, &surf.rgba)?;
         }
         self.overlay_size = (w, h);
+        self.overlay_placement = surf.placement;
         Ok(())
     }
 
@@ -1103,13 +1107,13 @@ impl D3D11Presenter {
         );
         let has_ov = show_overlay && self.overlay_tex.is_some() && self.overlay_size.0 > 0;
         let ov_rect = if has_ov {
-            let dw = self.width.max(1) as f32;
-            let dh = self.height.max(1) as f32;
-            let ox0 = 12.0 / dw;
-            let oy0 = 12.0 / dh;
-            let ox1 = ((12 + self.overlay_size.0) as f32 / dw).min(0.98);
-            let oy1 = ((12 + self.overlay_size.1) as f32 / dh).min(0.98);
-            [ox0, oy0, ox1, oy1]
+            compute_overlay_rect_norm(
+                self.overlay_size.0,
+                self.overlay_size.1,
+                self.width,
+                self.height,
+                self.overlay_placement,
+            )
         } else {
             [0.0; 4]
         };

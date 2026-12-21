@@ -14,8 +14,10 @@ use iroh::{EndpointAddr, EndpointId, RelayUrl, TransportAddr};
 use reach_input::win_scancode_to_hid;
 use reach_media::audio::{peak_dbfs, AudioOpusDecoder};
 use reach_media::presenter_assets::{
-    compute_aspect_fit_rect, render_quick_menu_overlay, render_reconnecting_overlay,
-    render_stats_overlay, render_toast_overlay, QuickMenuOverlayData, StatsOverlayData,
+    compute_aspect_fit_rect, map_window_point_to_overlay, render_clickable_quick_menu,
+    render_corner_pill_overlay, render_reconnecting_overlay, render_stats_overlay,
+    render_toast_overlay, OverlayPlacement, QuickMenuAction, QuickMenuLayout, QuickMenuOverlayData,
+    StatsOverlayData, CORNER_PILL_HEIGHT, CORNER_PILL_WIDTH,
 };
 use reach_media::{create_decoder_with_d3d11_hdr, supported_client_codecs, DecodedFrame};
 use reach_net::fec::Reassembler;
@@ -24,8 +26,8 @@ use reach_net::reconnect::{DisconnectKind, ReconnectBackoff};
 use reach_net::ticket::ConnectionTicket;
 use reach_proto::control::{
     encode_frame, CaptureTarget, ClientCaps, ClientMsg, Codec, ColorTransfer, DisplayRequest,
-    DragFileMeta, FrameDecoder, HdrStaticMetadata, HostMonitorInfo, HostMsg, MouseButton,
-    MouseMode,
+    DragFileMeta, FrameDecoder, HdrStaticMetadata, HostMonitorInfo, HostMsg, HostWindowInfo,
+    MouseButton, MouseMode, MouseModePolicy,
 };
 use reach_proto::datagram::{self, AudioHeader, DatagramKind, MouseAbs, MouseRel};
 use windows::core::{w, PCWSTR};
@@ -86,7 +88,9 @@ enum HostEvent {
     },
     CaptureSources {
         monitors: Vec<HostMonitorInfo>,
+        windows: Vec<HostWindowInfo>,
         active_monitor_id: String,
+        active_window_hwnd: Option<u64>,
         active_label: String,
     },
     DragOutOffer {
@@ -407,6 +411,10 @@ struct WindowState {
     mute_speakers: bool,
     show_overlay: bool,
     quick_menu_open: bool,
+    quick_menu_layout: QuickMenuLayout,
+    quick_menu_hovered: Option<QuickMenuAction>,
+    corner_pill_hovered: bool,
+    last_corner_pill_pref: bool,
     toast: Option<(String, String, [u8; 4], Instant)>,
     last_completed_transfer_id: u64,
     simulate_fullscreen: bool,
@@ -414,6 +422,8 @@ struct WindowState {
     last_phys: (u32, u32),
     target_hz: u32,
     default_target_hz: u32,
+    target_fps_override: u32,
+    mon_hz: u32,
     display_scale_pct: u16,
     hdr_enabled: bool,
     last_sent_req: Option<DisplayRequest>,
@@ -429,7 +439,9 @@ struct WindowState {
     last_mouse_px: (i32, i32),
     drag_out_probe_last: Instant,
     remote_monitors: Vec<HostMonitorInfo>,
+    remote_windows: Vec<HostWindowInfo>,
     active_monitor_id: String,
+    active_window_hwnd: Option<u64>,
     remote_active_label: String,
     last_title: String,
     egui_ctx: egui::Context,
@@ -482,10 +494,12 @@ impl WindowState {
             }
         }
 
+        let show_pill = self.show_corner_pill_pref();
         let want_overlay = snap.reconnecting.is_some()
             || self.quick_menu_open
             || self.show_overlay
-            || self.toast.is_some();
+            || self.toast.is_some()
+            || show_pill;
         if want_overlay && need_ov {
             let path_label = if let Some(err) = &snap.error {
                 format!("ERR: {err}")
@@ -499,15 +513,6 @@ impl WindowState {
             let surf = if let Some((attempt, rem, detail)) = &snap.reconnecting {
                 render_reconnecting_overlay(&snap.base_title, *attempt, *rem, detail)
             } else if self.quick_menu_open {
-                let mouse_mode_label = if !self.forward_input {
-                    "Paused".into()
-                } else {
-                    format!(
-                        "{}{}",
-                        self.pointer_lock.policy_short_label(),
-                        if self.pointer_lock.locked { " [LOCKED]" } else { "" }
-                    )
-                };
                 let (inbox_label, active_transfers) = self
                     .shared
                     .lock()
@@ -523,30 +528,75 @@ impl WindowState {
                         (name, m.active_count())
                     })
                     .unwrap_or_else(|| ("Reach Inbox".into(), 0));
+                let active_monitor_idx = self
+                    .remote_monitors
+                    .iter()
+                    .position(|m| !self.active_monitor_id.is_empty() && m.id == self.active_monitor_id);
+                let active_window_idx = self
+                    .active_window_hwnd
+                    .and_then(|h| self.remote_windows.iter().position(|w| w.hwnd == h));
+                let mouse_policy = match self.pointer_lock.policy {
+                    MouseModePolicy::Auto => 0,
+                    MouseModePolicy::ForceAbsolute => 1,
+                    MouseModePolicy::ForceRelative => 2,
+                };
                 let qdata = QuickMenuOverlayData {
                     host_name: snap.base_title.clone(),
                     path_label,
                     is_direct: matches!(snap.path.kind, crate::net_cfg::PathKind::Direct),
-                    audio_muted: self.mute_speakers,
-                    mic_enabled: false,
+                    rtt_ms: snap.rtt_ms,
+                    target_fps: self.target_fps_override,
+                    stream_fps: snap.fps as u32,
                     low_latency_mode: self.presenter.presentation_mode()
                         == PresentationMode::LowestLatency,
-                    target_fps_label: if self.target_hz == 30 {
-                        "30 (Stability)".into()
-                    } else {
-                        format!("{} Hz", self.target_hz)
-                    },
-                    mouse_mode_label,
+                    audio_muted: self.mute_speakers,
+                    mic_supported: false,
+                    mic_enabled: false,
                     stats_enabled: self.show_overlay,
-                    active_monitor_label: if self.remote_active_label.is_empty() {
-                        "Monitor 1".into()
+                    forward_keys: self.forward_all_kb,
+                    mouse_policy,
+                    mouse_locked: self.pointer_lock.locked,
+                    monitors: self
+                        .remote_monitors
+                        .iter()
+                        .take(4)
+                        .map(|m| {
+                            if m.is_virtual {
+                                format!("Virtual {}x{}", m.width, m.height)
+                            } else if !m.name.is_empty() {
+                                m.name.clone()
+                            } else {
+                                m.id.clone()
+                            }
+                        })
+                        .collect(),
+                    active_monitor_idx,
+                    windows: self
+                        .remote_windows
+                        .iter()
+                        .take(4)
+                        .map(|w| {
+                            if !w.title.is_empty() {
+                                w.title.clone()
+                            } else {
+                                w.app_name.clone()
+                            }
+                        })
+                        .collect(),
+                    active_window_idx,
+                    active_target_label: if self.remote_active_label.is_empty() {
+                        "Primary / Virtual".into()
                     } else {
                         self.remote_active_label.clone()
                     },
                     inbox_label,
                     active_transfers,
+                    is_local_loopback: self.is_local_loopback,
+                    hovered: self.quick_menu_hovered,
                 };
-                render_quick_menu_overlay(&qdata)
+                let (surf, layout) = render_clickable_quick_menu(&qdata);
+                self.quick_menu_layout = layout;
+                surf
             } else if self.show_overlay {
                 let audio_label = if self.mute_speakers {
                     "Muted (Ctrl+Alt+A)".into()
@@ -598,6 +648,8 @@ impl WindowState {
                 render_stats_overlay(&ov_data)
             } else if let Some((title, detail, accent, _)) = &self.toast {
                 render_toast_overlay(title, detail, *accent)
+            } else if show_pill {
+                render_corner_pill_overlay(self.corner_pill_hovered)
             } else {
                 unreachable!()
             };
@@ -678,6 +730,188 @@ impl WindowState {
         }
     }
 
+    fn show_corner_pill_pref(&self) -> bool {
+        self.shared
+            .lock()
+            .ok()
+            .map(|g| g.ui_prefs.show_viewer_corner_pill)
+            .unwrap_or(false)
+    }
+
+    fn set_quick_menu_open(&mut self, open: bool) {
+        if self.quick_menu_open == open {
+            return;
+        }
+        self.quick_menu_open = open;
+        self.quick_menu_hovered = None;
+        if open {
+            self.left_btn_down = false;
+            self.ll_hook.uninstall();
+            self.pointer_lock.release();
+            self.rel_history.clear();
+            self.release_held();
+            self.cursor_cache.apply_now(false, false);
+            if !self.is_local_loopback {
+                let _ = self.to_net.send(ToNet::Ctrl(ClientMsg::ListCaptureSources));
+            }
+        } else if !self.is_local_loopback {
+            if self.forward_all_kb && self.focused {
+                let _ = self
+                    .ll_hook
+                    .install(self.hwnd, WM_APP_LL_KEY, self.ll_key_tx.clone());
+            }
+            self.pointer_lock
+                .sync_lock(self.hwnd, self.forward_input, self.focused);
+            self.cursor_cache
+                .apply_now(self.pointer_lock.locked, !self.is_local_loopback);
+        }
+        self.mark_overlay_dirty();
+        self.present_now();
+    }
+
+    fn handle_quick_menu_action(&mut self, action: QuickMenuAction) -> bool {
+        match action {
+            QuickMenuAction::Close => {
+                self.set_quick_menu_open(false);
+            }
+            QuickMenuAction::SetTargetFps(fps) if !self.is_local_loopback => {
+                self.target_fps_override = fps;
+                self.target_hz = if fps > 0 { fps.clamp(30, 144) } else { self.mon_hz };
+                let _ = self.to_net.send(ToNet::Ctrl(ClientMsg::SetVideoColorPrefs {
+                    target_refresh_mhz: self.target_hz * 1000,
+                    hdr_p010_supported: true,
+                    hdr_enabled: self.hdr_enabled,
+                }));
+                self.mark_overlay_dirty();
+                self.present_now();
+            }
+            QuickMenuAction::SetLowLatency(low) => {
+                let next = if low {
+                    PresentationMode::LowestLatency
+                } else {
+                    PresentationMode::Smooth
+                };
+                self.presenter.set_presentation_mode(next);
+                self.mark_overlay_dirty();
+                self.present_now();
+            }
+            QuickMenuAction::ToggleAudio => {
+                self.mute_speakers = !self.mute_speakers;
+                let _ = self.to_net.send(ToNet::MuteSpeakers(self.mute_speakers));
+                self.mark_overlay_dirty();
+                self.present_now();
+            }
+            QuickMenuAction::ToggleMic | QuickMenuAction::SetTargetFps(_) => {}
+            QuickMenuAction::ToggleHud => {
+                self.show_overlay = !self.show_overlay;
+                self.mark_overlay_dirty();
+                self.present_now();
+            }
+            QuickMenuAction::ToggleForwardKeys if !self.is_local_loopback => {
+                self.forward_all_kb = !self.forward_all_kb;
+                if self.forward_all_kb {
+                    self.forward_input = true;
+                }
+                self.mark_overlay_dirty();
+                self.present_now();
+            }
+            QuickMenuAction::ToggleForwardKeys => {}
+            QuickMenuAction::SetMousePolicy(pol) if !self.is_local_loopback => {
+                let next = match pol {
+                    1 => MouseModePolicy::ForceAbsolute,
+                    2 => MouseModePolicy::ForceRelative,
+                    _ => MouseModePolicy::Auto,
+                };
+                self.pointer_lock.policy = next;
+                let _ = self.to_net.send(ToNet::Ctrl(ClientMsg::SetMouseModePolicy(next)));
+                self.mark_overlay_dirty();
+                self.present_now();
+            }
+            QuickMenuAction::SetMousePolicy(_) => {}
+            QuickMenuAction::UnlockMouse => {
+                self.forward_input = false;
+                self.forward_all_kb = false;
+                self.ll_hook.uninstall();
+                self.pointer_lock.release();
+                self.rel_history.clear();
+                self.release_held();
+                self.cursor_cache.apply_now(false, !self.is_local_loopback);
+                self.set_quick_menu_open(false);
+                self.show_toast("Input", "Unlocked & paused (Ctrl+Alt+I to resume)", [56, 200, 140, 255]);
+                self.present_now();
+            }
+            QuickMenuAction::ForceResize => {
+                let _ = self.to_net.send(ToNet::Ctrl(ClientMsg::ForceResize));
+                self.set_quick_menu_open(false);
+                self.show_toast("Display", "Requested resize sync", [56, 152, 236, 255]);
+                self.present_now();
+            }
+            QuickMenuAction::RefreshSources if !self.is_local_loopback => {
+                let _ = self.to_net.send(ToNet::Ctrl(ClientMsg::ListCaptureSources));
+                self.mark_overlay_dirty();
+                self.present_now();
+            }
+            QuickMenuAction::RefreshSources => {}
+            QuickMenuAction::SelectMonitor(idx) if !self.is_local_loopback => {
+                if let Some(m) = self.remote_monitors.get(idx).cloned() {
+                    self.active_monitor_id = m.id.clone();
+                    self.active_window_hwnd = None;
+                    self.remote_active_label = if m.is_virtual {
+                        format!("Virtual {}x{}", m.width, m.height)
+                    } else if !m.name.is_empty() {
+                        m.name.clone()
+                    } else {
+                        m.id.clone()
+                    };
+                    let _ = self.to_net.send(ToNet::Ctrl(
+                        ClientMsg::SelectCaptureTarget(CaptureTarget::Monitor(m.id)),
+                    ));
+                    self.mark_overlay_dirty();
+                    self.present_now();
+                }
+            }
+            QuickMenuAction::SelectMonitor(_) => {}
+            QuickMenuAction::SelectWindow(idx) if !self.is_local_loopback => {
+                if let Some(w) = self.remote_windows.get(idx).cloned() {
+                    self.active_window_hwnd = Some(w.hwnd);
+                    self.active_monitor_id.clear();
+                    self.remote_active_label = format!("App: {}", w.title);
+                    let _ = self.to_net.send(ToNet::Ctrl(
+                        ClientMsg::SelectCaptureTarget(CaptureTarget::Window(w.hwnd)),
+                    ));
+                    self.mark_overlay_dirty();
+                    self.present_now();
+                }
+            }
+            QuickMenuAction::SelectWindow(_) => {}
+            QuickMenuAction::SendFile if !self.is_local_loopback => {
+                self.set_quick_menu_open(false);
+                self.open_file_picker_and_send();
+                self.present_now();
+            }
+            QuickMenuAction::SendFile => {}
+            QuickMenuAction::OpenInbox => {
+                self.set_quick_menu_open(false);
+                if let Some(mgr) = self.shared.lock().ok().and_then(|g| g.file_mgr.clone()) {
+                    reach_files::open_folder(&mgr.inbox_dir());
+                }
+                self.present_now();
+            }
+            QuickMenuAction::Disconnect => {
+                self.ll_hook.uninstall();
+                self.pointer_lock.release();
+                self.release_held();
+                self.stop.store(true, Ordering::Relaxed);
+                self.closed.store(true, Ordering::Relaxed);
+                unsafe {
+                    let _ = DestroyWindow(self.hwnd);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
     fn present_now(&mut self) {
         self.sync_overlay_and_title(false);
         let reconn = self
@@ -685,7 +919,11 @@ impl WindowState {
             .lock()
             .map(|g| g.reconnecting.is_some())
             .unwrap_or(false);
-        let show = reconn || self.quick_menu_open || self.show_overlay || self.toast.is_some();
+        let show = reconn
+            || self.quick_menu_open
+            || self.show_overlay
+            || self.toast.is_some()
+            || self.show_corner_pill_pref();
         let _ = self.presenter.present(self.preserve_aspect(), show);
     }
 }
@@ -837,11 +1075,11 @@ fn run_d3d11_window(
         hdr_enabled: prefs.hdr_enabled,
     }));
 
-    let default_show_hud = shared
+    let (default_show_hud, default_corner_pill) = shared
         .lock()
         .ok()
-        .map(|g| g.ui_prefs.default_show_hud)
-        .unwrap_or(false);
+        .map(|g| (g.ui_prefs.default_show_hud, g.ui_prefs.show_viewer_corner_pill))
+        .unwrap_or((false, false));
     let (ll_key_tx, ll_key_rx) = mpsc::channel::<(u16, bool)>();
     let mut state = Box::new(WindowState {
         hwnd,
@@ -867,6 +1105,10 @@ fn run_d3d11_window(
         mute_speakers: mute_initial,
         show_overlay: default_show_hud,
         quick_menu_open: false,
+        quick_menu_layout: QuickMenuLayout::default(),
+        quick_menu_hovered: None,
+        corner_pill_hovered: false,
+        last_corner_pill_pref: default_corner_pill,
         toast: None,
         last_completed_transfer_id: 0,
         simulate_fullscreen: false,
@@ -874,6 +1116,8 @@ fn run_d3d11_window(
         last_phys: (cw, ch),
         target_hz,
         default_target_hz: target_hz,
+        target_fps_override: prefs.target_fps,
+        mon_hz,
         display_scale_pct: prefs.display_scale_pct,
         hdr_enabled: prefs.hdr_enabled,
         last_sent_req: None,
@@ -889,13 +1133,15 @@ fn run_d3d11_window(
         last_mouse_px: (cw as i32 / 2, ch as i32 / 2),
         drag_out_probe_last: Instant::now() - Duration::from_secs(1),
         remote_monitors: Vec::new(),
+        remote_windows: Vec::new(),
         active_monitor_id: String::new(),
+        active_window_hwnd: None,
         remote_active_label: String::new(),
         last_title: String::new(),
         egui_ctx,
     });
     state.sync_overlay_and_title(true);
-    let _ = state.presenter.present(false, default_show_hud);
+    let _ = state.presenter.present(false, default_show_hud || default_corner_pill);
 
     let state_ptr = Box::into_raw(state);
     unsafe {
@@ -997,13 +1243,20 @@ extern "system" fn viewer_wnd_proc(
                         }
                         HostEvent::CaptureSources {
                             monitors,
+                            windows,
                             active_monitor_id,
+                            active_window_hwnd,
                             active_label,
                         } => {
                             st.remote_monitors = monitors;
+                            st.remote_windows = windows;
                             st.active_monitor_id = active_monitor_id;
+                            st.active_window_hwnd = active_window_hwnd;
                             st.remote_active_label = active_label;
                             st.sync_overlay_and_title(true);
+                            if st.quick_menu_open {
+                                st.present_now();
+                            }
                         }
                         HostEvent::DragOutOffer { offer_id, files } => {
                             if !st.is_local_loopback {
@@ -1140,8 +1393,12 @@ extern "system" fn viewer_wnd_proc(
             }
             WM_SETCURSOR => {
                 if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
-                    st.cursor_cache
-                        .apply_now(st.pointer_lock.locked, !st.is_local_loopback);
+                    if st.quick_menu_open {
+                        st.cursor_cache.apply_now(false, false);
+                    } else {
+                        st.cursor_cache
+                            .apply_now(st.pointer_lock.locked, !st.is_local_loopback);
+                    }
                     return LRESULT(1);
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -1154,9 +1411,11 @@ extern "system" fn viewer_wnd_proc(
                     let cw = (w & !1).clamp(320, 7680);
                     let ch = (h & !1).clamp(240, 4320);
                     if st.presenter.resize(cw, ch).is_ok() {
-                        if st.live_resize && (cw, ch) != st.last_phys {
+                        if (cw, ch) != st.last_phys {
                             st.last_phys = (cw, ch);
-                            st.last_resize_at = Some(Instant::now());
+                            if st.live_resize {
+                                st.last_resize_at = Some(Instant::now());
+                            }
                         }
                         if st.pointer_lock.locked && !st.is_local_loopback {
                             st.pointer_lock.sync_lock(hwnd, st.forward_input, st.focused);
@@ -1185,6 +1444,13 @@ extern "system" fn viewer_wnd_proc(
                     return LRESULT(0);
                 }
                 let mut need_present = false;
+                let pill_pref = st.show_corner_pill_pref();
+                if pill_pref != st.last_corner_pill_pref {
+                    st.last_corner_pill_pref = pill_pref;
+                    st.corner_pill_hovered = false;
+                    st.mark_overlay_dirty();
+                    need_present = true;
+                }
                 if let Some((_, _, _, created_at)) = &st.toast {
                     if created_at.elapsed() >= Duration::from_millis(3500) {
                         st.toast = None;
@@ -1290,6 +1556,45 @@ extern "system" fn viewer_wnd_proc(
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 st.last_mouse_px = (x, y);
+                if st.quick_menu_open {
+                    let next_hover = map_window_point_to_overlay(
+                        x as f32,
+                        y as f32,
+                        st.last_phys.0,
+                        st.last_phys.1,
+                        st.quick_menu_layout.width,
+                        st.quick_menu_layout.height,
+                        OverlayPlacement::Center,
+                    )
+                    .and_then(|(ox, oy)| st.quick_menu_layout.hit_test(ox, oy));
+                    if next_hover != st.quick_menu_hovered {
+                        st.quick_menu_hovered = next_hover;
+                        st.mark_overlay_dirty();
+                        st.present_now();
+                    }
+                    return LRESULT(0);
+                }
+                if !st.pointer_lock.locked
+                    && st.show_corner_pill_pref()
+                    && !st.show_overlay
+                    && st.toast.is_none()
+                {
+                    let over_pill = map_window_point_to_overlay(
+                        x as f32,
+                        y as f32,
+                        st.last_phys.0,
+                        st.last_phys.1,
+                        CORNER_PILL_WIDTH,
+                        CORNER_PILL_HEIGHT,
+                        OverlayPlacement::TopRight,
+                    )
+                    .is_some();
+                    if over_pill != st.corner_pill_hovered {
+                        st.corner_pill_hovered = over_pill;
+                        st.mark_overlay_dirty();
+                        st.present_now();
+                    }
+                }
                 if !st.tracking_leave && !st.is_local_loopback {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1330,17 +1635,48 @@ extern "system" fn viewer_wnd_proc(
             }
             WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
             | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP => {
+                if st.quick_menu_open {
+                    if msg == WM_LBUTTONDOWN {
+                        let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                        let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                        let hit = map_window_point_to_overlay(
+                            x as f32,
+                            y as f32,
+                            st.last_phys.0,
+                            st.last_phys.1,
+                            st.quick_menu_layout.width,
+                            st.quick_menu_layout.height,
+                            OverlayPlacement::Center,
+                        );
+                        if let Some((ox, oy)) = hit {
+                            if let Some(action) = st.quick_menu_layout.hit_test(ox, oy) {
+                                let _ = st.handle_quick_menu_action(action);
+                            }
+                        } else {
+                            st.set_quick_menu_open(false);
+                        }
+                    }
+                    return LRESULT(0);
+                }
                 if msg == WM_LBUTTONDOWN {
                     let x = (lparam.0 & 0xFFFF) as i16 as i32;
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                     if !st.pointer_lock.locked
-                        && !st.is_local_loopback
-                        && x >= (st.last_phys.0 as i32 - 44).max(0)
-                        && y <= 36
+                        && st.show_corner_pill_pref()
+                        && !st.show_overlay
+                        && st.toast.is_none()
+                        && map_window_point_to_overlay(
+                            x as f32,
+                            y as f32,
+                            st.last_phys.0,
+                            st.last_phys.1,
+                            CORNER_PILL_WIDTH,
+                            CORNER_PILL_HEIGHT,
+                            OverlayPlacement::TopRight,
+                        )
+                        .is_some()
                     {
-                        st.quick_menu_open = !st.quick_menu_open;
-                        st.mark_overlay_dirty();
-                        st.present_now();
+                        st.set_quick_menu_open(true);
                         return LRESULT(0);
                     }
                     st.left_btn_down = true;
@@ -1367,6 +1703,9 @@ extern "system" fn viewer_wnd_proc(
                 LRESULT(0)
             }
             WM_MOUSEWHEEL => {
+                if st.quick_menu_open {
+                    return LRESULT(0);
+                }
                 if st.forward_input {
                     let dy = ((wparam.0 >> 16) as u16 as i16) as i32;
                     if dy != 0 {
@@ -1376,6 +1715,9 @@ extern "system" fn viewer_wnd_proc(
                 LRESULT(0)
             }
             WM_MOUSEHWHEEL => {
+                if st.quick_menu_open {
+                    return LRESULT(0);
+                }
                 if st.forward_input {
                     let dx = ((wparam.0 >> 16) as u16 as i16) as i32;
                     if dx != 0 {
@@ -1412,9 +1754,7 @@ extern "system" fn viewer_wnd_proc(
                 if st.quick_menu_open && down && !repeat && !(ctrl_down && alt_down) {
                     let handled = match vk {
                         0x48 | 0x1B => {
-                            st.quick_menu_open = false;
-                            st.mark_overlay_dirty();
-                            st.present_now();
+                            st.set_quick_menu_open(false);
                             true
                         }
                         0x46 if !st.is_local_loopback => {
@@ -1549,9 +1889,7 @@ extern "system" fn viewer_wnd_proc(
                 if ctrl_down && alt_down && down && !repeat {
                     let handled = match vk {
                         0x48 => {
-                            st.quick_menu_open = !st.quick_menu_open;
-                            st.mark_overlay_dirty();
-                            st.present_now();
+                            st.set_quick_menu_open(!st.quick_menu_open);
                             true
                         }
                         0x46 if !st.is_local_loopback => {
@@ -1749,6 +2087,9 @@ extern "system" fn viewer_wnd_proc(
                     }
                 }
 
+                if st.quick_menu_open {
+                    return LRESULT(0);
+                }
                 if st.forward_input && !repeat {
                     if let Some(hid) = win_scancode_to_hid(sc, ext) {
                         if down {
@@ -2645,15 +2986,21 @@ async fn run_viewer_attempt(
                                             (String::new(), lbl)
                                         }
                                     };
+                                    let active_window_hwnd = match &active {
+                                        CaptureTarget::Window(hwnd) => Some(*hwnd),
+                                        CaptureTarget::Monitor(_) => None,
+                                    };
                                     if let Ok(mut sg) = shared.lock() {
                                         sg.remote_monitors = monitors.clone();
-                                        sg.remote_windows = windows;
+                                        sg.remote_windows = windows.clone();
                                         sg.remote_active_target = Some(active);
                                     }
                                     egui_ctx.request_repaint();
                                     let _ = host_ev_tx.send(HostEvent::CaptureSources {
                                         monitors,
+                                        windows,
                                         active_monitor_id: active_mon_id,
+                                        active_window_hwnd,
                                         active_label,
                                     });
                                     post_host_event(&hwnd_raw);

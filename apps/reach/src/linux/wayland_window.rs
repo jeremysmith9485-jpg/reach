@@ -17,8 +17,10 @@ use reach_files::{
 };
 use reach_input::{evdev_to_hid, HID_LEFT_META, HID_RIGHT_META};
 use reach_media::presenter_assets::{
-    render_quick_menu_overlay, render_reconnecting_overlay, render_stats_overlay,
-    render_toast_overlay, OverlaySurface, QuickMenuOverlayData, StatsOverlayData,
+    blend_overlay_into_bgra, map_window_point_to_overlay, render_clickable_quick_menu,
+    render_corner_pill_overlay, render_reconnecting_overlay, render_stats_overlay,
+    render_toast_overlay, OverlayPlacement, OverlaySurface, QuickMenuAction, QuickMenuLayout,
+    QuickMenuOverlayData, StatsOverlayData, CORNER_PILL_HEIGHT, CORNER_PILL_WIDTH,
 };
 use reach_media::{nvdec, DecodedFrame, ExternalNv12SlotDesc, VideoDecoder};
 use reach_net::fec::Reassembler;
@@ -27,7 +29,8 @@ use reach_net::reconnect::{DisconnectKind, ReconnectBackoff};
 use reach_net::ticket::ConnectionTicket;
 use reach_proto::control::{
     encode_frame, CaptureTarget, ClientCaps, ClientMsg, Codec, ColorTransfer, DisplayRequest,
-    DragFileMeta, FrameDecoder, HostMonitorInfo, HostMsg, MouseButton, MouseMode, MouseModePolicy,
+    DragFileMeta, FrameDecoder, HostMonitorInfo, HostMsg, HostWindowInfo, MouseButton, MouseMode,
+    MouseModePolicy,
 };
 use reach_proto::datagram::{self, DatagramKind, MouseAbs, MouseRel};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
@@ -306,11 +309,11 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
     let window_focused = Arc::new(AtomicBool::new(true));
     let is_live = matches!(mode, WindowMode::LiveStream { .. });
 
-    let default_show_hud = shared
+    let (default_show_hud, default_corner_pill) = shared
         .lock()
         .ok()
-        .map(|g| g.ui_prefs.default_show_hud)
-        .unwrap_or(false);
+        .map(|g| (g.ui_prefs.default_show_hud, g.ui_prefs.show_viewer_corner_pill))
+        .unwrap_or((false, false));
     let data_device_mgr = DataDeviceManagerState::bind(&globals, &qh).ok();
     let mut app = App {
         registry_state: RegistryState::new(&globals),
@@ -345,6 +348,11 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         presentation_mode,
         overlay_enabled: default_show_hud,
         quick_menu_open: false,
+        quick_menu_layout: QuickMenuLayout::default(),
+        quick_menu_hovered: None,
+        corner_pill_hovered: false,
+        was_locked_before_menu: false,
+        last_corner_pill_pref: default_corner_pill,
         toast: None,
         reconnecting: None,
         last_completed_transfer_id: 0,
@@ -385,7 +393,9 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         stream_hdr: false,
         base_host_name: String::new(),
         remote_monitors: Vec::new(),
+        remote_windows: Vec::new(),
         active_monitor_id: String::new(),
+        active_window_hwnd: None,
         remote_active_label: String::new(),
         to_net: None,
         audio_muted: audio_muted.clone(),
@@ -1864,6 +1874,11 @@ struct App {
     presentation_mode: PresentationMode,
     overlay_enabled: bool,
     quick_menu_open: bool,
+    quick_menu_layout: QuickMenuLayout,
+    quick_menu_hovered: Option<QuickMenuAction>,
+    corner_pill_hovered: bool,
+    was_locked_before_menu: bool,
+    last_corner_pill_pref: bool,
     toast: Option<(String, String, [u8; 4], Instant)>,
     reconnecting: Option<(u32, u64, String)>,
     last_completed_transfer_id: u64,
@@ -1904,7 +1919,9 @@ struct App {
     stream_hdr: bool,
     base_host_name: String,
     remote_monitors: Vec<HostMonitorInfo>,
+    remote_windows: Vec<HostWindowInfo>,
     active_monitor_id: String,
+    active_window_hwnd: Option<u64>,
     remote_active_label: String,
     to_net: Option<mpsc::Sender<WaylandToNet>>,
     audio_muted: Arc<AtomicBool>,
@@ -2026,9 +2043,18 @@ impl App {
                         (String::new(), lbl)
                     }
                 };
+                let active_window_hwnd = match &active {
+                    CaptureTarget::Window(hwnd) => Some(*hwnd),
+                    CaptureTarget::Monitor(_) => None,
+                };
                 self.remote_monitors = monitors.clone();
+                self.remote_windows = windows.clone();
                 self.active_monitor_id = mon_id;
+                self.active_window_hwnd = active_window_hwnd;
                 self.remote_active_label = label.clone();
+                if self.quick_menu_open {
+                    self.overlay_dirty = true;
+                }
                 if !self.base_host_name.is_empty() {
                     self.window
                         .set_title(&format!("Reach — {} [{label}]", self.base_host_name));
@@ -2168,6 +2194,34 @@ impl App {
 
     fn apply_cursor(&mut self) {
         let Some(pointer) = self.pointer.clone() else { return };
+        if self.quick_menu_open {
+            // Always show a visible crisp local arrow pointer over the clickable overlay.
+            let s = CURSOR_TEST_SIZE;
+            if let Ok((buffer, canvas)) =
+                self.cursor_pool.create_buffer(s, s, s * 4, wl_shm::Format::Argb8888)
+            {
+                for (i, px) in canvas.chunks_exact_mut(4).enumerate() {
+                    let x = (i as i32) % s;
+                    let y = (i as i32) / s;
+                    let inside = x <= y && x + y / 2 < 20 && y < 26;
+                    let edge = inside && (x == 0 || x == y || y == 25 || x + y / 2 >= 19);
+                    let argb: u32 = if edge {
+                        0xff_00_00_00
+                    } else if inside {
+                        0xff_ff_ff_ff
+                    } else {
+                        0x00_00_00_00
+                    };
+                    px.copy_from_slice(&argb.to_le_bytes());
+                }
+                let _ = buffer.attach_to(&self.cursor_surface);
+                self.cursor_surface.damage_buffer(0, 0, s, s);
+                self.cursor_surface.commit();
+                self.current_cursor_buf = Some(buffer);
+                pointer.set_cursor(self.enter_serial, Some(&self.cursor_surface), 0, 0);
+            }
+            return;
+        }
         if self.pointer_lock_wanted || (self.is_live && self.cursor_hidden) {
             pointer.set_cursor(self.enter_serial, None, 0, 0);
             return;
@@ -2363,18 +2417,173 @@ impl App {
             .ok();
     }
 
-    fn build_quick_menu_data(&self) -> QuickMenuOverlayData {
-        let mouse_mode_label = if self.pointer_lock_wanted {
-            if self.locked_active {
-                "Relative (Locked)"
-            } else {
-                "Relative (Pending)"
-            }
-        } else {
-            "Absolute"
+    fn show_corner_pill_pref(&self) -> bool {
+        self.shared
+            .lock()
+            .ok()
+            .map(|g| g.ui_prefs.show_viewer_corner_pill)
+            .unwrap_or(false)
+    }
+
+    fn set_quick_menu_open(&mut self, open: bool, qh: &QueueHandle<Self>) {
+        if self.quick_menu_open == open {
+            return;
         }
-        .to_string();
-        let active_monitor_label = self
+        self.quick_menu_open = open;
+        self.quick_menu_hovered = None;
+        if open {
+            self.was_locked_before_menu = self.pointer_lock_wanted;
+            self.left_button_down = false;
+            self.set_pointer_lock(false, qh);
+            if self.is_live {
+                self.send_ctrl(ClientMsg::ReleaseAll);
+                self.send_ctrl(ClientMsg::ListCaptureSources);
+            }
+        } else if self.was_locked_before_menu && self.policy != MouseModePolicy::ForceAbsolute {
+            self.set_pointer_lock(true, qh);
+        }
+        self.apply_cursor();
+        self.overlay_dirty = true;
+        if self.is_live {
+            self.draw_live(qh);
+        }
+    }
+
+    fn handle_quick_menu_action(&mut self, action: QuickMenuAction, qh: &QueueHandle<Self>) {
+        match action {
+            QuickMenuAction::Close => self.set_quick_menu_open(false, qh),
+            QuickMenuAction::SetTargetFps(fps) => {
+                self.target_fps_override = fps;
+                let eff = self.effective_refresh_mhz();
+                self.send_ctrl(ClientMsg::SetVideoColorPrefs {
+                    target_refresh_mhz: eff,
+                    hdr_p010_supported: true,
+                    hdr_enabled: self.hdr_enabled,
+                });
+                self.overlay_dirty = true;
+                self.draw_live(qh);
+            }
+            QuickMenuAction::SetLowLatency(low) => {
+                let want = if low {
+                    PresentationMode::LowestLatency
+                } else {
+                    PresentationMode::Smooth
+                };
+                if self.presentation_mode != want {
+                    self.toggle_presentation_mode(qh);
+                }
+            }
+            QuickMenuAction::ToggleAudio => {
+                let next = !self.audio_muted.load(Ordering::Relaxed);
+                self.audio_muted.store(next, Ordering::Release);
+                self.overlay_dirty = true;
+                self.draw_live(qh);
+            }
+            QuickMenuAction::ToggleMic => {
+                let next = !self.mic_enabled.load(Ordering::Relaxed);
+                self.mic_enabled.store(next, Ordering::Release);
+                self.send_ctrl(ClientMsg::MicEnable {
+                    enabled: next,
+                    sample_rate: reach_media::audio::MIC_SAMPLE_RATE,
+                    channels: 1,
+                });
+                self.overlay_dirty = true;
+                self.draw_live(qh);
+            }
+            QuickMenuAction::ToggleHud => {
+                self.overlay_enabled = !self.overlay_enabled;
+                self.overlay_dirty = true;
+                self.draw_live(qh);
+            }
+            QuickMenuAction::ToggleForwardKeys => {
+                self.forward_super = !self.forward_super;
+                self.overlay_dirty = true;
+                self.draw_live(qh);
+            }
+            QuickMenuAction::SetMousePolicy(pol) => {
+                self.policy = match pol {
+                    1 => MouseModePolicy::ForceAbsolute,
+                    2 => MouseModePolicy::ForceRelative,
+                    _ => MouseModePolicy::Auto,
+                };
+                self.was_locked_before_menu = matches!(self.policy, MouseModePolicy::ForceRelative);
+                self.send_ctrl(ClientMsg::SetMouseModePolicy(self.policy));
+                self.overlay_dirty = true;
+                self.draw_live(qh);
+            }
+            QuickMenuAction::UnlockMouse => {
+                self.policy = MouseModePolicy::Auto;
+                self.was_locked_before_menu = false;
+                self.set_pointer_lock(false, qh);
+                self.send_ctrl(ClientMsg::SetMouseModePolicy(self.policy));
+                self.set_quick_menu_open(false, qh);
+                self.show_toast("Cursor", "Unlocked to Hyprland", [56, 200, 140, 255]);
+                self.draw_live(qh);
+            }
+            QuickMenuAction::ForceResize => {
+                self.send_ctrl(ClientMsg::ForceResize);
+                self.set_quick_menu_open(false, qh);
+                self.show_toast("Display", "Requested window resize sync", [56, 152, 236, 255]);
+                self.draw_live(qh);
+            }
+            QuickMenuAction::RefreshSources => {
+                self.send_ctrl(ClientMsg::ListCaptureSources);
+                self.overlay_dirty = true;
+                self.draw_live(qh);
+            }
+            QuickMenuAction::SelectMonitor(idx) => {
+                if let Some(m) = self.remote_monitors.get(idx).cloned() {
+                    self.active_monitor_id = m.id.clone();
+                    self.active_window_hwnd = None;
+                    self.remote_active_label = if m.is_virtual {
+                        format!("Virtual {}x{}", m.width, m.height)
+                    } else if !m.name.is_empty() {
+                        m.name.clone()
+                    } else {
+                        m.id.clone()
+                    };
+                    self.send_ctrl(ClientMsg::SelectCaptureTarget(CaptureTarget::Monitor(m.id)));
+                    self.overlay_dirty = true;
+                    self.draw_live(qh);
+                }
+            }
+            QuickMenuAction::SelectWindow(idx) => {
+                if let Some(w) = self.remote_windows.get(idx).cloned() {
+                    self.active_window_hwnd = Some(w.hwnd);
+                    self.active_monitor_id.clear();
+                    self.remote_active_label = format!("App: {}", w.title);
+                    self.send_ctrl(ClientMsg::SelectCaptureTarget(CaptureTarget::Window(w.hwnd)));
+                    self.overlay_dirty = true;
+                    self.draw_live(qh);
+                }
+            }
+            QuickMenuAction::SendFile => {
+                self.set_quick_menu_open(false, qh);
+                self.open_file_picker_and_send();
+                self.draw_live(qh);
+            }
+            QuickMenuAction::OpenInbox => {
+                self.set_quick_menu_open(false, qh);
+                if let Some(mgr) = self.shared.lock().ok().and_then(|g| g.file_mgr.clone()) {
+                    reach_files::open_folder(&mgr.inbox_dir());
+                }
+                self.draw_live(qh);
+            }
+            QuickMenuAction::Disconnect => {
+                self.exit = true;
+            }
+        }
+    }
+
+    fn build_quick_menu_data(&self) -> QuickMenuOverlayData {
+        let active_monitor_idx = self
+            .remote_monitors
+            .iter()
+            .position(|m| !self.active_monitor_id.is_empty() && m.id == self.active_monitor_id);
+        let active_window_idx = self
+            .active_window_hwnd
+            .and_then(|h| self.remote_windows.iter().position(|w| w.hwnd == h));
+        let active_target_label = self
             .remote_monitors
             .iter()
             .find(|m| m.id == self.active_monitor_id)
@@ -2383,7 +2592,7 @@ impl App {
             .or_else(|| {
                 (!self.remote_active_label.is_empty()).then(|| self.remote_active_label.clone())
             })
-            .unwrap_or_else(|| "Monitor 1".into());
+            .unwrap_or_else(|| "Primary / Virtual".into());
         let (inbox_label, active_transfers) = self
             .shared
             .lock()
@@ -2399,6 +2608,11 @@ impl App {
                 (name, m.active_count())
             })
             .unwrap_or_else(|| ("Reach Inbox".into(), 0));
+        let mouse_policy = match self.policy {
+            MouseModePolicy::Auto => 0,
+            MouseModePolicy::ForceAbsolute => 1,
+            MouseModePolicy::ForceRelative => 2,
+        };
         QuickMenuOverlayData {
             host_name: if self.base_host_name.is_empty() {
                 "Reach Host".into()
@@ -2411,22 +2625,50 @@ impl App {
                 self.latest_stats.path_label.clone()
             },
             is_direct: self.latest_stats.is_direct,
-            audio_muted: self.audio_muted.load(Ordering::Relaxed),
-            mic_enabled: self.mic_enabled.load(Ordering::Relaxed),
+            rtt_ms: self.latest_stats.rtt_ms,
+            target_fps: self.target_fps_override,
+            stream_fps: self.latest_stats.fps as u32,
             low_latency_mode: self.presentation_mode == PresentationMode::LowestLatency,
-            target_fps_label: {
-                let eff_hz = self.effective_refresh_mhz() / 1000;
-                if eff_hz <= 30 {
-                    "30 (Stability)".into()
-                } else {
-                    format!("{eff_hz} Hz")
-                }
-            },
-            mouse_mode_label,
+            audio_muted: self.audio_muted.load(Ordering::Relaxed),
+            mic_supported: true,
+            mic_enabled: self.mic_enabled.load(Ordering::Relaxed),
             stats_enabled: self.overlay_enabled,
-            active_monitor_label,
+            forward_keys: self.forward_super,
+            mouse_policy,
+            mouse_locked: self.locked_active || self.was_locked_before_menu,
+            monitors: self
+                .remote_monitors
+                .iter()
+                .take(4)
+                .map(|m| {
+                    if m.is_virtual {
+                        format!("Virtual {}x{}", m.width, m.height)
+                    } else if !m.name.is_empty() {
+                        m.name.clone()
+                    } else {
+                        m.id.clone()
+                    }
+                })
+                .collect(),
+            active_monitor_idx,
+            windows: self
+                .remote_windows
+                .iter()
+                .take(4)
+                .map(|w| {
+                    if !w.title.is_empty() {
+                        w.title.clone()
+                    } else {
+                        w.app_name.clone()
+                    }
+                })
+                .collect(),
+            active_window_idx,
+            active_target_label,
             inbox_label,
             active_transfers,
+            is_local_loopback: !self.is_live,
+            hovered: self.quick_menu_hovered,
         }
     }
 
@@ -2492,10 +2734,17 @@ impl App {
                 }
                 DecodedFrame::Bgra(_) => "BGRA GPU",
             };
+            let show_pill = self.show_corner_pill_pref();
+            if show_pill != self.last_corner_pill_pref {
+                self.last_corner_pill_pref = show_pill;
+                self.corner_pill_hovered = false;
+                self.overlay_dirty = true;
+            }
             let want_overlay = self.reconnecting.is_some()
                 || self.quick_menu_open
                 || self.overlay_enabled
-                || self.toast.is_some();
+                || self.toast.is_some()
+                || show_pill;
             let mut ov_dirty = self.overlay_dirty;
             if want_overlay && (self.overlay_dirty || self.overlay_surface.is_none()) {
                 let surface = if let Some((attempt, rem, detail)) = &self.reconnecting {
@@ -2507,12 +2756,16 @@ impl App {
                     render_reconnecting_overlay(host_lbl, *attempt, *rem, detail)
                 } else if self.quick_menu_open {
                     let qdata = self.build_quick_menu_data();
-                    render_quick_menu_overlay(&qdata)
+                    let (surf, layout) = render_clickable_quick_menu(&qdata);
+                    self.quick_menu_layout = layout;
+                    surf
                 } else if self.overlay_enabled {
                     let data = self.build_overlay_data(color_path);
                     render_stats_overlay(&data)
                 } else if let Some((title, detail, accent, _)) = &self.toast {
                     render_toast_overlay(title, detail, *accent)
+                } else if show_pill {
+                    render_corner_pill_overlay(self.corner_pill_hovered)
                 } else {
                     unreachable!()
                 };
@@ -2593,6 +2846,41 @@ impl App {
         };
         let n = canvas.len().min(frame.data.len());
         canvas[..n].copy_from_slice(&frame.data[..n]);
+        let show_pill = self.show_corner_pill_pref();
+        let want_overlay = self.reconnecting.is_some()
+            || self.quick_menu_open
+            || self.overlay_enabled
+            || self.toast.is_some()
+            || show_pill;
+        if want_overlay {
+            if self.overlay_dirty || self.overlay_surface.is_none() {
+                let surface = if let Some((attempt, rem, detail)) = &self.reconnecting {
+                    let host_lbl = if self.base_host_name.is_empty() {
+                        "Host"
+                    } else {
+                        &self.base_host_name
+                    };
+                    render_reconnecting_overlay(host_lbl, *attempt, *rem, detail)
+                } else if self.quick_menu_open {
+                    let qdata = self.build_quick_menu_data();
+                    let (surf, layout) = render_clickable_quick_menu(&qdata);
+                    self.quick_menu_layout = layout;
+                    surf
+                } else if self.overlay_enabled {
+                    let data = self.build_overlay_data("wl_shm");
+                    render_stats_overlay(&data)
+                } else if let Some((title, detail, accent, _)) = &self.toast {
+                    render_toast_overlay(title, detail, *accent)
+                } else {
+                    render_corner_pill_overlay(self.corner_pill_hovered)
+                };
+                self.overlay_surface = Some(surface);
+                self.overlay_dirty = false;
+            }
+            if let Some(ov) = self.overlay_surface.as_ref() {
+                blend_overlay_into_bgra(canvas, w, h, ov);
+            }
+        }
         let surface = self.window.wl_surface();
         if let Some(vp) = &self.viewport {
             vp.set_destination(self.logical.0 as i32, self.logical.1 as i32);
@@ -2967,6 +3255,50 @@ impl PointerHandler for App {
                 }
                 PointerEventKind::Motion { .. } => {
                     self.last_cursor_logical = ev.position;
+                    let scale = self.scale120 as f32 / 120.0;
+                    let px = ev.position.0 as f32 * scale;
+                    let py = ev.position.1 as f32 * scale;
+                    let (pw, ph) = self.physical();
+                    if self.is_live && self.quick_menu_open {
+                        let next_hover = map_window_point_to_overlay(
+                            px,
+                            py,
+                            pw,
+                            ph,
+                            self.quick_menu_layout.width,
+                            self.quick_menu_layout.height,
+                            OverlayPlacement::Center,
+                        )
+                        .and_then(|(ox, oy)| self.quick_menu_layout.hit_test(ox, oy));
+                        if next_hover != self.quick_menu_hovered {
+                            self.quick_menu_hovered = next_hover;
+                            self.overlay_dirty = true;
+                            self.draw_live(qh);
+                        }
+                        continue;
+                    }
+                    if self.is_live
+                        && !self.pointer_lock_wanted
+                        && self.show_corner_pill_pref()
+                        && !self.overlay_enabled
+                        && self.toast.is_none()
+                    {
+                        let over_pill = map_window_point_to_overlay(
+                            px,
+                            py,
+                            pw,
+                            ph,
+                            CORNER_PILL_WIDTH,
+                            CORNER_PILL_HEIGHT,
+                            OverlayPlacement::TopRight,
+                        )
+                        .is_some();
+                        if over_pill != self.corner_pill_hovered {
+                            self.corner_pill_hovered = over_pill;
+                            self.overlay_dirty = true;
+                            self.draw_live(qh);
+                        }
+                    }
                     if !self.pointer_lock_wanted {
                         self.offline_abs_events += 1;
                         if self.is_live {
@@ -2998,16 +3330,50 @@ impl PointerHandler for App {
                 PointerEventKind::Press { button, serial, .. }
                 | PointerEventKind::Release { button, serial, .. } => {
                     let down = matches!(ev.kind, PointerEventKind::Press { .. });
+                    let scale = self.scale120 as f32 / 120.0;
+                    let px = self.last_cursor_logical.0 as f32 * scale;
+                    let py = self.last_cursor_logical.1 as f32 * scale;
+                    let (pw, ph) = self.physical();
+                    if self.is_live && self.quick_menu_open {
+                        if button == BTN_LEFT && down {
+                            let hit = map_window_point_to_overlay(
+                                px,
+                                py,
+                                pw,
+                                ph,
+                                self.quick_menu_layout.width,
+                                self.quick_menu_layout.height,
+                                OverlayPlacement::Center,
+                            );
+                            if let Some((ox, oy)) = hit {
+                                if let Some(action) = self.quick_menu_layout.hit_test(ox, oy) {
+                                    self.handle_quick_menu_action(action, qh);
+                                }
+                            } else {
+                                self.set_quick_menu_open(false, qh);
+                            }
+                        }
+                        continue;
+                    }
                     if self.is_live
                         && !self.pointer_lock_wanted
                         && button == BTN_LEFT
                         && down
-                        && self.last_cursor_logical.0 >= (self.logical.0 as f64 - 44.0)
-                        && self.last_cursor_logical.1 <= 36.0
+                        && self.show_corner_pill_pref()
+                        && !self.overlay_enabled
+                        && self.toast.is_none()
+                        && map_window_point_to_overlay(
+                            px,
+                            py,
+                            pw,
+                            ph,
+                            CORNER_PILL_WIDTH,
+                            CORNER_PILL_HEIGHT,
+                            OverlayPlacement::TopRight,
+                        )
+                        .is_some()
                     {
-                        self.quick_menu_open = !self.quick_menu_open;
-                        self.overlay_dirty = true;
-                        self.draw_live(qh);
+                        self.set_quick_menu_open(true, qh);
                         continue;
                     }
                     if button == BTN_LEFT {
@@ -3029,6 +3395,9 @@ impl PointerHandler for App {
                     }
                 }
                 PointerEventKind::Axis { ref horizontal, ref vertical, .. } => {
+                    if self.is_live && self.quick_menu_open {
+                        continue;
+                    }
                     let dy = if vertical.value120 != 0 {
                         -vertical.value120
                     } else {
@@ -3149,9 +3518,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                 if app.is_live && down && app.quick_menu_open && !(app.held_ctrl && app.held_alt) {
                     match key {
                         KEY_H | KEY_ESC => {
-                            app.quick_menu_open = false;
-                            app.overlay_dirty = true;
-                            app.draw_live(qh);
+                            app.set_quick_menu_open(false, qh);
                             return;
                         }
                         KEY_F => {
@@ -3294,11 +3661,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                 if down && app.held_ctrl && app.held_alt {
                     match key {
                         KEY_H => {
-                            app.quick_menu_open = !app.quick_menu_open;
-                            app.overlay_dirty = true;
-                            if app.is_live {
-                                app.draw_live(qh);
-                            }
+                            app.set_quick_menu_open(!app.quick_menu_open, qh);
                             return;
                         }
                         KEY_F if app.is_live => {
@@ -3467,6 +3830,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                 }
 
                 if app.is_live {
+                    if app.quick_menu_open {
+                        return;
+                    }
                     if let Some(usage) = evdev_to_hid(key) {
                         let is_super = usage == HID_LEFT_META || usage == HID_RIGHT_META;
                         if is_super && !(app.forward_super || app.pointer_lock_wanted) {

@@ -266,20 +266,90 @@ impl Default for StatsOverlayData {
     }
 }
 
+pub const CORNER_PILL_WIDTH: u32 = 88;
+pub const CORNER_PILL_HEIGHT: u32 = 28;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverlayPlacement {
+    #[default]
+    TopLeft,
+    TopRight,
+    Center,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickMenuAction {
+    Close,
+    SetTargetFps(u32),   // 0 = Auto, 30, 60, 120
+    SetLowLatency(bool), // true = Low-Latency, false = Smooth VSync
+    ToggleAudio,
+    ToggleMic,
+    ToggleHud,
+    ToggleForwardKeys,
+    SetMousePolicy(u8), // 0 = Auto, 1 = ForceAbsolute, 2 = ForceRelative
+    UnlockMouse,
+    ForceResize,
+    RefreshSources,
+    SelectMonitor(usize),
+    SelectWindow(usize),
+    SendFile,
+    OpenInbox,
+    Disconnect,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuickMenuHitBox {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub action: QuickMenuAction,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct QuickMenuLayout {
+    pub width: u32,
+    pub height: u32,
+    pub buttons: Vec<QuickMenuHitBox>,
+}
+
+impl QuickMenuLayout {
+    pub fn hit_test(&self, ox: u32, oy: u32) -> Option<QuickMenuAction> {
+        self.buttons.iter().find_map(|b| {
+            if ox >= b.x && ox < b.x + b.w && oy >= b.y && oy < b.y + b.h {
+                Some(b.action)
+            } else {
+                None
+            }
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct QuickMenuOverlayData {
     pub host_name: String,
     pub path_label: String,
     pub is_direct: bool,
-    pub audio_muted: bool,
-    pub mic_enabled: bool,
+    pub rtt_ms: f64,
+    pub target_fps: u32,
+    pub stream_fps: u32,
     pub low_latency_mode: bool,
-    pub target_fps_label: String,
-    pub mouse_mode_label: String,
+    pub audio_muted: bool,
+    pub mic_supported: bool,
+    pub mic_enabled: bool,
     pub stats_enabled: bool,
-    pub active_monitor_label: String,
+    pub forward_keys: bool,
+    pub mouse_policy: u8,
+    pub mouse_locked: bool,
+    pub monitors: Vec<String>,
+    pub active_monitor_idx: Option<usize>,
+    pub windows: Vec<String>,
+    pub active_window_idx: Option<usize>,
+    pub active_target_label: String,
     pub inbox_label: String,
     pub active_transfers: usize,
+    pub is_local_loopback: bool,
+    pub hovered: Option<QuickMenuAction>,
 }
 
 #[derive(Debug, Clone)]
@@ -287,12 +357,334 @@ pub struct OverlaySurface {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    pub placement: OverlayPlacement,
+}
+
+/// Compute overlay destination rectangle `[x0, y0, x1, y1]` in swapchain/window physical pixels.
+pub fn compute_overlay_rect_px(
+    ov_w: u32,
+    ov_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    placement: OverlayPlacement,
+) -> [f32; 4] {
+    let dw = dst_w.max(1) as f32;
+    let dh = dst_h.max(1) as f32;
+    let ow = ov_w.max(1) as f32;
+    let oh = ov_h.max(1) as f32;
+    let pad = 14.0f32.min(dw * 0.04).min(dh * 0.04);
+    let max_w = (dw - pad * 2.0).max(32.0);
+    let max_h = (dh - pad * 2.0).max(24.0);
+    let scale = (max_w / ow).min(max_h / oh).min(1.0);
+    let draw_w = ow * scale;
+    let draw_h = oh * scale;
+    let (x0, y0) = match placement {
+        OverlayPlacement::TopLeft => (pad, pad),
+        OverlayPlacement::TopRight => ((dw - pad - draw_w).max(pad), pad),
+        OverlayPlacement::Center => (((dw - draw_w) * 0.5).max(pad), ((dh - draw_h) * 0.5).max(pad)),
+    };
+    [x0, y0, x0 + draw_w, y0 + draw_h]
+}
+
+/// Compute normalized `[x0, y0, x1, y1]` overlay rectangle for GPU shaders.
+pub fn compute_overlay_rect_norm(
+    ov_w: u32,
+    ov_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    placement: OverlayPlacement,
+) -> [f32; 4] {
+    let r = compute_overlay_rect_px(ov_w, ov_h, dst_w, dst_h, placement);
+    let dw = dst_w.max(1) as f32;
+    let dh = dst_h.max(1) as f32;
+    [r[0] / dw, r[1] / dh, r[2] / dw, r[3] / dh]
+}
+
+/// Map a window/surface physical pixel coordinate `(win_x, win_y)` into overlay texture pixels.
+pub fn map_window_point_to_overlay(
+    win_x: f32,
+    win_y: f32,
+    win_w: u32,
+    win_h: u32,
+    ov_w: u32,
+    ov_h: u32,
+    placement: OverlayPlacement,
+) -> Option<(u32, u32)> {
+    if ov_w == 0 || ov_h == 0 {
+        return None;
+    }
+    let r = compute_overlay_rect_px(ov_w, ov_h, win_w, win_h, placement);
+    if win_x < r[0] || win_x >= r[2] || win_y < r[1] || win_y >= r[3] {
+        return None;
+    }
+    let span_x = (r[2] - r[0]).max(1e-3);
+    let span_y = (r[3] - r[1]).max(1e-3);
+    let ox = (((win_x - r[0]) / span_x) * ov_w as f32).floor() as i64;
+    let oy = (((win_y - r[1]) / span_y) * ov_h as f32).floor() as i64;
+    if ox >= 0 && ox < ov_w as i64 && oy >= 0 && oy < ov_h as i64 {
+        Some((ox as u32, oy as u32))
+    } else {
+        None
+    }
+}
+
+/// Alpha-blend an RGBA8 overlay surface onto a `BGRA8`/`XRGB8888` software framebuffer (`wl_shm`).
+pub fn blend_overlay_into_bgra(
+    dst_bgra: &mut [u8],
+    dst_w: u32,
+    dst_h: u32,
+    ov: &OverlaySurface,
+) {
+    if ov.width == 0 || ov.height == 0 || dst_w == 0 || dst_h == 0 {
+        return;
+    }
+    let r = compute_overlay_rect_px(ov.width, ov.height, dst_w, dst_h, ov.placement);
+    let x0 = (r[0].floor().max(0.0) as u32).min(dst_w);
+    let y0 = (r[1].floor().max(0.0) as u32).min(dst_h);
+    let x1 = (r[2].ceil().max(0.0) as u32).min(dst_w);
+    let y1 = (r[3].ceil().max(0.0) as u32).min(dst_h);
+    let span_x = (r[2] - r[0]).max(1e-3);
+    let span_y = (r[3] - r[1]).max(1e-3);
+    let max_bytes = (dst_w as usize) * (dst_h as usize) * 4;
+    if dst_bgra.len() < max_bytes {
+        return;
+    }
+    for dy in y0..y1 {
+        let sy = ((((dy as f32 - r[1]) / span_y) * ov.height as f32) as u32).min(ov.height - 1);
+        for dx in x0..x1 {
+            let sx = ((((dx as f32 - r[0]) / span_x) * ov.width as f32) as u32).min(ov.width - 1);
+            let s_idx = ((sy * ov.width + sx) * 4) as usize;
+            let sa = ov.rgba[s_idx + 3] as u32;
+            if sa == 0 {
+                continue;
+            }
+            let d_idx = ((dy * dst_w + dx) * 4) as usize;
+            let inv_a = 255 - sa;
+            let sr = ov.rgba[s_idx] as u32;
+            let sg = ov.rgba[s_idx + 1] as u32;
+            let sb = ov.rgba[s_idx + 2] as u32;
+            let db = dst_bgra[d_idx] as u32;
+            let dg = dst_bgra[d_idx + 1] as u32;
+            let dr = dst_bgra[d_idx + 2] as u32;
+            dst_bgra[d_idx] = ((sb * sa + db * inv_a) / 255) as u8;
+            dst_bgra[d_idx + 1] = ((sg * sa + dg * inv_a) / 255) as u8;
+            dst_bgra[d_idx + 2] = ((sr * sa + dr * inv_a) / 255) as u8;
+            dst_bgra[d_idx + 3] = 255;
+        }
+    }
+}
+
+fn fill_rounded_rect(
+    rgba: &mut [u8],
+    surf_w: u32,
+    surf_h: u32,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    radius: u32,
+    fill: [u8; 4],
+    border: Option<[u8; 4]>,
+) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let rad = radius.min(w / 2).min(h / 2) as f32;
+    let x_end = (x + w).min(surf_w);
+    let y_end = (y + h).min(surf_h);
+    let fx0 = x as f32;
+    let fy0 = y as f32;
+    let fx1 = (x + w) as f32;
+    let fy1 = (y + h) as f32;
+
+    for py in y..y_end {
+        let cy = py as f32 + 0.5;
+        for px in x..x_end {
+            let cx = px as f32 + 0.5;
+            let corner_dx = if cx < fx0 + rad {
+                (fx0 + rad) - cx
+            } else if cx > fx1 - rad {
+                cx - (fx1 - rad)
+            } else {
+                0.0
+            };
+            let corner_dy = if cy < fy0 + rad {
+                (fy0 + rad) - cy
+            } else if cy > fy1 - rad {
+                cy - (fy1 - rad)
+            } else {
+                0.0
+            };
+            let dist = (corner_dx * corner_dx + corner_dy * corner_dy).sqrt();
+            if rad > 0.0 && dist > rad + 0.15 {
+                continue;
+            }
+            let is_border = if let Some(_bc) = border {
+                if rad > 0.0 && (corner_dx > 0.0 || corner_dy > 0.0) {
+                    dist >= rad - 1.05
+                } else {
+                    px == x || py == y || px + 1 == x + w || py + 1 == y + h
+                }
+            } else {
+                false
+            };
+            let color = if is_border { border.unwrap() } else { fill };
+            let idx = ((py * surf_w + px) * 4) as usize;
+            if color[3] == 255 || rgba[idx + 3] == 0 {
+                rgba[idx..idx + 4].copy_from_slice(&color);
+            } else {
+                let sa = color[3] as u32;
+                let da = rgba[idx + 3] as u32;
+                let out_a = sa + da * (255 - sa) / 255;
+                if out_a > 0 {
+                    for c in 0..3 {
+                        let sc = color[c] as u32;
+                        let dc = rgba[idx + c] as u32;
+                        rgba[idx + c] =
+                            ((sc * sa + dc * da * (255 - sa) / 255) / out_a).min(255) as u8;
+                    }
+                    rgba[idx + 3] = out_a.min(255) as u8;
+                }
+            }
+        }
+    }
+}
+
+fn draw_dot(
+    rgba: &mut [u8],
+    surf_w: u32,
+    surf_h: u32,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    color: [u8; 4],
+) {
+    let x0 = (cx - radius).floor().max(0.0) as u32;
+    let y0 = (cy - radius).floor().max(0.0) as u32;
+    let x1 = ((cx + radius).ceil().max(0.0) as u32).min(surf_w);
+    let y1 = ((cy + radius).ceil().max(0.0) as u32).min(surf_h);
+    let r2 = radius * radius;
+    for py in y0..y1 {
+        let dy = py as f32 + 0.5 - cy;
+        for px in x0..x1 {
+            let dx = px as f32 + 0.5 - cx;
+            if dx * dx + dy * dy <= r2 {
+                let idx = ((py * surf_w + px) * 4) as usize;
+                rgba[idx..idx + 4].copy_from_slice(&color);
+            }
+        }
+    }
+}
+
+fn draw_hline(
+    rgba: &mut [u8],
+    surf_w: u32,
+    surf_h: u32,
+    x: u32,
+    y: u32,
+    w: u32,
+    color: [u8; 4],
+) {
+    if y >= surf_h {
+        return;
+    }
+    let x_end = (x + w).min(surf_w);
+    for px in x..x_end {
+        let idx = ((y * surf_w + px) * 4) as usize;
+        rgba[idx..idx + 4].copy_from_slice(&color);
+    }
+}
+
+fn truncate_ascii(s: &str, max_chars: usize) -> String {
+    let clean: String = s
+        .chars()
+        .map(|c| {
+            let code = c as u32;
+            if (0x20..=0x7E).contains(&code) {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect();
+    if clean.chars().count() <= max_chars {
+        clean
+    } else if max_chars <= 3 {
+        clean.chars().take(max_chars).collect()
+    } else {
+        let mut out: String = clean.chars().take(max_chars - 2).collect();
+        out.push_str("..");
+        out
+    }
+}
+
+fn draw_text_centered(
+    rgba: &mut [u8],
+    surf_w: u32,
+    surf_h: u32,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    text: &str,
+    color: [u8; 4],
+) {
+    let max_chars = (w.saturating_sub(8) / 8) as usize;
+    let label = truncate_ascii(text, max_chars.max(1));
+    let tw = label.chars().count() as u32 * 8;
+    let tx = x + w.saturating_sub(tw) / 2;
+    let ty = y + h.saturating_sub(8) / 2;
+    draw_text(rgba, surf_w, surf_h, tx, ty, &label, color);
+}
+
+fn draw_button(
+    rgba: &mut [u8],
+    surf_w: u32,
+    surf_h: u32,
+    buttons: &mut Vec<QuickMenuHitBox>,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    label: &str,
+    active: bool,
+    disabled: bool,
+    danger: bool,
+    hovered: Option<QuickMenuAction>,
+    action: QuickMenuAction,
+) {
+    let is_hover = !disabled && hovered == Some(action);
+    let (fill, border, fg) = if disabled {
+        ([20, 26, 38, 190], [42, 52, 70, 200], [108, 122, 144, 220])
+    } else if danger {
+        if is_hover {
+            ([215, 58, 73, 255], [248, 113, 113, 255], [255, 255, 255, 255])
+        } else {
+            ([122, 34, 44, 240], [220, 82, 92, 235], [254, 226, 226, 255])
+        }
+    } else if active {
+        if is_hover {
+            ([62, 134, 226, 255], [147, 197, 253, 255], [255, 255, 255, 255])
+        } else {
+            ([37, 99, 185, 245], [96, 165, 250, 255], [241, 245, 249, 255])
+        }
+    } else if is_hover {
+        ([44, 58, 82, 248], [116, 146, 190, 255], [255, 255, 255, 255])
+    } else {
+        ([24, 33, 49, 235], [56, 72, 98, 230], [218, 228, 242, 255])
+    };
+    fill_rounded_rect(rgba, surf_w, surf_h, x, y, w, h, 6, fill, Some(border));
+    draw_text_centered(rgba, surf_w, surf_h, x, y, w, h, label, fg);
+    if !disabled {
+        buttons.push(QuickMenuHitBox { x, y, w, h, action });
+    }
 }
 
 fn render_card_lines(
     lines: &[(&str, [u8; 4])],
     accent: [u8; 4],
     min_cols: usize,
+    placement: OverlayPlacement,
 ) -> OverlaySurface {
     let max_chars = lines
         .iter()
@@ -307,88 +699,445 @@ fn render_card_lines(
     let height = pad_y * 2 + (lines.len() as u32) * line_h;
 
     let mut rgba = vec![0u8; (width * height * 4) as usize];
-    for y in 0..height {
-        for x in 0..width {
-            let idx = ((y * width + x) * 4) as usize;
-            let px = if x < 4 {
-                accent
-            } else if x == 0 || y == 0 || x + 1 == width || y + 1 == height {
-                [76, 94, 122, 238]
-            } else {
-                [12, 16, 24, 224]
-            };
-            rgba[idx..idx + 4].copy_from_slice(&px);
-        }
-    }
+    fill_rounded_rect(
+        &mut rgba,
+        width,
+        height,
+        0,
+        0,
+        width,
+        height,
+        8,
+        [12, 16, 24, 228],
+        Some([76, 94, 122, 238]),
+    );
+    fill_rounded_rect(&mut rgba, width, height, 0, 0, 4, height, 2, accent, None);
 
     for (row_idx, (text, color)) in lines.iter().enumerate() {
         let base_y = pad_y + (row_idx as u32) * line_h + 4;
-        draw_text(&mut rgba, width, height, pad_x, base_y, text, *color);
+        let clean = truncate_ascii(text, max_chars + 4);
+        draw_text(&mut rgba, width, height, pad_x, base_y, &clean, *color);
     }
 
-    OverlaySurface { width, height, rgba }
+    OverlaySurface { width, height, rgba, placement }
 }
 
-/// Rasterize a sleek translucent quick-menu / shortcut overlay (`RGBA8`) triggered by `Ctrl+Alt+H`.
-pub fn render_quick_menu_overlay(d: &QuickMenuOverlayData) -> OverlaySurface {
-    let hdr = format!(
-        "REACH QUICK MENU  |  {} [{}]",
-        if d.host_name.is_empty() { "Remote" } else { &d.host_name },
-        d.path_label
-    );
-    let target_line = format!(
-        "Display: {}   |   Mode: {}",
-        if d.active_monitor_label.is_empty() {
-            "Primary / Virtual"
-        } else {
-            &d.active_monitor_label
-        },
-        if d.low_latency_mode { "Low-Latency" } else { "Smooth VSync" }
-    );
-    let inbox_line = if d.active_transfers > 0 {
-        format!("Inbox: {} ({} active)", d.inbox_label, d.active_transfers)
+/// Rasterize the subtle corner menu pill (`88x28`, top-right) when enabled in Settings (OFF by default).
+pub fn render_corner_pill_overlay(hovered: bool) -> OverlaySurface {
+    let width = CORNER_PILL_WIDTH;
+    let height = CORNER_PILL_HEIGHT;
+    let mut rgba = vec![0u8; (width * height * 4) as usize];
+    let (fill, border, fg) = if hovered {
+        ([28, 39, 58, 238], [96, 165, 250, 248], [248, 250, 252, 255])
     } else {
-        format!("Inbox: {} (drag files onto window or press F)", d.inbox_label)
+        ([12, 17, 27, 190], [64, 82, 110, 200], [203, 213, 225, 235])
     };
-    let act_f = "[F] Send File...          [S] Stats HUD: ".to_string()
-        + if d.stats_enabled { "ON" } else { "OFF" };
-    let act_a = format!(
-        "[A] Audio: {:<14} [V] Mic: {}",
-        if d.audio_muted { "MUTED" } else { "ON" },
-        if d.mic_enabled { "ON" } else { "OFF" }
+    fill_rounded_rect(
+        &mut rgba,
+        width,
+        height,
+        0,
+        0,
+        width,
+        height,
+        height / 2,
+        fill,
+        Some(border),
     );
-    let act_m = format!(
-        "[M] Mouse: {:<14} [Z] Unlock Mouse & Input",
-        d.mouse_mode_label
-    );
-    let act_p = format!(
-        "[P] Mode: {:<15} [T] FPS: {}",
-        if d.low_latency_mode { "Low-Latency" } else { "Smooth VSync" },
-        if d.target_fps_label.is_empty() { "Auto" } else { &d.target_fps_label }
-    );
-    let act_d = "[N] Next Monitor          [R] Force Resize Sync";
-    let footer = "[Ctrl+Alt+H / Esc] Close   |   Copy/Paste files: Ctrl+C / Ctrl+V";
+    draw_dot(&mut rgba, width, height, 15.0, height as f32 * 0.5, 4.0, [52, 211, 153, 245]);
+    draw_text(&mut rgba, width, height, 26, (height - 8) / 2, "MENU", fg);
+    OverlaySurface {
+        width,
+        height,
+        rgba,
+        placement: OverlayPlacement::TopRight,
+    }
+}
+
+/// Rasterize the sleek, centered clickable in-session overlay (`Ctrl+Alt+H`) and its button hit-boxes.
+pub fn render_clickable_quick_menu(d: &QuickMenuOverlayData) -> (OverlaySurface, QuickMenuLayout) {
+    let width = 600u32;
+    let pad = 18u32;
+    let label_x = pad;
+    let ctrl_x = 140u32;
+    let ctrl_w = width - pad - ctrl_x; // 442
+    let gap = 8u32;
+    let inner_w = width - pad * 2; // 564
+    let has_windows = !d.windows.is_empty();
+
+    let win_extra = if has_windows { 34u32 } else { 0u32 };
+    let mon_div_y = 288u32 + win_extra;
+    let bar_y = mon_div_y + 12;
+    let footer_y = bar_y + 44;
+    let height = footer_y + 22;
+
+    let mut rgba = vec![0u8; (width * height * 4) as usize];
+    let mut buttons = Vec::with_capacity(24);
 
     let accent = if d.is_direct {
-        [52u8, 211, 153, 248]
+        [52u8, 211, 153, 255]
     } else if d.path_label == "RELAY" {
-        [251u8, 191, 36, 248]
+        [251u8, 191, 36, 255]
     } else {
-        [96u8, 165, 250, 248]
+        [96u8, 165, 250, 255]
     };
 
-    let lines = [
-        (hdr.as_str(), [125u8, 211, 252, 255]),
-        (target_line.as_str(), [226u8, 232, 240, 255]),
-        (inbox_line.as_str(), [167u8, 243, 208, 255]),
-        (act_f.as_str(), [248u8, 250, 252, 255]),
-        (act_a.as_str(), [248u8, 250, 252, 255]),
-        (act_m.as_str(), [248u8, 250, 252, 255]),
-        (act_p.as_str(), [248u8, 250, 252, 255]),
-        (act_d, [248u8, 250, 252, 255]),
-        (footer, [168u8, 183, 203, 245]),
+    fill_rounded_rect(
+        &mut rgba,
+        width,
+        height,
+        0,
+        0,
+        width,
+        height,
+        12,
+        [11, 15, 24, 242],
+        Some([58, 76, 106, 248]),
+    );
+    // Subtle top accent bar inside the rounded frame.
+    fill_rounded_rect(&mut rgba, width, height, 12, 1, width - 24, 3, 1, accent, None);
+
+    // Header
+    draw_dot(&mut rgba, width, height, (pad + 6) as f32, 29.0, 5.0, accent);
+    let host_short = truncate_ascii(
+        if d.host_name.is_empty() { "Remote PC" } else { &d.host_name },
+        20,
+    );
+    let path_tag = if d.rtt_ms > 0.05 {
+        format!("{} {:.1}ms", d.path_label, d.rtt_ms)
+    } else {
+        d.path_label.clone()
+    };
+    let hdr_title = format!("REACH  {host_short}");
+    draw_text(&mut rgba, width, height, pad + 18, 25, &hdr_title, [241, 245, 249, 255]);
+    let badge_x = pad + 18 + hdr_title.chars().count() as u32 * 8 + 12;
+    let badge_w = ((path_tag.chars().count() as u32) * 8 + 14).min(466u32.saturating_sub(badge_x));
+    if badge_w >= 40 {
+        let badge_bg = if d.is_direct {
+            [16, 52, 40, 235]
+        } else {
+            [56, 42, 18, 235]
+        };
+        fill_rounded_rect(&mut rgba, width, height, badge_x, 19, badge_w, 20, 6, badge_bg, Some(accent));
+        draw_text_centered(&mut rgba, width, height, badge_x, 19, badge_w, 20, &path_tag, accent);
+    }
+    draw_button(
+        &mut rgba,
+        width,
+        height,
+        &mut buttons,
+        width - pad - 106,
+        16,
+        106,
+        26,
+        "Close (Esc)",
+        false,
+        false,
+        false,
+        d.hovered,
+        QuickMenuAction::Close,
+    );
+
+    draw_hline(&mut rgba, width, height, pad, 50, inner_w, [44, 58, 82, 220]);
+
+    let label_fg = [148u8, 163, 184, 255];
+    let w4 = (ctrl_w - gap * 3) / 4; // 104
+    let w3 = (ctrl_w - gap * 2) / 3; // 142
+
+    // Row 1: Frame Rate
+    let r1 = 60u32;
+    draw_text(&mut rgba, width, height, label_x, r1 + 11, "FRAME RATE", label_fg);
+    let fps_items = [(0u32, "Auto"), (30, "30 fps"), (60, "60 fps"), (120, "120 fps")];
+    for (i, (fps, lbl)) in fps_items.iter().enumerate() {
+        let bx = ctrl_x + i as u32 * (w4 + gap);
+        let bw = if i == 3 { width - pad - bx } else { w4 };
+        draw_button(
+            &mut rgba,
+            width,
+            height,
+            &mut buttons,
+            bx,
+            r1,
+            bw,
+            30,
+            lbl,
+            d.target_fps == *fps,
+            d.is_local_loopback,
+            false,
+            d.hovered,
+            QuickMenuAction::SetTargetFps(*fps),
+        );
+    }
+
+    // Row 2: Stream & Display
+    let r2 = 98u32;
+    draw_text(&mut rgba, width, height, label_x, r2 + 11, "STREAM", label_fg);
+    let hud_lbl = if d.stats_enabled { "HUD: ON" } else { "HUD: OFF" };
+    let r2_items = [
+        ("Low-Lat", d.low_latency_mode, QuickMenuAction::SetLowLatency(true)),
+        ("Smooth", !d.low_latency_mode, QuickMenuAction::SetLowLatency(false)),
+        (hud_lbl, d.stats_enabled, QuickMenuAction::ToggleHud),
+        ("Resize", false, QuickMenuAction::ForceResize),
     ];
-    render_card_lines(&lines, accent, 64)
+    for (i, (lbl, act, action)) in r2_items.iter().enumerate() {
+        let bx = ctrl_x + i as u32 * (w4 + gap);
+        let bw = if i == 3 { width - pad - bx } else { w4 };
+        draw_button(
+            &mut rgba,
+            width,
+            height,
+            &mut buttons,
+            bx,
+            r2,
+            bw,
+            30,
+            lbl,
+            *act,
+            false,
+            false,
+            d.hovered,
+            *action,
+        );
+    }
+
+    // Row 3: Audio & Keys
+    let r3 = 136u32;
+    draw_text(&mut rgba, width, height, label_x, r3 + 11, "AUDIO/KEYS", label_fg);
+    let aud_lbl = if d.audio_muted { "Audio: MUTE" } else { "Audio: ON" };
+    let mic_lbl = if !d.mic_supported {
+        "Mic: N/A"
+    } else if d.mic_enabled {
+        "Mic: ON"
+    } else {
+        "Mic: OFF"
+    };
+    let key_lbl = if d.forward_keys { "Super: Host" } else { "Super: Local" };
+    let r3_items = [
+        (aud_lbl, !d.audio_muted, false, QuickMenuAction::ToggleAudio),
+        (mic_lbl, d.mic_enabled && d.mic_supported, !d.mic_supported, QuickMenuAction::ToggleMic),
+        (key_lbl, d.forward_keys, d.is_local_loopback, QuickMenuAction::ToggleForwardKeys),
+    ];
+    for (i, (lbl, act, dis, action)) in r3_items.iter().enumerate() {
+        let bx = ctrl_x + i as u32 * (w3 + gap);
+        let bw = if i == 2 { width - pad - bx } else { w3 };
+        draw_button(
+            &mut rgba,
+            width,
+            height,
+            &mut buttons,
+            bx,
+            r3,
+            bw,
+            30,
+            lbl,
+            *act,
+            *dis,
+            false,
+            d.hovered,
+            *action,
+        );
+    }
+
+    // Row 4: Mouse Mode
+    let r4 = 174u32;
+    draw_text(&mut rgba, width, height, label_x, r4 + 11, "MOUSE MODE", label_fg);
+    let r4_items = [
+        ("Auto", d.mouse_policy == 0, d.is_local_loopback, QuickMenuAction::SetMousePolicy(0)),
+        ("Absolute", d.mouse_policy == 1, d.is_local_loopback, QuickMenuAction::SetMousePolicy(1)),
+        ("Relative", d.mouse_policy == 2, d.is_local_loopback, QuickMenuAction::SetMousePolicy(2)),
+        ("Unlock", d.mouse_locked, false, QuickMenuAction::UnlockMouse),
+    ];
+    for (i, (lbl, act, dis, action)) in r4_items.iter().enumerate() {
+        let bx = ctrl_x + i as u32 * (w4 + gap);
+        let bw = if i == 3 { width - pad - bx } else { w4 };
+        draw_button(
+            &mut rgba,
+            width,
+            height,
+            &mut buttons,
+            bx,
+            r4,
+            bw,
+            30,
+            lbl,
+            *act,
+            *dis,
+            false,
+            d.hovered,
+            *action,
+        );
+    }
+
+    draw_hline(&mut rgba, width, height, pad, 214, inner_w, [44, 58, 82, 220]);
+
+    // Row 5: Monitors & Windows
+    draw_text(&mut rgba, width, height, label_x, 228, "MONITORS & WINDOWS", label_fg);
+    draw_button(
+        &mut rgba,
+        width,
+        height,
+        &mut buttons,
+        width - pad - 82,
+        220,
+        82,
+        24,
+        "Refresh",
+        false,
+        d.is_local_loopback,
+        false,
+        d.hovered,
+        QuickMenuAction::RefreshSources,
+    );
+
+    if d.monitors.is_empty() {
+        let fallback = if d.active_target_label.is_empty() {
+            "Active display (click Refresh to list host monitors)"
+        } else {
+            &d.active_target_label
+        };
+        let text = truncate_ascii(fallback, 66);
+        draw_text(&mut rgba, width, height, label_x, 258, &text, [175, 190, 210, 255]);
+    } else {
+        let shown = d.monitors.len().min(4);
+        let cw = (inner_w - gap * (shown.saturating_sub(1) as u32)) / shown as u32;
+        for (i, name) in d.monitors.iter().take(4).enumerate() {
+            let bx = pad + i as u32 * (cw + gap);
+            let bw = if i + 1 == shown { width - pad - bx } else { cw };
+            draw_button(
+                &mut rgba,
+                width,
+                height,
+                &mut buttons,
+                bx,
+                250,
+                bw,
+                28,
+                name,
+                d.active_monitor_idx == Some(i),
+                d.is_local_loopback,
+                false,
+                d.hovered,
+                QuickMenuAction::SelectMonitor(i),
+            );
+        }
+    }
+
+    if has_windows {
+        let shown = d.windows.len().min(4);
+        let cw = (inner_w - gap * (shown.saturating_sub(1) as u32)) / shown as u32;
+        for (i, name) in d.windows.iter().take(4).enumerate() {
+            let bx = pad + i as u32 * (cw + gap);
+            let bw = if i + 1 == shown { width - pad - bx } else { cw };
+            draw_button(
+                &mut rgba,
+                width,
+                height,
+                &mut buttons,
+                bx,
+                284,
+                bw,
+                28,
+                name,
+                d.active_window_idx == Some(i),
+                d.is_local_loopback,
+                false,
+                d.hovered,
+                QuickMenuAction::SelectWindow(i),
+            );
+        }
+    }
+
+    draw_hline(&mut rgba, width, height, pad, mon_div_y, inner_w, [44, 58, 82, 220]);
+
+    // Row 6: Bottom Actions
+    let send_lbl = if d.active_transfers > 0 {
+        format!("Send File ({})", d.active_transfers)
+    } else {
+        "Send File...".to_string()
+    };
+    draw_button(
+        &mut rgba,
+        width,
+        height,
+        &mut buttons,
+        pad,
+        bar_y,
+        156,
+        34,
+        &send_lbl,
+        false,
+        d.is_local_loopback,
+        false,
+        d.hovered,
+        QuickMenuAction::SendFile,
+    );
+    draw_button(
+        &mut rgba,
+        width,
+        height,
+        &mut buttons,
+        pad + 166,
+        bar_y,
+        132,
+        34,
+        "Open Inbox",
+        false,
+        false,
+        false,
+        d.hovered,
+        QuickMenuAction::OpenInbox,
+    );
+    draw_button(
+        &mut rgba,
+        width,
+        height,
+        &mut buttons,
+        width - pad - 134,
+        bar_y,
+        134,
+        34,
+        "Disconnect",
+        false,
+        false,
+        true,
+        d.hovered,
+        QuickMenuAction::Disconnect,
+    );
+
+    let footer = format!(
+        "Click outside or press Esc/Ctrl+Alt+H to close | Inbox: {}",
+        truncate_ascii(&d.inbox_label, 14)
+    );
+    draw_text_centered(
+        &mut rgba,
+        width,
+        height,
+        pad,
+        footer_y,
+        inner_w,
+        12,
+        &footer,
+        [148, 163, 184, 225],
+    );
+
+    (
+        OverlaySurface {
+            width,
+            height,
+            rgba,
+            placement: OverlayPlacement::Center,
+        },
+        QuickMenuLayout {
+            width,
+            height,
+            buttons,
+        },
+    )
+}
+
+/// Rasterize the clickable quick-menu overlay (`RGBA8`) triggered by `Ctrl+Alt+H`.
+pub fn render_quick_menu_overlay(d: &QuickMenuOverlayData) -> OverlaySurface {
+    render_clickable_quick_menu(d).0
 }
 
 /// Rasterize a crisp translucent reconnecting banner (`RGBA8`) shown over the last video frame.
@@ -399,15 +1148,15 @@ pub fn render_reconnecting_overlay(
     detail: &str,
 ) -> OverlaySurface {
     let accent = [235u8, 175, 55, 255];
-    let title = format!("CONNECTION LOST  ·  RECONNECTING TO {}", host_name.to_uppercase());
-    let status = format!("Attempt #{attempt}  ·  {remaining_secs}s left  ·  Press Esc or close to cancel");
+    let title = format!("CONNECTION LOST  |  RECONNECTING TO {}", host_name.to_uppercase());
+    let status = format!("Attempt #{attempt}  |  {remaining_secs}s left  |  Press Esc or close to cancel");
     let trimmed = detail.trim();
     if trimmed.is_empty() {
         let lines = [
             (title.as_str(), [248u8, 250, 252, 255]),
             (status.as_str(), [245u8, 200, 96, 255]),
         ];
-        render_card_lines(&lines, accent, 58)
+        render_card_lines(&lines, accent, 58, OverlayPlacement::Center)
     } else {
         let short_detail: String = trimmed.chars().take(72).collect();
         let lines = [
@@ -415,22 +1164,22 @@ pub fn render_reconnecting_overlay(
             (status.as_str(), [245u8, 200, 96, 255]),
             (short_detail.as_str(), [186u8, 204, 226, 255]),
         ];
-        render_card_lines(&lines, accent, 62)
+        render_card_lines(&lines, accent, 62, OverlayPlacement::Center)
     }
 }
 
 /// Rasterize a compact transient corner toast (`RGBA8`) for file arrivals & mode toggles.
 pub fn render_toast_overlay(title: &str, detail: &str, accent: [u8; 4]) -> OverlaySurface {
-    let header = format!("REACH  ·  {title}");
+    let header = format!("REACH  |  {title}");
     if detail.trim().is_empty() {
         let lines = [(header.as_str(), [248u8, 250, 252, 255])];
-        render_card_lines(&lines, accent, 38)
+        render_card_lines(&lines, accent, 38, OverlayPlacement::TopLeft)
     } else {
         let lines = [
             (header.as_str(), [248u8, 250, 252, 255]),
             (detail, [186u8, 204, 226, 255]),
         ];
-        render_card_lines(&lines, accent, 42)
+        render_card_lines(&lines, accent, 42, OverlayPlacement::TopLeft)
     }
 }
 
@@ -451,7 +1200,7 @@ pub fn render_stats_overlay(d: &StatsOverlayData) -> OverlaySurface {
         d.rtt_ms, d.fec_recovered, d.fec_lost, d.mouse_mode_label, frozen_tag
     );
     let line4 = format!("Audio: {}", d.audio_label);
-    let line5 = "Ctrl+Alt+H quick menu | S=stats  F=send file  P=smooth  A=mute  Z=unlock".to_string();
+    let line5 = "Ctrl+Alt+H menu | S=stats  F=send file  P=smooth  A=mute  Z=unlock".to_string();
 
     let lines = [
         (line1.as_str(), [145u8, 240, 175, 255]),
@@ -468,7 +1217,7 @@ pub fn render_stats_overlay(d: &StatsOverlayData) -> OverlaySurface {
     } else {
         [100u8, 165, 245, 245]
     };
-    render_card_lines(&lines, accent, 48)
+    render_card_lines(&lines, accent, 48, OverlayPlacement::TopLeft)
 }
 
 fn draw_text(
@@ -663,17 +1412,29 @@ mod tests {
             host_name: "DESKTOP-PC".into(),
             path_label: "DIRECT".into(),
             is_direct: true,
-            audio_muted: false,
-            mic_enabled: true,
+            rtt_ms: 1.8,
+            target_fps: 30,
+            stream_fps: 30,
             low_latency_mode: true,
-            target_fps_label: "30 (Stability)".into(),
-            mouse_mode_label: "Auto".into(),
+            audio_muted: false,
+            mic_supported: true,
+            mic_enabled: true,
             stats_enabled: false,
-            active_monitor_label: "Virtual 1718x1398".into(),
-            inbox_label: "Downloads/Reach Inbox".into(),
+            forward_keys: false,
+            mouse_policy: 0,
+            mouse_locked: false,
+            monitors: vec!["Virtual 1718x1398".into(), "Primary 1920x1080".into()],
+            active_monitor_idx: Some(0),
+            windows: vec!["Steam".into()],
+            active_window_idx: None,
+            active_target_label: "Virtual 1718x1398".into(),
+            inbox_label: "Reach Inbox".into(),
             active_transfers: 1,
+            is_local_loopback: false,
+            hovered: Some(QuickMenuAction::Disconnect),
         });
-        assert!(qm.width >= 500 && qm.height >= 120);
+        assert_eq!(qm.placement, OverlayPlacement::Center);
+        assert!(qm.width == 600 && qm.height >= 350);
         assert_eq!(qm.rgba.len(), (qm.width * qm.height * 4) as usize);
 
         let toast = render_toast_overlay(
@@ -681,12 +1442,132 @@ mod tests {
             "Saved to Reach Inbox",
             [52, 211, 153, 245],
         );
+        assert_eq!(toast.placement, OverlayPlacement::TopLeft);
         assert!(toast.width >= 300 && toast.height >= 36);
         assert_eq!(toast.rgba.len(), (toast.width * toast.height * 4) as usize);
 
         let reconn = render_reconnecting_overlay("RYZEN-PC", 2, 27, "connection lost");
+        assert_eq!(reconn.placement, OverlayPlacement::Center);
         assert!(reconn.width >= 350 && reconn.height >= 48);
         assert_eq!(reconn.rgba.len(), (reconn.width * reconn.height * 4) as usize);
+    }
+
+    #[test]
+    fn overlay_placement_and_point_mapping_accurate_across_resolutions() {
+        // 1920x1080 centered 600x360 overlay sits at (660, 360) -> (1260, 720).
+        let c = compute_overlay_rect_px(600, 360, 1920, 1080, OverlayPlacement::Center);
+        assert_eq!(c, [660.0, 360.0, 1260.0, 720.0]);
+        assert_eq!(
+            map_window_point_to_overlay(660.0, 360.0, 1920, 1080, 600, 360, OverlayPlacement::Center),
+            Some((0, 0))
+        );
+        assert_eq!(
+            map_window_point_to_overlay(960.0, 540.0, 1920, 1080, 600, 360, OverlayPlacement::Center),
+            Some((300, 180))
+        );
+        assert_eq!(
+            map_window_point_to_overlay(100.0, 100.0, 1920, 1080, 600, 360, OverlayPlacement::Center),
+            None
+        );
+
+        // Top-right corner pill 88x28 inside 1280x720 sits at (1178, 14) -> (1266, 42).
+        let pr = compute_overlay_rect_px(
+            CORNER_PILL_WIDTH,
+            CORNER_PILL_HEIGHT,
+            1280,
+            720,
+            OverlayPlacement::TopRight,
+        );
+        assert_eq!(pr, [1178.0, 14.0, 1266.0, 42.0]);
+        assert_eq!(
+            map_window_point_to_overlay(
+                1200.0,
+                25.0,
+                1280,
+                720,
+                CORNER_PILL_WIDTH,
+                CORNER_PILL_HEIGHT,
+                OverlayPlacement::TopRight,
+            ),
+            Some((22, 11))
+        );
+
+        // Small window downscales cleanly while keeping exact coordinate mapping.
+        let sr = compute_overlay_rect_px(600, 400, 320, 240, OverlayPlacement::Center);
+        assert!(sr[2] - sr[0] < 320.0 && sr[3] - sr[1] < 240.0);
+        let mid = map_window_point_to_overlay(160.0, 120.0, 320, 240, 600, 400, OverlayPlacement::Center).unwrap();
+        assert!((mid.0 as i32 - 300).abs() <= 2);
+        assert!((mid.1 as i32 - 200).abs() <= 2);
+    }
+
+    #[test]
+    fn clickable_quick_menu_layout_has_non_overlapping_buttons_and_hit_tests() {
+        let (surf, layout) = render_clickable_quick_menu(&QuickMenuOverlayData {
+            host_name: "GAMING-RIG".into(),
+            path_label: "DIRECT".into(),
+            is_direct: true,
+            rtt_ms: 2.3,
+            target_fps: 60,
+            stream_fps: 60,
+            low_latency_mode: true,
+            audio_muted: false,
+            mic_supported: true,
+            mic_enabled: false,
+            stats_enabled: true,
+            forward_keys: true,
+            mouse_policy: 2,
+            mouse_locked: true,
+            monitors: vec!["Virtual".into(), "Primary".into(), "Side".into()],
+            active_monitor_idx: Some(1),
+            windows: vec!["Steam".into(), "Discord".into()],
+            active_window_idx: Some(0),
+            active_target_label: "Primary".into(),
+            inbox_label: "Reach Inbox".into(),
+            active_transfers: 0,
+            is_local_loopback: false,
+            hovered: None,
+        });
+        assert_eq!(layout.width, surf.width);
+        assert_eq!(layout.height, surf.height);
+        assert!(layout.buttons.len() >= 18);
+
+        for (i, a) in layout.buttons.iter().enumerate() {
+            assert!(a.x + a.w <= layout.width);
+            assert!(a.y + a.h <= layout.height);
+            assert_eq!(layout.hit_test(a.x + a.w / 2, a.y + a.h / 2), Some(a.action));
+            for b in &layout.buttons[i + 1..] {
+                let overlap_x = a.x < b.x + b.w && a.x + a.w > b.x;
+                let overlap_y = a.y < b.y + b.h && a.y + a.h > b.y;
+                assert!(!(overlap_x && overlap_y), "overlapping buttons: {a:?} vs {b:?}");
+            }
+        }
+        assert_eq!(layout.hit_test(0, 0), None);
+    }
+
+    #[test]
+    fn corner_pill_overlay_renders_compact_top_right_surface() {
+        let idle = render_corner_pill_overlay(false);
+        let hover = render_corner_pill_overlay(true);
+        assert_eq!(idle.width, CORNER_PILL_WIDTH);
+        assert_eq!(idle.height, CORNER_PILL_HEIGHT);
+        assert_eq!(idle.placement, OverlayPlacement::TopRight);
+        assert_eq!(hover.placement, OverlayPlacement::TopRight);
+        assert_ne!(idle.rgba, hover.rgba);
+    }
+
+    #[test]
+    fn blend_overlay_into_bgra_composites_cleanly_within_bounds() {
+        let mut bgra = vec![0u8; 320 * 200 * 4];
+        let pill = render_corner_pill_overlay(true);
+        blend_overlay_into_bgra(&mut bgra, 320, 200, &pill);
+        let r = compute_overlay_rect_px(pill.width, pill.height, 320, 200, pill.placement);
+        let cx = ((r[0] + r[2]) * 0.5) as usize;
+        let cy = ((r[1] + r[3]) * 0.5) as usize;
+        let idx = (cy * 320 + cx) * 4;
+        assert_eq!(bgra[idx + 3], 255);
+        assert!(bgra[idx] > 0 || bgra[idx + 1] > 0 || bgra[idx + 2] > 0);
+        // Top-left corner stays untouched.
+        assert_eq!(&bgra[0..4], &[0, 0, 0, 0]);
     }
 
     #[test]

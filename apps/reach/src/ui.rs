@@ -56,6 +56,7 @@ pub struct ReachApp {
     theme_mode: ThemeMode,
     ui_scale: f32,
     default_show_hud: bool,
+    show_viewer_corner_pill: bool,
     minimize_to_tray: bool,
     start_on_login: bool,
     auto_host_on_launch: bool,
@@ -100,6 +101,7 @@ impl ReachApp {
             theme_mode,
             ui_scale,
             default_show_hud,
+            show_viewer_corner_pill,
             minimize_to_tray,
             auto_host_on_launch,
             initial_status,
@@ -120,6 +122,7 @@ impl ReachApp {
                 g.ui_prefs.theme_mode_enum(),
                 g.ui_prefs.ui_scale,
                 g.ui_prefs.default_show_hud,
+                g.ui_prefs.show_viewer_corner_pill,
                 g.ui_prefs.minimize_to_tray,
                 g.ui_prefs.auto_host_on_launch,
                 st,
@@ -158,6 +161,7 @@ impl ReachApp {
             theme_mode,
             ui_scale,
             default_show_hud,
+            show_viewer_corner_pill,
             minimize_to_tray,
             start_on_login: actual_autostart,
             auto_host_on_launch,
@@ -398,6 +402,7 @@ impl ReachApp {
             g.ui_prefs.set_theme_mode_enum(self.theme_mode);
             g.ui_prefs.ui_scale = self.ui_scale;
             g.ui_prefs.default_show_hud = self.default_show_hud;
+            g.ui_prefs.show_viewer_corner_pill = self.show_viewer_corner_pill;
             g.ui_prefs.minimize_to_tray = self.minimize_to_tray;
             g.ui_prefs.start_on_login = self.start_on_login;
             g.ui_prefs.auto_host_on_launch = self.auto_host_on_launch;
@@ -3195,17 +3200,26 @@ impl ReachApp {
                 {
                     self.save_ui_prefs();
                 }
+                if ui
+                    .checkbox(
+                        &mut self.show_viewer_corner_pill,
+                        "Show subtle corner menu pill in stream window (OFF by default — press Ctrl+Alt+H anytime)",
+                    )
+                    .changed()
+                {
+                    self.save_ui_prefs();
+                }
                 ui.add_space(6.0);
                 theme::elevated_row_frame(p).show(ui, |ui| {
                     ui.label(
-                        egui::RichText::new("In-Stream Shortcuts (also click top-right corner for Quick Menu)")
+                        egui::RichText::new("In-Stream Overlay & Shortcuts (window stays 100% clean during normal use)")
                             .strong()
                             .color(p.text_primary),
                     );
                     ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new(
-                            "Ctrl+Alt+H  Quick Menu (single-key actions)   ·   Ctrl+Alt+F  Send File to Host\n\
+                            "Ctrl+Alt+H  Clickable In-Session Overlay     ·   Ctrl+Alt+F  Send File to Host\n\
                              Ctrl+Alt+S  Toggle Stats HUD                 ·   Ctrl+Alt+A / V  Mute Audio / Mic\n\
                              Ctrl+Alt+M / Z  Mouse Mode / Unlock          ·   Ctrl+Alt+P / R  Latency / Resize\n\
                              Ctrl+Alt+N / 1..9  Switch Monitor",

@@ -15,7 +15,8 @@ use std::sync::mpsc;
 use anyhow::{bail, Context, Result};
 use ash::vk::{self, Handle};
 use reach_media::presenter_assets::{
-    compile_presenter_spirv, compute_aspect_fit_rect, OverlaySurface, PresenterParamsGpu,
+    compile_presenter_spirv, compute_aspect_fit_rect, compute_overlay_rect_norm, OverlaySurface,
+    PresenterParamsGpu,
 };
 use reach_media::{DecodedFrame, ExternalNv12SlotDesc};
 use reach_net::hosts::PresentationMode;
@@ -634,17 +635,7 @@ impl VulkanPresenter {
         let ext_h = self.swapchain_extent.height.max(1);
         let video_rect = compute_aspect_fit_rect(fw, fh, ext_w, ext_h, resize_frozen);
         let overlay_rect = if let Some(ov) = overlay {
-            let pad = 14.0f32;
-            let max_w = (ext_w as f32 - pad * 2.0).max(32.0);
-            let max_h = (ext_h as f32 - pad * 2.0).max(32.0);
-            let scale = (max_w / ov.width.max(1) as f32)
-                .min(max_h / ov.height.max(1) as f32)
-                .min(1.0);
-            let draw_w = (ov.width as f32 * scale) / ext_w as f32;
-            let draw_h = (ov.height as f32 * scale) / ext_h as f32;
-            let x0 = pad / ext_w as f32;
-            let y0 = pad / ext_h as f32;
-            [x0, y0, x0 + draw_w, y0 + draw_h]
+            compute_overlay_rect_norm(ov.width, ov.height, ext_w, ext_h, ov.placement)
         } else {
             [0.0, 0.0, 0.0, 0.0]
         };
