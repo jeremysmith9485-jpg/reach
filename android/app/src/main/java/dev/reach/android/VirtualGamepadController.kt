@@ -150,8 +150,8 @@ fun computeVirtualGamepadLayout(
         val marginBottom = max(14f * d, h * 0.032f)
         val topMinY = max(64f * d, h * 0.14f)
 
-        val maxUByWidth = (w - 2f * marginX) / 21.5f
-        val maxUByHeight = (h - topMinY - marginBottom) / 7.8f
+        val maxUByWidth = (w - 2f * marginX) / 24.6f
+        val maxUByHeight = (h - topMinY - marginBottom) / (2f * 0.90f + 0.34f + 0.30f + 2f * 2.28f + 0.28f + 2f * 0.62f)
         val baseU = min(w * 0.032f, h * 0.068f)
         val u = (baseU * s).coerceIn(10f, min(maxUByWidth, maxUByHeight))
 
@@ -202,7 +202,8 @@ fun computeVirtualGamepadLayout(
 
         // Left cluster: Left Stick (outer mid-left), D-Pad (inner lower-left), L3 below Left Stick.
         val stickLeftX = marginX + outerR + 0.10f * u
-        val stickMidY = max(lbTop + pillH + outerR + 0.40f * u, h - marginBottom - outerR - 1.55f * u)
+        val l3Cy = h - marginBottom - clickR
+        val stickMidY = l3Cy - clickR - 0.28f * u - max(outerR, faceOuterR)
         val dpadCx = stickLeftX + outerR + dpadR + 0.48f * u
         val dpadCy = h - marginBottom - dpadR - 0.10f * u
 
@@ -222,7 +223,7 @@ fun computeVirtualGamepadLayout(
         val btnL3 = CircleHit(
             id = VirtualControlId.BTN_L3,
             cx = stickLeftX,
-            cy = min(h - marginBottom - clickR, stickMidY + outerR + clickR + 0.28f * u),
+            cy = l3Cy,
             radius = clickR,
         )
 
@@ -247,7 +248,7 @@ fun computeVirtualGamepadLayout(
         val btnR3 = CircleHit(
             id = VirtualControlId.BTN_R3,
             cx = faceCx,
-            cy = min(h - marginBottom - clickR, faceCy + faceOuterR + clickR + 0.24f * u),
+            cy = l3Cy,
             radius = clickR,
         )
 
