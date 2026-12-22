@@ -21,7 +21,7 @@ use reach_media::presenter_assets::{
     CORNER_PILL_WIDTH,
 };
 use reach_media::{create_decoder_with_d3d11_hdr, supported_client_codecs, DecodedFrame};
-use reach_net::fec::Reassembler;
+use reach_net::fec::{QueuedVideoFrame, Reassembler, VideoFrameQueue};
 use reach_net::hosts::{PerHostSettings, PresentationMode, SavedHostStore};
 use reach_net::reconnect::{DisconnectKind, ReconnectBackoff};
 use reach_net::ticket::ConnectionTicket;
@@ -2831,7 +2831,8 @@ async fn run_viewer_attempt(
     });
 
     // Video decode thread: outputs zero-copy D3D11Nv12 / Nv12 directly to D3D11Presenter.
-    let (vframe_tx, vframe_rx) = mpsc::sync_channel::<(Vec<u8>, u64, bool)>(6);
+    let vframe_queue = VideoFrameQueue::new(4);
+    let vframe_queue_dec = vframe_queue.clone();
     let (vcodec_tx, vcodec_rx) = mpsc::channel::<(Codec, u32, u32, bool)>();
     let stop_vdec = attempt_stop.clone();
     let user_stop_vdec = user_stop.clone();
@@ -2862,6 +2863,8 @@ async fn run_viewer_attempt(
             while !stop_vdec.load(Ordering::Relaxed) && !user_stop_vdec.load(Ordering::Relaxed) {
                 while let Ok((c, w, h, hdr)) = vcodec_rx.try_recv() {
                     if dec.as_ref().map(|d| d.codec()) != Some(c) || cur_dim != (w, h) || cur_hdr != hdr {
+                        // Drop old hardware decoder before opening replacement for the new mode.
+                        drop(dec.take());
                         match create_decoder_with_d3d11_hdr(c, w, h, d3d11_device.clone(), hdr) {
                             Ok(d) => {
                                 tracing::info!(
@@ -2895,11 +2898,11 @@ async fn run_viewer_attempt(
                     }
                 }
 
-                match vframe_rx.recv_timeout(Duration::from_millis(25)) {
-                    Ok((data, pts_us, _is_kf)) => {
+                match vframe_queue_dec.pop_timeout(Duration::from_millis(25)) {
+                    Ok(Some(qf)) => {
                         let Some(d) = dec.as_mut() else { continue };
                         let t0 = Instant::now();
-                        match d.decode_raw(&data, pts_us) {
+                        match d.decode_raw(&qf.data, qf.capture_ts_us) {
                             Ok(Some(raw_frame)) => {
                                 let _ = hist.record(t0.elapsed().as_micros().max(1) as u64);
                                 let fw = raw_frame.width();
@@ -2943,8 +2946,8 @@ async fn run_viewer_attempt(
                             }
                         }
                     }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Ok(None) => {}
+                    Err(()) => break,
                 }
 
                 if last_rep.elapsed() >= Duration::from_secs(1) {
@@ -3055,6 +3058,10 @@ async fn run_viewer_attempt(
                     outcome_kind = DisconnectKind::Terminal;
                     outcome_reason.clear();
                     break;
+                }
+                if need_kf && session_established && last_lost_kf.elapsed() >= Duration::from_millis(450) {
+                    last_lost_kf = Instant::now();
+                    let _ = ctrl_tx.send(ClientMsg::RequestKeyframe);
                 }
             }
             r = recv_stream.read(&mut ctrl_buf) => {
@@ -3390,11 +3397,14 @@ async fn run_viewer_attempt(
                                         last_lost_kf = Instant::now();
                                         let _ = ctrl_tx.send(ClientMsg::RequestKeyframe);
                                     }
-                                } else if let Err(mpsc::TrySendError::Full(_)) =
-                                    vframe_tx.try_send((frame.data, frame.capture_ts_us, is_kf))
-                                {
+                                } else if !vframe_queue.push(QueuedVideoFrame {
+                                    data: frame.data,
+                                    capture_ts_us: frame.capture_ts_us,
+                                    stream_gen: frame.stream_gen,
+                                    is_keyframe: is_kf,
+                                }) {
                                     need_kf = true;
-                                    if last_lost_kf.elapsed() >= Duration::from_millis(450) {
+                                    if last_lost_kf.elapsed() >= Duration::from_millis(250) {
                                         last_lost_kf = Instant::now();
                                         let _ = ctrl_tx.send(ClientMsg::RequestKeyframe);
                                     }
@@ -3418,7 +3428,7 @@ async fn run_viewer_attempt(
     }
 
     attempt_stop.store(true, Ordering::Relaxed);
-    drop(vframe_tx);
+    vframe_queue.close();
     drop(a_tx);
     let _ = tokio::task::spawn_blocking(move || {
         if let Ok(t) = vdec_thread {

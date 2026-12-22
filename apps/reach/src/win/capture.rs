@@ -1,8 +1,11 @@
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
-use windows::core::{Interface, BOOL, PWSTR};
+use windows::core::{IInspectable, Interface, BOOL, PWSTR};
+use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
     Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
@@ -343,7 +346,21 @@ pub struct WgcCapturer {
     pixel_fmt: DirectXPixelFormat,
     dxgi_fmt: DXGI_FORMAT,
     staging: ID3D11Texture2D,
+    staging_size: (u32, u32),
+    has_captured_frame: bool,
+    item_closed: Arc<AtomicBool>,
+    closed_token: Option<i64>,
     window_hwnd: Option<u64>,
+}
+
+fn attach_closed_handler(item: &GraphicsCaptureItem, flag: &Arc<AtomicBool>) -> Option<i64> {
+    flag.store(false, Ordering::Release);
+    let flag_c = flag.clone();
+    let handler = TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(move |_, _| {
+        flag_c.store(true, Ordering::Release);
+        Ok(())
+    });
+    item.Closed(&handler).ok()
 }
 
 impl WgcCapturer {
@@ -452,6 +469,8 @@ impl WgcCapturer {
         session.StartCapture().context("StartCapture")?;
 
         let staging = create_pool_texture(&device, size.Width as u32, size.Height as u32, dxgi_fmt)?;
+        let item_closed = Arc::new(AtomicBool::new(false));
+        let closed_token = attach_closed_handler(&item, &item_closed);
         tracing::info!(
             "WGC started on {label} ({}x{}, fmt={dxgi_fmt:?}) via {adapter_name}",
             size.Width,
@@ -471,8 +490,94 @@ impl WgcCapturer {
             pixel_fmt,
             dxgi_fmt,
             staging,
+            staging_size: (size.Width as u32, size.Height as u32),
+            has_captured_frame: false,
+            item_closed,
+            closed_token,
             window_hwnd,
         })
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.item_closed.load(Ordering::Acquire)
+    }
+
+    pub fn reopen_monitor(&mut self, capture_cursor: bool, prefer_hdr: bool) -> Result<(u32, u32)> {
+        anyhow::ensure!(self.window_hwnd.is_none(), "reopen_monitor called on window capture");
+        if let Some(tok) = self.closed_token.take() {
+            let _ = self._item.RemoveClosed(tok);
+        }
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+
+        let mons = list_monitors();
+        let mon = mons
+            .iter()
+            .find(|m| m.entry.device_name.eq_ignore_ascii_case(&self.device_name))
+            .with_context(|| format!("requested monitor '{}' is not active", self.device_name))?;
+        let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+            .context("IGraphicsCaptureItemInterop factory")?;
+        let item: GraphicsCaptureItem =
+            unsafe { interop.CreateForMonitor(mon.hmonitor) }.context("WGC CreateForMonitor")?;
+        let closed_token = attach_closed_handler(&item, &self.item_closed);
+        let size = item.Size()?;
+        anyhow::ensure!(size.Width > 0 && size.Height > 0, "WGC item has zero size");
+
+        let (pixel_fmt, dxgi_fmt, pool) = if prefer_hdr {
+            match Direct3D11CaptureFramePool::CreateFreeThreaded(
+                &self.winrt_device,
+                DirectXPixelFormat::R16G16B16A16Float,
+                2,
+                size,
+            ) {
+                Ok(p) => (
+                    DirectXPixelFormat::R16G16B16A16Float,
+                    DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    p,
+                ),
+                Err(_) => (
+                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    Direct3D11CaptureFramePool::CreateFreeThreaded(
+                        &self.winrt_device,
+                        DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                        2,
+                        size,
+                    )
+                    .context("Direct3D11CaptureFramePool::CreateFreeThreaded")?,
+                ),
+            }
+        } else {
+            (
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                Direct3D11CaptureFramePool::CreateFreeThreaded(
+                    &self.winrt_device,
+                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                    2,
+                    size,
+                )
+                .context("Direct3D11CaptureFramePool::CreateFreeThreaded")?,
+            )
+        };
+        let session = pool.CreateCaptureSession(&item).context("CreateCaptureSession")?;
+        let _ = session.SetIsCursorCaptureEnabled(capture_cursor);
+        let _ = session.SetIsBorderRequired(false);
+        session.StartCapture().context("StartCapture")?;
+
+        let (sw, sh) = (size.Width as u32, size.Height as u32);
+        self.staging = create_pool_texture(&self.device, sw, sh, dxgi_fmt)?;
+        self.staging_size = (sw, sh);
+        self.has_captured_frame = false;
+        self._item = item;
+        self.pool = pool;
+        self.session = session;
+        self.size = size;
+        self.pixel_fmt = pixel_fmt;
+        self.dxgi_fmt = dxgi_fmt;
+        self.closed_token = closed_token;
+        tracing::info!("WGC reopened on {} ({sw}x{sh})", self.device_name);
+        Ok((sw, sh))
     }
 
     pub fn set_capture_cursor(&mut self, capture_cursor: bool) {
@@ -481,7 +586,7 @@ impl WgcCapturer {
 
     pub fn acquire(&mut self, timeout_ms: u32) -> Result<Option<CapturedFrame>> {
         if let Some(hwnd) = self.window_hwnd {
-            if !is_window_alive(hwnd) {
+            if !is_window_alive(hwnd) || self.is_closed() {
                 return Err(anyhow!("captured window 0x{hwnd:x} closed"));
             }
         }
@@ -490,6 +595,41 @@ impl WgcCapturer {
             match self.pool.TryGetNextFrame() {
                 Ok(frame) => {
                     let content_size = frame.ContentSize()?;
+                    let surface = frame.Surface()?;
+                    let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
+                    let src_tex: ID3D11Texture2D = unsafe { access.GetInterface()? };
+                    let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+                    unsafe { src_tex.GetDesc(&mut src_desc) };
+
+                    let copied = if src_desc.Width > 0 && src_desc.Height > 0 {
+                        if self.staging_size != (src_desc.Width, src_desc.Height)
+                            || src_desc.Format != self.dxgi_fmt
+                        {
+                            self.dxgi_fmt = src_desc.Format;
+                            self.staging = create_pool_texture(
+                                &self.device,
+                                src_desc.Width,
+                                src_desc.Height,
+                                self.dxgi_fmt,
+                            )?;
+                            self.staging_size = (src_desc.Width, src_desc.Height);
+                        }
+                        unsafe {
+                            self.context.CopyResource(&self.staging, &src_tex);
+                        }
+                        self.has_captured_frame = true;
+                        true
+                    } else {
+                        false
+                    };
+
+                    // Always close and release the acquired frame before calling pool.Recreate().
+                    drop(src_tex);
+                    drop(access);
+                    drop(surface);
+                    let _ = frame.Close();
+                    drop(frame);
+
                     if content_size != self.size && content_size.Width > 0 && content_size.Height > 0 {
                         tracing::info!(
                             "WGC content resized {}x{} -> {}x{}",
@@ -505,27 +645,8 @@ impl WgcCapturer {
                             2,
                             self.size,
                         )?;
-                        self.staging =
-                            create_pool_texture(&self.device, self.size.Width as u32, self.size.Height as u32, self.dxgi_fmt)?;
                     }
-                    let surface = frame.Surface()?;
-                    let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
-                    let src_tex: ID3D11Texture2D = unsafe { access.GetInterface()? };
-                    let mut src_desc = D3D11_TEXTURE2D_DESC::default();
-                    unsafe { src_tex.GetDesc(&mut src_desc) };
-                    if src_desc.Format != self.dxgi_fmt && src_desc.Width > 0 && src_desc.Height > 0 {
-                        self.dxgi_fmt = src_desc.Format;
-                        self.staging =
-                            create_pool_texture(&self.device, self.size.Width as u32, self.size.Height as u32, self.dxgi_fmt)?;
-                    }
-                    // Copy only if sizes match our staging texture (might differ for 1 frame right at resize).
-                    if src_desc.Width == self.size.Width as u32
-                        && src_desc.Height == self.size.Height as u32
-                    {
-                        unsafe {
-                            self.context.CopyResource(&self.staging, &src_tex);
-                        }
-                        let _ = frame.Close();
+                    if copied {
                         return Ok(Some(CapturedFrame {
                             texture: self.staging.clone(),
                             width: src_desc.Width,
@@ -535,7 +656,6 @@ impl WgcCapturer {
                             pointer_visible: None,
                         }));
                     }
-                    let _ = frame.Close();
                     return Ok(None);
                 }
                 Err(_) => {
@@ -551,6 +671,9 @@ impl WgcCapturer {
 
 impl Drop for WgcCapturer {
     fn drop(&mut self) {
+        if let Some(tok) = self.closed_token.take() {
+            let _ = self._item.RemoveClosed(tok);
+        }
         let _ = self.session.Close();
         let _ = self.pool.Close();
     }
@@ -573,6 +696,7 @@ pub struct DdaCapturer {
     pool_fmt: DXGI_FORMAT,
     pool: Vec<ID3D11Texture2D>,
     next_slot: usize,
+    has_captured_frame: bool,
     holding: bool,
     pointer_visible: bool,
 }
@@ -669,6 +793,7 @@ impl DdaCapturer {
                 pool_fmt,
                 pool,
                 next_slot: 0,
+                has_captured_frame: false,
                 holding: false,
                 pointer_visible: true,
             })
@@ -686,6 +811,7 @@ impl DdaCapturer {
                     if (w, h) != (self.width, self.height) && w > 0 && h > 0 {
                         self.width = w;
                         self.height = h;
+                        self.has_captured_frame = false;
                         for t in &mut self.pool {
                             *t = create_pool_texture(&self.device, w, h, self.pool_fmt)?;
                         }
@@ -741,6 +867,7 @@ impl DdaCapturer {
             let slot = self.next_slot;
             self.next_slot = (self.next_slot + 1) % self.pool.len();
             self.context.CopyResource(&self.pool[slot], &tex);
+            self.has_captured_frame = true;
             let _ = self.dup.ReleaseFrame();
             self.holding = false;
             Ok(Some(CapturedFrame {
@@ -874,6 +1001,48 @@ impl Capturer {
         match self {
             Self::Wgc(w) => w.acquire(timeout_ms),
             Self::Dda(d) => d.acquire(timeout_ms),
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        match self {
+            Self::Wgc(w) => w.is_closed(),
+            Self::Dda(_) => false,
+        }
+    }
+
+    pub fn reopen_monitor(&mut self, capture_cursor: bool, prefer_hdr: bool) -> Result<(u32, u32)> {
+        match self {
+            Self::Wgc(w) => w.reopen_monitor(capture_cursor, prefer_hdr),
+            Self::Dda(d) => {
+                d.recreate()?;
+                Ok((d.width.max(2), d.height.max(2)))
+            }
+        }
+    }
+
+    pub fn last_frame(&self) -> Option<CapturedFrame> {
+        match self {
+            Self::Wgc(w) if w.has_captured_frame => Some(CapturedFrame {
+                texture: w.staging.clone(),
+                width: w.staging_size.0,
+                height: w.staging_size.1,
+                dxgi_format: w.dxgi_fmt,
+                is_hdr_surface: is_hdr_dxgi_format(w.dxgi_fmt),
+                pointer_visible: None,
+            }),
+            Self::Dda(d) if d.has_captured_frame => {
+                let last_slot = (d.next_slot + d.pool.len() - 1) % d.pool.len();
+                Some(CapturedFrame {
+                    texture: d.pool[last_slot].clone(),
+                    width: d.width,
+                    height: d.height,
+                    dxgi_format: d.pool_fmt,
+                    is_hdr_surface: is_hdr_dxgi_format(d.pool_fmt),
+                    pointer_visible: Some(d.pointer_visible),
+                })
+            }
+            _ => None,
         }
     }
 }

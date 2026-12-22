@@ -23,7 +23,7 @@ use reach_net::hosts::PresentationMode;
 use reach_proto::control::ColorTransfer;
 
 const FRAMES_IN_FLIGHT: usize = 2;
-const EXT_RING_SLOTS: usize = 2;
+const EXT_RING_SLOTS: usize = 4;
 
 struct GpuImage {
     image: vk::Image,
@@ -89,6 +89,7 @@ pub struct VulkanPresenter {
     swapchain: vk::SwapchainKHR,
     swapchain_format: vk::Format,
     swapchain_extent: vk::Extent2D,
+    last_swapchain_recreate: std::time::Instant,
     swapchain_views: Vec<vk::ImageView>,
     render_finished: Vec<vk::Semaphore>,
     framebuffers: Vec<vk::Framebuffer>,
@@ -291,6 +292,7 @@ impl VulkanPresenter {
             swapchain: vk::SwapchainKHR::null(),
             swapchain_format: vk::Format::UNDEFINED,
             swapchain_extent: vk::Extent2D { width: 0, height: 0 },
+            last_swapchain_recreate: std::time::Instant::now() - std::time::Duration::from_secs(1),
             swapchain_views: Vec::new(),
             render_finished: Vec::new(),
             framebuffers: Vec::new(),
@@ -371,6 +373,16 @@ impl VulkanPresenter {
         }
 
         unsafe { self.device.device_wait_idle() }?;
+        // GPU is idle now; return any external NV12 slots held by in-flight frames so NVDEC never starves.
+        for f in &mut self.frames {
+            if let Some((gen_id, slot_idx)) = f.pending_ext_slot.take() {
+                if let Some(ring) = &self.ext_ring {
+                    if ring.generation == gen_id {
+                        let _ = ring.free_tx.send(slot_idx);
+                    }
+                }
+            }
+        }
         if let Some(old) = self.ext_ring.take() {
             self.retired_ext_rings.push(old);
         }
@@ -488,25 +500,41 @@ impl VulkanPresenter {
         }
     }
 
+    pub fn swapchain_matches(&self, surface_w: u32, surface_h: u32) -> bool {
+        !self.swapchain.is_null()
+            && self.swapchain_extent.width == surface_w.max(2)
+            && self.swapchain_extent.height == surface_h.max(2)
+    }
+
     pub fn present_blank_overlay(
         &mut self,
         surface_w: u32,
         surface_h: u32,
+        allow_swapchain_resize: bool,
         overlay: Option<&OverlaySurface>,
         overlay_changed: bool,
     ) -> Result<()> {
         let target_w = surface_w.max(2);
         let target_h = surface_h.max(2);
         if self.swapchain.is_null()
-            || target_w != self.swapchain_extent.width
-            || target_h != self.swapchain_extent.height
+            || ((target_w != self.swapchain_extent.width
+                || target_h != self.swapchain_extent.height)
+                && (allow_swapchain_resize
+                    || self.last_swapchain_recreate.elapsed() >= std::time::Duration::from_millis(50)))
         {
             self.recreate_swapchain(target_w, target_h, self.presentation_mode)?;
         }
 
         let fi = self.frame_cursor;
         let fence = self.frames[fi].in_flight;
-        unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX) }?;
+        if let Err(e) = unsafe { self.device.wait_for_fences(&[fence], true, 500_000_000) } {
+            if e == vk::Result::TIMEOUT {
+                tracing::warn!("Vulkan fence wait timed out (500ms); resetting idle");
+                let _ = unsafe { self.device.device_wait_idle() };
+                return Ok(());
+            }
+            return Err(anyhow::anyhow!("vkWaitForFences failed: {e}"));
+        }
 
         if let Some((gen_id, slot_idx)) = self.frames[fi].pending_ext_slot.take() {
             if let Some(ring) = &self.ext_ring {
@@ -557,13 +585,16 @@ impl VulkanPresenter {
         let acquire_res = unsafe {
             self.swapchain_loader.acquire_next_image(
                 self.swapchain,
-                u64::MAX,
+                100_000_000,
                 self.frames[fi].image_available,
                 vk::Fence::null(),
             )
         };
-        let img_idx = match acquire_res {
-            Ok((idx, _suboptimal)) => idx,
+        let (img_idx, acquire_suboptimal) = match acquire_res {
+            Ok((idx, suboptimal)) => (idx, suboptimal),
+            Err(vk::Result::TIMEOUT) | Err(vk::Result::NOT_READY) => {
+                return Ok(());
+            }
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                 self.recreate_swapchain(target_w, target_h, self.presentation_mode)?;
                 return Ok(());
@@ -676,8 +707,8 @@ impl VulkanPresenter {
             .swapchains(&swapchains)
             .image_indices(&indices);
         match unsafe { self.swapchain_loader.queue_present(self.queue, &present) } {
-            Ok(false) => {}
-            Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+            Ok(false) if !acquire_suboptimal => {}
+            Ok(_) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                 self.recreate_swapchain(target_w, target_h, self.presentation_mode)?;
             }
             Err(e) => bail!("vkQueuePresentKHR failed: {e}"),
@@ -693,6 +724,7 @@ impl VulkanPresenter {
         content_dims: (u32, u32),
         surface_w: u32,
         surface_h: u32,
+        allow_swapchain_resize: bool,
         resize_frozen: bool,
         overlay: Option<&OverlaySurface>,
         overlay_changed: bool,
@@ -700,15 +732,24 @@ impl VulkanPresenter {
         let target_w = surface_w.max(2);
         let target_h = surface_h.max(2);
         if self.swapchain.is_null()
-            || target_w != self.swapchain_extent.width
-            || target_h != self.swapchain_extent.height
+            || ((target_w != self.swapchain_extent.width
+                || target_h != self.swapchain_extent.height)
+                && (allow_swapchain_resize
+                    || self.last_swapchain_recreate.elapsed() >= std::time::Duration::from_millis(50)))
         {
             self.recreate_swapchain(target_w, target_h, self.presentation_mode)?;
         }
 
         let fi = self.frame_cursor;
         let fence = self.frames[fi].in_flight;
-        unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX) }?;
+        if let Err(e) = unsafe { self.device.wait_for_fences(&[fence], true, 500_000_000) } {
+            if e == vk::Result::TIMEOUT {
+                tracing::warn!("Vulkan fence wait timed out (500ms); resetting idle");
+                let _ = unsafe { self.device.device_wait_idle() };
+                return Ok(());
+            }
+            return Err(anyhow::anyhow!("vkWaitForFences failed: {e}"));
+        }
 
         // Return any external GPU NV12 slot owned by this in-flight frame back to CUDA.
         if let Some((gen_id, slot_idx)) = self.frames[fi].pending_ext_slot.take() {
@@ -816,13 +857,16 @@ impl VulkanPresenter {
         let acquire_res = unsafe {
             self.swapchain_loader.acquire_next_image(
                 self.swapchain,
-                u64::MAX,
+                100_000_000,
                 self.frames[fi].image_available,
                 vk::Fence::null(),
             )
         };
-        let img_idx = match acquire_res {
-            Ok((idx, _suboptimal)) => idx,
+        let (img_idx, acquire_suboptimal) = match acquire_res {
+            Ok((idx, suboptimal)) => (idx, suboptimal),
+            Err(vk::Result::TIMEOUT) | Err(vk::Result::NOT_READY) => {
+                return Ok(());
+            }
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                 self.recreate_swapchain(target_w, target_h, self.presentation_mode)?;
                 return Ok(());
@@ -1009,8 +1053,8 @@ impl VulkanPresenter {
             .swapchains(&swapchains)
             .image_indices(&indices);
         match unsafe { self.swapchain_loader.queue_present(self.queue, &present) } {
-            Ok(false) => {}
-            Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+            Ok(false) if !acquire_suboptimal => {}
+            Ok(_) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                 self.recreate_swapchain(target_w, target_h, self.presentation_mode)?;
             }
             Err(e) => bail!("vkQueuePresentKHR failed: {e}"),
@@ -1225,6 +1269,17 @@ impl VulkanPresenter {
         mode: PresentationMode,
     ) -> Result<()> {
         unsafe { self.device.device_wait_idle() }?;
+        // GPU is idle now; return any external NV12 slots held by in-flight frames so NVDEC never starves.
+        for f in &mut self.frames {
+            if let Some((gen_id, slot_idx)) = f.pending_ext_slot.take() {
+                if let Some(ring) = &self.ext_ring {
+                    if ring.generation == gen_id {
+                        let _ = ring.free_tx.send(slot_idx);
+                    }
+                }
+            }
+        }
+        self.last_swapchain_recreate = std::time::Instant::now();
 
         let caps = unsafe {
             self.surface_loader
@@ -1421,6 +1476,16 @@ impl VulkanPresenter {
 
     fn replace_video_yuv_textures(&mut self, w: u32, h: u32, p010: bool) -> Result<()> {
         unsafe { self.device.device_wait_idle() }?;
+        // GPU is idle now; return any external NV12 slots held by in-flight frames so NVDEC never starves.
+        for f in &mut self.frames {
+            if let Some((gen_id, slot_idx)) = f.pending_ext_slot.take() {
+                if let Some(ring) = &self.ext_ring {
+                    if ring.generation == gen_id {
+                        let _ = ring.free_tx.send(slot_idx);
+                    }
+                }
+            }
+        }
         let y_fmt = if p010 { vk::Format::R16_UNORM } else { vk::Format::R8_UNORM };
         let uv_fmt = if p010 { vk::Format::R16G16_UNORM } else { vk::Format::R8G8_UNORM };
         let new_y = create_image(&self.device, &self.mem_props, w, h, y_fmt)?;
@@ -1434,6 +1499,16 @@ impl VulkanPresenter {
 
     fn replace_video_bgra_texture(&mut self, w: u32, h: u32) -> Result<()> {
         unsafe { self.device.device_wait_idle() }?;
+        // GPU is idle now; return any external NV12 slots held by in-flight frames so NVDEC never starves.
+        for f in &mut self.frames {
+            if let Some((gen_id, slot_idx)) = f.pending_ext_slot.take() {
+                if let Some(ring) = &self.ext_ring {
+                    if ring.generation == gen_id {
+                        let _ = ring.free_tx.send(slot_idx);
+                    }
+                }
+            }
+        }
         let new_b = create_image(
             &self.device,
             &self.mem_props,
@@ -1448,6 +1523,16 @@ impl VulkanPresenter {
 
     fn replace_overlay_texture(&mut self, w: u32, h: u32) -> Result<()> {
         unsafe { self.device.device_wait_idle() }?;
+        // GPU is idle now; return any external NV12 slots held by in-flight frames so NVDEC never starves.
+        for f in &mut self.frames {
+            if let Some((gen_id, slot_idx)) = f.pending_ext_slot.take() {
+                if let Some(ring) = &self.ext_ring {
+                    if ring.generation == gen_id {
+                        let _ = ring.free_tx.send(slot_idx);
+                    }
+                }
+            }
+        }
         let new_ov = create_image(
             &self.device,
             &self.mem_props,

@@ -319,7 +319,10 @@ pub fn set_mode(w: u32, h: u32, hz: u32) -> Result<Duration> {
     let hz = hz.clamp(24, 240);
     let vd = find_virtual_display().context("Reach Virtual Display is not active")?;
     if let Some((cw, ch, chz, _, _)) = current_mode(&vd.entry.device_name) {
-        if cw == w && ch == h && chz == hz {
+        if cw == w
+            && ch == h
+            && (chz == hz || (hz <= 60 && chz == 60 && !mode_listed(&vd.entry.device_name, w, h, hz).1))
+        {
             return Ok(Duration::ZERO);
         }
     }
@@ -327,26 +330,37 @@ pub fn set_mode(w: u32, h: u32, hz: u32) -> Result<Duration> {
     let t0 = Instant::now();
 
     // Only notify the driver via SETMODE when the mode is not already registered in EDS_RAWMODE.
-    // Calling IddCxMonitorUpdateModes2 unconditionally can cause Windows to re-evaluate topology
-    // and momentarily re-activate physical displays while streaming solo.
+    // First try a fast preset-target CCD switch without calling IddCxMonitorUpdateModes2 so we
+    // avoid resetting the indirect display swapchain and stalling WGC capture.
     if !mode_listed(&vd.entry.device_name, w, h, hz).1 {
-        let reply = pipe_command(&format!("SETMODE {w} {h} {hz}"))?;
-        if !reply.starts_with("OK") {
-            bail!("driver rejected SETMODE {w}x{h}@{hz}: {reply}");
+        let setmode_hz = if hz < 60 { 60 } else { hz };
+        if set_mode_via_ccd(&vd.entry.device_name, w, h, setmode_hz, was_solo, false).is_ok() {
+            return Ok(t0.elapsed());
         }
-        let wait_start = Instant::now();
-        while wait_start.elapsed() < Duration::from_millis(250) {
-            if mode_listed(&vd.entry.device_name, w, h, hz).1 {
-                break;
+        if !mode_listed(&vd.entry.device_name, w, h, setmode_hz).1 {
+            let reply = pipe_command(&format!("SETMODE {w} {h} {setmode_hz}"))?;
+            if !reply.starts_with("OK") {
+                bail!("driver rejected SETMODE {w}x{h}@{setmode_hz}: {reply}");
             }
-            std::thread::sleep(Duration::from_millis(10));
+            let wait_start = Instant::now();
+            while wait_start.elapsed() < Duration::from_millis(250) {
+                if mode_listed(&vd.entry.device_name, w, h, setmode_hz).1 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
+        // Always apply via CCD SetDisplayConfig (never ChangeDisplaySettingsExW) so Windows
+        // neither reloads the saved registry topology (which re-activates physical monitors
+        // during solo streaming) nor rejects dynamic modes outside the initial EDID list.
+        set_mode_via_ccd(&vd.entry.device_name, w, h, setmode_hz, was_solo, true)?;
+        return Ok(t0.elapsed());
     }
 
     // Always apply via CCD SetDisplayConfig (never ChangeDisplaySettingsExW) so Windows
     // neither reloads the saved registry topology (which re-activates physical monitors
     // during solo streaming) nor rejects dynamic modes outside the initial EDID list.
-    set_mode_via_ccd(&vd.entry.device_name, w, h, hz, was_solo)?;
+    set_mode_via_ccd(&vd.entry.device_name, w, h, hz, was_solo, true)?;
     Ok(t0.elapsed())
 }
 
@@ -359,7 +373,14 @@ pub fn set_mode(w: u32, h: u32, hz: u32) -> Result<Duration> {
 ///
 /// When `keep_solo` is true, only the virtual display path is kept in `out_paths` so any
 /// physical monitor momentarily woken by `IddCxMonitorUpdateModes2` is immediately detached.
-fn set_mode_via_ccd(device: &str, w: u32, h: u32, hz: u32, keep_solo: bool) -> Result<()> {
+fn set_mode_via_ccd(
+    device: &str,
+    w: u32,
+    h: u32,
+    hz: u32,
+    keep_solo: bool,
+    allow_source_only_fallback: bool,
+) -> Result<()> {
     const PRESET_TARGETS: &[(u32, u32)] = &[
         (1920, 1080),
         (2560, 1440),
@@ -515,10 +536,16 @@ fn set_mode_via_ccd(device: &str, w: u32, h: u32, hz: u32, keep_solo: bool) -> R
     let err1 = match apply_ccd_attempt(Some(target)) {
         Ok(()) => return Ok(()),
         Err(e) => {
-            tracing::warn!("CCD preset target {target:?} switch failed ({e:#}); trying source-only mode");
+            if allow_source_only_fallback {
+                tracing::warn!("CCD preset target {target:?} switch failed ({e:#}); trying source-only mode");
+            }
             e
         }
     };
+
+    if !allow_source_only_fallback {
+        return Err(err1);
+    }
 
     // Attempt 2: source mode only, let Windows pick a valid descriptor target mode.
     apply_ccd_attempt(None)

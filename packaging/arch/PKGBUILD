@@ -1,6 +1,6 @@
 # Maintainer: Jeremy Smith <jeremy.smith9485@gmail.com>
 pkgname=reach-bin
-pkgver=0.11.6
+pkgver=0.11.7
 pkgrel=1
 pkgdesc="Low-latency remote desktop client and host for Windows, Linux/Wayland/Hyprland, and Android"
 arch=('x86_64')

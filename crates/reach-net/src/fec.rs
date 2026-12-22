@@ -4,7 +4,9 @@
 //! computes `m` parity shards. The receiver can rebuild the frame from **any** `k` of the `k + m`
 //! shards, so up to `m` lost datagrams per frame cost zero extra latency.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use reach_proto::datagram::{VideoFlags, VideoShardHeader};
 
@@ -195,6 +197,105 @@ fn newer(a: u32, b: u32) -> bool {
     a != b && a.wrapping_sub(b) < u32::MAX / 2
 }
 
+/// `a` is newer than `b`, with u8 wrap-around.
+fn newer_gen(a: u8, b: u8) -> bool {
+    a != b && a.wrapping_sub(b) < 128
+}
+
+/// Encoded video frame queued between network reassembly and the decoder thread.
+#[derive(Debug, Clone)]
+pub struct QueuedVideoFrame {
+    pub data: Vec<u8>,
+    pub capture_ts_us: u64,
+    pub stream_gen: u8,
+    pub is_keyframe: bool,
+}
+
+struct VideoFrameQueueInner {
+    queue: VecDeque<QueuedVideoFrame>,
+    latest_gen: Option<u8>,
+    closed: bool,
+}
+
+/// Real-time bounded queue that flushes obsolete frames on new generations or keyframes
+/// and never drops an incoming IDR/keyframe when full.
+pub struct VideoFrameQueue {
+    inner: Mutex<VideoFrameQueueInner>,
+    cv: Condvar,
+    max_frames: usize,
+}
+
+impl VideoFrameQueue {
+    pub fn new(max_frames: usize) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(VideoFrameQueueInner {
+                queue: VecDeque::with_capacity(max_frames.max(1)),
+                latest_gen: None,
+                closed: false,
+            }),
+            cv: Condvar::new(),
+            max_frames: max_frames.max(1),
+        })
+    }
+
+    /// Push a completed encoded frame.
+    ///
+    /// Returns `true` if accepted or intentionally ignored (stale generation / closed).
+    /// Returns `false` if a non-keyframe backlog overflowed and was flushed (caller should
+    /// request a fresh keyframe and wait for it).
+    pub fn push(&self, frame: QueuedVideoFrame) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        if g.closed {
+            return true;
+        }
+        if let Some(cur_g) = g.latest_gen {
+            if frame.stream_gen != cur_g {
+                if !newer_gen(frame.stream_gen, cur_g) {
+                    return true;
+                }
+                g.queue.clear();
+                g.latest_gen = Some(frame.stream_gen);
+            }
+        } else {
+            g.latest_gen = Some(frame.stream_gen);
+        }
+        if frame.is_keyframe {
+            g.queue.clear();
+        } else if g.queue.len() >= self.max_frames {
+            g.queue.clear();
+            return false;
+        }
+        g.queue.push_back(frame);
+        self.cv.notify_one();
+        true
+    }
+
+    /// Wait up to `timeout` for the next queued frame.
+    ///
+    /// Returns `Err(())` once the queue is closed and drained.
+    pub fn pop_timeout(&self, timeout: Duration) -> Result<Option<QueuedVideoFrame>, ()> {
+        let mut g = self.inner.lock().unwrap();
+        if g.queue.is_empty() && !g.closed {
+            let (ng, _) = self.cv.wait_timeout(g, timeout).unwrap();
+            g = ng;
+        }
+        if let Some(f) = g.queue.pop_front() {
+            Ok(Some(f))
+        } else if g.closed {
+            Err(())
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn close(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.closed = true;
+        g.queue.clear();
+        self.cv.notify_all();
+    }
+}
+
 impl Reassembler {
     pub fn new() -> Self {
         Self { partial: BTreeMap::new(), stream_gen: None, last_delivered: None, stats: Default::default() }
@@ -215,14 +316,19 @@ impl Reassembler {
         };
         self.stats.shards_received += 1;
 
-        // New encoder generation: drop everything from the old stream.
-        if self.stream_gen != Some(h.stream_gen) {
-            if let Some(_old) = self.stream_gen {
-                self.stats.frames_lost += self.partial.len() as u64;
+        // New encoder generation: drop everything from the old stream and ignore stale trailing shards.
+        if let Some(cur_gen) = self.stream_gen {
+            if h.stream_gen != cur_gen {
+                if !newer_gen(h.stream_gen, cur_gen) {
+                    self.stats.shards_late_or_dup += 1;
+                    return None;
+                }
+                self.partial.clear();
+                self.stream_gen = Some(h.stream_gen);
+                self.last_delivered = None;
             }
-            self.partial.clear();
+        } else {
             self.stream_gen = Some(h.stream_gen);
-            self.last_delivered = None;
         }
 
         if let Some(last) = self.last_delivered {
@@ -493,5 +599,81 @@ mod tests {
         }
         assert!(r.partial.len() <= 8, "partial len={}", r.partial.len());
         assert!(r.stats().frames_lost >= 7, "lost={}", r.stats().frames_lost);
+    }
+
+    #[test]
+    fn stale_generation_shards_do_not_clobber_new_generation_keyframe() {
+        let mut p = Packetizer::new(PacketizerConfig::default()).unwrap();
+        let mut r = Reassembler::new();
+        let f_old = frame(5_000, 1);
+        let f_new = frame(5_000, 2);
+
+        let mut old_pkts = Vec::new();
+        p.packetize(&f_old, FrameMeta { stream_gen: 1, ..meta(10) }, |d| old_pkts.push(d.to_vec()))
+            .unwrap();
+        let mut new_pkts = Vec::new();
+        p.packetize(
+            &f_new,
+            FrameMeta { stream_gen: 2, flags: VideoFlags(VideoFlags::KEYFRAME), ..meta(0) },
+            |d| new_pkts.push(d.to_vec()),
+        )
+        .unwrap();
+
+        // Start partial gen-1 frame, then start gen-2 keyframe.
+        assert!(r.push(&old_pkts[0]).is_none());
+        assert!(r.push(&new_pkts[0]).is_none());
+        assert_eq!(r.stats().frames_lost, 0, "generation cutover must not inflate frames_lost");
+
+        // Trailing out-of-order shard from gen-1 must be ignored without wiping gen-2 partial.
+        assert!(r.push(&old_pkts[1]).is_none());
+        assert_eq!(r.stream_gen, Some(2));
+        assert_eq!(r.stats().shards_late_or_dup, 1);
+
+        // Remaining gen-2 shards must still assemble cleanly.
+        let mut got = None;
+        for d in &new_pkts[1..] {
+            if let Some(c) = r.push(d) {
+                got = Some(c);
+            }
+        }
+        let c = got.expect("gen-2 keyframe should complete");
+        assert_eq!(c.stream_gen, 2);
+        assert_eq!(c.data, f_new);
+    }
+
+    #[test]
+    fn video_frame_queue_flushes_on_keyframe_and_new_generation_and_never_drops_keyframes() {
+        let q = VideoFrameQueue::new(3);
+        let mk = |tag: u8, stream_gen: u8, is_keyframe: bool| QueuedVideoFrame {
+            data: vec![tag],
+            capture_ts_us: tag as u64,
+            stream_gen,
+            is_keyframe,
+        };
+
+        assert!(q.push(mk(1, 1, false)));
+        assert!(q.push(mk(2, 1, false)));
+        assert!(q.push(mk(3, 1, false)));
+        // Overflow of non-keyframes flushes backlog and signals caller to request a keyframe.
+        assert!(!q.push(mk(4, 1, false)));
+        assert!(q.pop_timeout(Duration::from_millis(1)).unwrap().is_none());
+
+        // Refill to capacity; an incoming keyframe must flush stale P-frames and be accepted.
+        assert!(q.push(mk(10, 1, false)));
+        assert!(q.push(mk(11, 1, false)));
+        assert!(q.push(mk(12, 1, false)));
+        assert!(q.push(mk(20, 1, true)));
+        assert_eq!(q.pop_timeout(Duration::from_millis(1)).unwrap().unwrap().data, vec![20]);
+        assert!(q.pop_timeout(Duration::from_millis(1)).unwrap().is_none());
+
+        // New generation flushes old-generation frames; stale generation frame is ignored.
+        assert!(q.push(mk(30, 2, false)));
+        assert!(q.push(mk(31, 1, false))); // stale gen ignored
+        assert!(q.push(mk(40, 3, true)));
+        assert_eq!(q.pop_timeout(Duration::from_millis(1)).unwrap().unwrap().data, vec![40]);
+        assert!(q.pop_timeout(Duration::from_millis(1)).unwrap().is_none());
+
+        q.close();
+        assert!(q.pop_timeout(Duration::from_millis(1)).is_err());
     }
 }

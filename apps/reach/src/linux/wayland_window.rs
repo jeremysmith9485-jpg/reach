@@ -25,7 +25,7 @@ use reach_media::presenter_assets::{
     CORNER_PILL_WIDTH,
 };
 use reach_media::{nvdec, DecodedFrame, ExternalNv12SlotDesc, VideoDecoder};
-use reach_net::fec::Reassembler;
+use reach_net::fec::{QueuedVideoFrame, Reassembler, VideoFrameQueue};
 use reach_net::hosts::{PerHostSettings, PresentationMode, SavedHostStore};
 use reach_net::reconnect::{DisconnectKind, ReconnectBackoff};
 use reach_net::ticket::ConnectionTicket;
@@ -388,6 +388,7 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         logical: (1280, 720),
         scale120: 120,
         configured: false,
+        surface_dirty: false,
         window_resizing: false,
         pointer: None,
         keyboard: None,
@@ -543,6 +544,11 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
                 }
             }
             queue.dispatch_pending(&mut app)?;
+            if app.surface_dirty {
+                app.surface_dirty = false;
+                app.draw_live(&qh);
+                let _ = conn.flush();
+            }
         }
         if app.exit {
             app.vulkan = None;
@@ -730,7 +736,17 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
                 }
             }
         }
-        if got_frame && app.is_live {
+        let swapchain_needs_final_sync = app.is_live
+            && app.configured
+            && app
+                .last_size_change
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(55))
+            && app.vulkan.as_ref().is_some_and(|vk| {
+                let (sw, sh) = app.surface_pixels();
+                !vk.swapchain_matches(sw, sh)
+            });
+        if (got_frame || app.surface_dirty || swapchain_needs_final_sync) && app.is_live {
+            app.surface_dirty = false;
             app.draw_live(&qh);
         }
 
@@ -782,34 +798,6 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
             }
         }
 
-        // Send debounced live resize: fast (40ms) for Hyprland tile swaps, gentler (160ms) while dragging.
-        if app.is_live && app.live_resize && app.configured {
-            if let Some(at) = app.last_size_change {
-                let debounce = if app.window_resizing {
-                    Duration::from_millis(160)
-                } else {
-                    Duration::from_millis(40)
-                };
-                if at.elapsed() >= debounce {
-                    app.last_size_change = None;
-                    let remote = app.remote_desktop_size();
-                    let req = DisplayRequest {
-                        width: remote.0,
-                        height: remote.1,
-                        scale_permille: app.effective_scale_permille(),
-                        refresh_mhz: app.effective_refresh_mhz(),
-                    };
-                    if let Ok(mut g) = app.latest_display_req.lock() {
-                        *g = Some(req);
-                    }
-                    if app.session_ready && app.last_resize_sent != Some(req) {
-                        app.last_resize_sent = Some(req);
-                        app.send_ctrl(ClientMsg::Resize(req));
-                    }
-                }
-            }
-        }
-
         queue.dispatch_pending(&mut app)?;
         let _ = conn.flush();
 
@@ -839,6 +827,35 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
             while rx_ref.read(&mut drain).is_ok() {}
         }
         queue.dispatch_pending(&mut app)?;
+
+        // Send debounced live resize AFTER draining Wayland configure events so Hyprland's
+        // bezier animation settles cleanly before requesting a remote virtual display switch.
+        if app.is_live && app.live_resize && app.configured {
+            if let Some(at) = app.last_size_change {
+                let debounce = if app.window_resizing {
+                    Duration::from_millis(200)
+                } else {
+                    Duration::from_millis(120)
+                };
+                if at.elapsed() >= debounce {
+                    app.last_size_change = None;
+                    let remote = app.remote_desktop_size();
+                    let req = DisplayRequest {
+                        width: remote.0,
+                        height: remote.1,
+                        scale_permille: app.effective_scale_permille(),
+                        refresh_mhz: app.effective_refresh_mhz(),
+                    };
+                    if let Ok(mut g) = app.latest_display_req.lock() {
+                        *g = Some(req);
+                    }
+                    if app.session_ready && app.last_resize_sent != Some(req) {
+                        app.last_resize_sent = Some(req);
+                        app.send_ctrl(ClientMsg::Resize(req));
+                    }
+                }
+            }
+        }
     }
 
     if app.is_live {
@@ -1449,7 +1466,8 @@ async fn run_net_attempt(
     let audio_label_slot = Arc::new(std::sync::Mutex::new(initial_audio_label));
 
     // Video decode pipeline on dedicated thread fed by datagrams.
-    let (frame_tx, frame_rx) = mpsc::sync_channel::<(Vec<u8>, u64, bool)>(6);
+    let frame_queue = VideoFrameQueue::new(4);
+    let frame_queue_dec = frame_queue.clone();
     let (codec_tx, codec_rx) = mpsc::channel::<(Codec, u32, u32)>();
     let dec_stop = attempt_stop.clone();
     let dec_user_stop = user_stop.clone();
@@ -1555,11 +1573,11 @@ async fn run_net_attempt(
                         }
                     }
                 }
-                match frame_rx.recv_timeout(Duration::from_millis(50)) {
-                    Ok((data, pts_us, _is_kf)) => {
+                match frame_queue_dec.pop_timeout(Duration::from_millis(50)) {
+                    Ok(Some(qf)) => {
                         let Some(dec) = decoder.as_mut() else { continue };
                         let t0 = Instant::now();
-                        match dec.decode_raw(&data, pts_us) {
+                        match dec.decode_raw(&qf.data, qf.capture_ts_us) {
                             Ok(Some(raw)) => {
                                 last_dims = (raw.width(), raw.height());
                                 let _ = hist.record(t0.elapsed().as_micros().max(1) as u64);
@@ -1577,8 +1595,8 @@ async fn run_net_attempt(
                             }
                         }
                     }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Ok(None) => {}
+                    Err(()) => break,
                 }
                 if last_rep.elapsed() >= Duration::from_secs(1) {
                     let dec_name = decoder.as_ref().map(|d| d.name()).unwrap_or("none");
@@ -1666,6 +1684,10 @@ async fn run_net_attempt(
                     outcome_kind = DisconnectKind::Terminal;
                     outcome_reason.clear();
                     break;
+                }
+                if need_kf && session_established && last_lost_kf.elapsed() >= Duration::from_millis(450) {
+                    last_lost_kf = Instant::now();
+                    let _ = ctrl_tx.send(ClientMsg::RequestKeyframe);
                 }
             }
             _ = audio_stats_tick.tick() => {
@@ -1897,11 +1919,14 @@ async fn run_net_attempt(
                                             last_lost_kf = Instant::now();
                                             let _ = ctrl_tx.send(ClientMsg::RequestKeyframe);
                                         }
-                                    } else if let Err(mpsc::TrySendError::Full(_)) =
-                                        frame_tx.try_send((frame.data, frame.capture_ts_us, is_kf))
-                                    {
+                                    } else if !frame_queue.push(QueuedVideoFrame {
+                                        data: frame.data,
+                                        capture_ts_us: frame.capture_ts_us,
+                                        stream_gen: frame.stream_gen,
+                                        is_keyframe: is_kf,
+                                    }) {
                                         need_kf = true;
-                                        if last_lost_kf.elapsed() >= Duration::from_millis(450) {
+                                        if last_lost_kf.elapsed() >= Duration::from_millis(250) {
                                             last_lost_kf = Instant::now();
                                             let _ = ctrl_tx.send(ClientMsg::RequestKeyframe);
                                         }
@@ -1939,7 +1964,7 @@ async fn run_net_attempt(
     }
 
     attempt_stop.store(true, Ordering::Relaxed);
-    drop(frame_tx);
+    frame_queue.close();
     let _ = tokio::task::spawn_blocking(move || {
         if let Ok(t) = dec_thread {
             let _ = t.join();
@@ -2038,6 +2063,7 @@ struct App {
     logical: (u32, u32),
     scale120: u32,
     configured: bool,
+    surface_dirty: bool,
     window_resizing: bool,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
@@ -2315,8 +2341,10 @@ impl App {
                 self.egui_ctx.request_repaint();
             }
             HostMsg::StreamStart { width, height, refresh_mhz, .. } => {
-                if width > 0 && height > 0 {
+                if width > 0 && height > 0 && self.stream_declared_dims != (width, height) {
                     self.stream_declared_dims = (width, height);
+                    // Force external NV12 ring re-check on A -> B -> A resolution bounces.
+                    self.last_ext_ring_dims = None;
                 }
                 self.stream_refresh_hz = (refresh_mhz / 1000).clamp(30, 144);
                 self.overlay_dirty = true;
@@ -3035,9 +3063,14 @@ impl App {
                 let _ = self.conn.flush();
             }
             if let Some(vk) = self.vulkan.as_mut() {
+                let allow_sc_resize = self.viewport.is_none()
+                    || self
+                        .last_size_change
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(55));
                 if let Err(e) = vk.present_blank_overlay(
                     surf_w,
                     surf_h,
+                    allow_sc_resize,
                     self.overlay_surface.as_ref(),
                     ov_dirty,
                 ) {
@@ -3186,11 +3219,16 @@ impl App {
                 vp.set_destination(self.logical.0 as i32, self.logical.1 as i32);
                 let _ = self.conn.flush();
             }
+            let allow_sc_resize = self.viewport.is_none()
+                || self
+                    .last_size_change
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(55));
             let present_res = self.vulkan.as_mut().expect("vk").present_frame(
                 frame,
                 self.stream_declared_dims,
                 surf_w,
                 surf_h,
+                allow_sc_resize,
                 true,
                 ov_ref,
                 ov_dirty,
@@ -3374,7 +3412,7 @@ impl WindowHandler for App {
     fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
         self.exit = true;
     }
-    fn configure(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &Window, c: WindowConfigure, _: u32) {
+    fn configure(&mut self, _: &Connection, _qh: &QueueHandle<Self>, _: &Window, c: WindowConfigure, _: u32) {
         let w = c.new_size.0.map(|v| v.get()).unwrap_or(self.logical.0);
         let h = c.new_size.1.map(|v| v.get()).unwrap_or(self.logical.1);
         let was_resizing = self.window_resizing;
@@ -3397,7 +3435,7 @@ impl WindowHandler for App {
             );
         }
         if self.is_live {
-            self.draw_live(qh);
+            self.surface_dirty = true;
         } else {
             self.draw_offline();
         }

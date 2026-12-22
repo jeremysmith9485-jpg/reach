@@ -616,6 +616,15 @@ unsafe extern "C" fn seq_callback(user: *mut c_void, fmt: *mut CUVIDEOFORMAT) ->
             state.last_error = Some("seq_callback: cuCtxPushCurrent failed".into());
             return 0;
         };
+        #[cfg(target_os = "linux")]
+        if state
+            .ext_ring
+            .as_ref()
+            .and_then(|r| r.slots.first())
+            .is_some_and(|s| s.width != vis_w || s.height != vis_h || is_10bit)
+        {
+            destroy_external_ring(&state.api, state.ext_ring.take());
+        }
         if !state.decoder.is_null() {
             let _ = (state.api.cuvid_destroy_decoder)(state.decoder);
             state.decoder = null_mut();
@@ -717,9 +726,13 @@ unsafe extern "C" fn display_callback(user: *mut c_void, disp: *mut CUVIDPARSERD
             if let (Some(ring), Some(sync_fn)) =
                 (state.ext_ring.as_ref(), state.api.cu_ctx_synchronize)
             {
-                if let Ok(slot_idx) = ring.free_slot_rx.try_recv() {
-                    if let Some(slot) = ring.slots.get(slot_idx) {
-                        if slot.width == state.visible_w && slot.height == state.visible_h {
+                let dims_match = ring
+                    .slots
+                    .first()
+                    .is_some_and(|s| s.width == state.visible_w && s.height == state.visible_h);
+                if dims_match {
+                    if let Ok(slot_idx) = ring.free_slot_rx.try_recv() {
+                        if let Some(slot) = ring.slots.get(slot_idx) {
                             let mut cp_y: CUDA_MEMCPY2D = std::mem::zeroed();
                             cp_y.srcMemoryType = CU_MEMORYTYPE_DEVICE;
                             cp_y.srcDevice = dev_ptr;
