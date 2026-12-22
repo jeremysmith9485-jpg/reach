@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -236,6 +236,9 @@ impl WinViewerController {
         let drag_in_accepted = Arc::new(AtomicBool::new(true));
         let session_conn: SessionConnSlot = Arc::new(Mutex::new(None));
         let latest_display_req: Arc<Mutex<Option<DisplayRequest>>> = Arc::new(Mutex::new(None));
+        let mic_capture_armed = Arc::new(AtomicBool::new(false));
+        let mic_transmitting = Arc::new(AtomicBool::new(false));
+        let mic_level_permille = Arc::new(AtomicU32::new(0));
         let (dev_tx, dev_rx) = mpsc::sync_channel::<Option<ID3D11Device>>(1);
 
         let base_title = if is_local_loopback {
@@ -284,6 +287,9 @@ impl WinViewerController {
         let drag_acc_win = drag_in_accepted.clone();
         let sess_win = session_conn.clone();
         let disp_req_win = latest_display_req.clone();
+        let mic_arm_win = mic_capture_armed.clone();
+        let mic_tx_win = mic_transmitting.clone();
+        let mic_lvl_win = mic_level_permille.clone();
 
         let win_thread = std::thread::Builder::new()
             .name("reach-win-d3d11-window".into())
@@ -307,6 +313,9 @@ impl WinViewerController {
                     latest_win,
                     hwnd_win,
                     dev_tx,
+                    mic_arm_win,
+                    mic_tx_win,
+                    mic_lvl_win,
                     ctx_win.clone(),
                 ) {
                     tracing::error!("D3D11 viewer window failed: {e:#}");
@@ -334,6 +343,9 @@ impl WinViewerController {
         let drag_acc_net = drag_in_accepted;
         let sess_net = session_conn;
         let disp_req_net = latest_display_req;
+        let mic_arm_net = mic_capture_armed;
+        let mic_tx_net = mic_transmitting;
+        let mic_lvl_net = mic_level_permille;
 
         let net_thread = std::thread::Builder::new()
             .name("reach-win-viewer".into())
@@ -366,6 +378,9 @@ impl WinViewerController {
                     closed_net.clone(),
                     vs_net.clone(),
                     shared_net.clone(),
+                    mic_arm_net,
+                    mic_tx_net,
+                    mic_lvl_net,
                     ctx_net.clone(),
                 )) {
                     tracing::warn!("Windows viewer exited: {e:#}");
@@ -482,6 +497,15 @@ struct WindowState {
     forward_all_kb: bool,
     focused: bool,
     mute_speakers: bool,
+    mic_enabled: bool,
+    mic_ptt_mode: bool,
+    ptt_hotkey: crate::prefs::PttHotkeyPreset,
+    ptt_held: bool,
+    mic_capture_armed: Arc<AtomicBool>,
+    mic_transmitting: Arc<AtomicBool>,
+    mic_level_permille: Arc<AtomicU32>,
+    last_meter_draw: Instant,
+    restart_confirm_until: Option<Instant>,
     show_overlay: bool,
     crisp_text: bool,
     codec_pref: CodecPref,
@@ -656,8 +680,12 @@ impl WindowState {
                     codec_supported: self.codec_supported,
                     live_resize: self.live_resize,
                     audio_muted: self.mute_speakers,
-                    mic_supported: false,
-                    mic_enabled: false,
+                    mic_supported: !self.is_local_loopback && self.host_allow_mic_gamepads,
+                    mic_enabled: self.mic_enabled,
+                    mic_ptt_mode: self.mic_ptt_mode,
+                    ptt_key_label: self.ptt_hotkey.short_label().to_string(),
+                    mic_transmitting: self.mic_transmitting.load(Ordering::Relaxed),
+                    mic_level: self.mic_level_permille.load(Ordering::Relaxed) as f32 / 1000.0,
                     stats_enabled: self.show_overlay,
                     forward_keys: self.forward_all_kb,
                     mouse_policy,
@@ -698,6 +726,9 @@ impl WindowState {
                     inbox_label,
                     active_transfers,
                     has_copied_url: self.latest_copied_url.is_some(),
+                    restart_confirm_armed: self
+                        .restart_confirm_until
+                        .is_some_and(|u| Instant::now() < u),
                     is_local_loopback: self.is_local_loopback,
                     view_only: !self.host_allow_input,
                     hovered: self.quick_menu_hovered,
@@ -939,13 +970,24 @@ impl WindowState {
             .unwrap_or(false)
     }
 
+    fn sync_mic_atomics(&mut self) {
+        let allowed = !self.is_local_loopback && self.host_allow_mic_gamepads;
+        let armed = allowed && self.mic_enabled;
+        let tx = armed && (!self.mic_ptt_mode || self.ptt_held);
+        self.mic_capture_armed.store(armed, Ordering::Release);
+        self.mic_transmitting.store(tx, Ordering::Release);
+    }
+
     fn set_quick_menu_open(&mut self, open: bool) {
         if self.quick_menu_open == open {
             return;
         }
         self.quick_menu_open = open;
         self.quick_menu_hovered = None;
+        self.restart_confirm_until = None;
         if open {
+            self.ptt_held = false;
+            self.sync_mic_atomics();
             self.refresh_latest_copied_url();
             self.left_btn_down = false;
             self.ll_hook.uninstall();
@@ -1047,7 +1089,74 @@ impl WindowState {
                 self.mark_overlay_dirty();
                 self.present_now();
             }
-            QuickMenuAction::ToggleMic | QuickMenuAction::SetTargetFps(_) => {}
+            QuickMenuAction::ToggleMic if !self.is_local_loopback && self.host_allow_mic_gamepads => {
+                self.mic_enabled = !self.mic_enabled;
+                if !self.mic_enabled {
+                    self.ptt_held = false;
+                }
+                self.sync_mic_atomics();
+                let _ = self.to_net.send(ToNet::Ctrl(ClientMsg::MicEnable {
+                    enabled: self.mic_enabled,
+                    sample_rate: reach_media::audio::MIC_SAMPLE_RATE,
+                    channels: 1,
+                }));
+                self.mark_overlay_dirty();
+                self.present_now();
+            }
+            QuickMenuAction::ToggleMicMode if !self.is_local_loopback && self.host_allow_mic_gamepads => {
+                self.mic_ptt_mode = !self.mic_ptt_mode;
+                self.ptt_held = false;
+                if self.mic_ptt_mode && !self.mic_enabled {
+                    self.mic_enabled = true;
+                    let _ = self.to_net.send(ToNet::Ctrl(ClientMsg::MicEnable {
+                        enabled: true,
+                        sample_rate: reach_media::audio::MIC_SAMPLE_RATE,
+                        channels: 1,
+                    }));
+                }
+                self.sync_mic_atomics();
+                if let Ok(mut g) = self.shared.lock() {
+                    g.ui_prefs.mic_push_to_talk = self.mic_ptt_mode;
+                    g.ui_prefs.save(&crate::identity::ui_prefs_path());
+                }
+                self.mark_overlay_dirty();
+                self.present_now();
+            }
+            QuickMenuAction::CyclePttKey => {
+                self.ptt_hotkey = self.ptt_hotkey.next();
+                self.ptt_held = false;
+                self.sync_mic_atomics();
+                if let Ok(mut g) = self.shared.lock() {
+                    g.ui_prefs.ptt_hotkey = self.ptt_hotkey.id().to_string();
+                    g.ui_prefs.save(&crate::identity::ui_prefs_path());
+                }
+                self.mark_overlay_dirty();
+                self.present_now();
+            }
+            QuickMenuAction::RequestRestartHost if !self.is_local_loopback && self.host_allow_input => {
+                let confirmed = self
+                    .restart_confirm_until
+                    .is_some_and(|u| Instant::now() < u);
+                if confirmed {
+                    self.restart_confirm_until = None;
+                    let _ = self.to_net.send(ToNet::Ctrl(ClientMsg::RestartHostPc));
+                    self.set_quick_menu_open(false);
+                    self.show_toast(
+                        "Restart Host PC",
+                        "Restart requested — auto-reconnect armed (90s)",
+                        [251, 191, 36, 255],
+                    );
+                    self.present_now();
+                } else {
+                    self.restart_confirm_until = Some(Instant::now() + Duration::from_secs(4));
+                    self.mark_overlay_dirty();
+                    self.present_now();
+                }
+            }
+            QuickMenuAction::ToggleMic
+            | QuickMenuAction::ToggleMicMode
+            | QuickMenuAction::RequestRestartHost
+            | QuickMenuAction::SetTargetFps(_) => {}
             QuickMenuAction::ToggleHud => {
                 self.show_overlay = !self.show_overlay;
                 self.mark_overlay_dirty();
@@ -1277,6 +1386,9 @@ fn run_d3d11_window(
     latest_frame: Arc<Mutex<Option<DecodedFrame>>>,
     hwnd_raw: Arc<AtomicUsize>,
     dev_tx: mpsc::SyncSender<Option<ID3D11Device>>,
+    mic_capture_armed: Arc<AtomicBool>,
+    mic_transmitting: Arc<AtomicBool>,
+    mic_level_permille: Arc<AtomicU32>,
     egui_ctx: egui::Context,
 ) -> Result<()> {
     let ole_ok = unsafe { OleInitialize(None).is_ok() };
@@ -1405,7 +1517,13 @@ fn run_d3d11_window(
         hdr_enabled: prefs.hdr_enabled,
     }));
 
-    let (default_show_hud, default_corner_pill, default_crisp_text) = shared
+    let (
+        default_show_hud,
+        default_corner_pill,
+        default_crisp_text,
+        default_mic_ptt,
+        default_ptt_key,
+    ) = shared
         .lock()
         .ok()
         .map(|g| {
@@ -1413,9 +1531,17 @@ fn run_d3d11_window(
                 g.ui_prefs.default_show_hud,
                 g.ui_prefs.show_viewer_corner_pill,
                 g.ui_prefs.crisp_text_sharpening,
+                g.ui_prefs.mic_push_to_talk,
+                crate::prefs::PttHotkeyPreset::from_id(&g.ui_prefs.ptt_hotkey),
             )
         })
-        .unwrap_or((false, false, true));
+        .unwrap_or((
+            false,
+            false,
+            true,
+            false,
+            crate::prefs::PttHotkeyPreset::RightAlt,
+        ));
     let sup_codecs = supported_client_codecs();
     let codec_supported = [
         sup_codecs.contains(&Codec::Av1),
@@ -1453,6 +1579,15 @@ fn run_d3d11_window(
         forward_all_kb: false,
         focused: true,
         mute_speakers: mute_initial,
+        mic_enabled: false,
+        mic_ptt_mode: default_mic_ptt,
+        ptt_hotkey: default_ptt_key,
+        ptt_held: false,
+        mic_capture_armed,
+        mic_transmitting,
+        mic_level_permille,
+        last_meter_draw: Instant::now() - Duration::from_secs(1),
+        restart_confirm_until: None,
         show_overlay: default_show_hud,
         crisp_text: default_crisp_text,
         codec_pref: prefs.codec,
@@ -1685,6 +1820,11 @@ extern "system" fn viewer_wnd_proc(
                             st.host_allow_files = allow_files;
                             st.host_allow_clipboard = allow_clipboard;
                             st.host_allow_mic_gamepads = allow_mic_gamepads;
+                            if !allow_mic_gamepads {
+                                st.mic_enabled = false;
+                                st.ptt_held = false;
+                                st.sync_mic_atomics();
+                            }
                             if !allow_input {
                                 st.left_btn_down = false;
                                 st.forward_all_kb = false;
@@ -1924,6 +2064,21 @@ extern "system" fn viewer_wnd_proc(
                         need_present = true;
                     }
                 }
+                if let Some(until) = st.restart_confirm_until {
+                    if Instant::now() >= until {
+                        st.restart_confirm_until = None;
+                        st.mark_overlay_dirty();
+                        need_present = true;
+                    }
+                }
+                if st.quick_menu_open
+                    && st.mic_enabled
+                    && st.last_meter_draw.elapsed() >= Duration::from_millis(60)
+                {
+                    st.last_meter_draw = Instant::now();
+                    st.mark_overlay_dirty();
+                    need_present = true;
+                }
                 if st.last_transfer_poll.elapsed() >= Duration::from_millis(120) {
                     st.last_transfer_poll = Instant::now();
                     let (mgr_opt, auto_prompt_url) = st
@@ -2083,6 +2238,8 @@ extern "system" fn viewer_wnd_proc(
             WM_KILLFOCUS => {
                 st.focused = false;
                 st.left_btn_down = false;
+                st.ptt_held = false;
+                st.sync_mic_atomics();
                 st.forward_all_kb = false;
                 st.ll_hook.uninstall();
                 st.pointer_lock.release();
@@ -2281,6 +2438,24 @@ extern "system" fn viewer_wnd_proc(
                 } else if msg == WM_LBUTTONUP {
                     st.left_btn_down = false;
                 }
+                if matches!(msg, WM_XBUTTONDOWN | WM_XBUTTONUP)
+                    && !st.is_local_loopback
+                    && st.mic_ptt_mode
+                    && st.mic_enabled
+                    && st.host_allow_mic_gamepads
+                    && st.ptt_hotkey.is_mouse_back()
+                {
+                    let xb = (wparam.0 >> 16) & 0xFFFF;
+                    if xb == 1 {
+                        st.ptt_held = msg == WM_XBUTTONDOWN;
+                        st.sync_mic_atomics();
+                        if st.quick_menu_open {
+                            st.mark_overlay_dirty();
+                            st.present_now();
+                        }
+                        return LRESULT(0);
+                    }
+                }
                 if st.forward_input && st.host_allow_input {
                     let (btn, down) = match msg {
                         WM_LBUTTONDOWN => (MouseButton::Left, true),
@@ -2304,6 +2479,24 @@ extern "system" fn viewer_wnd_proc(
                 if st.quick_menu_open {
                     return LRESULT(0);
                 }
+                if matches!(msg, WM_XBUTTONDOWN | WM_XBUTTONUP)
+                    && !st.is_local_loopback
+                    && st.mic_ptt_mode
+                    && st.mic_enabled
+                    && st.host_allow_mic_gamepads
+                    && st.ptt_hotkey.is_mouse_back()
+                {
+                    let xb = (wparam.0 >> 16) & 0xFFFF;
+                    if xb == 1 {
+                        st.ptt_held = msg == WM_XBUTTONDOWN;
+                        st.sync_mic_atomics();
+                        if st.quick_menu_open {
+                            st.mark_overlay_dirty();
+                            st.present_now();
+                        }
+                        return LRESULT(0);
+                    }
+                }
                 if st.forward_input && st.host_allow_input {
                     let dy = ((wparam.0 >> 16) as u16 as i16) as i32;
                     if dy != 0 {
@@ -2315,6 +2508,24 @@ extern "system" fn viewer_wnd_proc(
             WM_MOUSEHWHEEL => {
                 if st.quick_menu_open {
                     return LRESULT(0);
+                }
+                if matches!(msg, WM_XBUTTONDOWN | WM_XBUTTONUP)
+                    && !st.is_local_loopback
+                    && st.mic_ptt_mode
+                    && st.mic_enabled
+                    && st.host_allow_mic_gamepads
+                    && st.ptt_hotkey.is_mouse_back()
+                {
+                    let xb = (wparam.0 >> 16) & 0xFFFF;
+                    if xb == 1 {
+                        st.ptt_held = msg == WM_XBUTTONDOWN;
+                        st.sync_mic_atomics();
+                        if st.quick_menu_open {
+                            st.mark_overlay_dirty();
+                            st.present_now();
+                        }
+                        return LRESULT(0);
+                    }
                 }
                 if st.forward_input && st.host_allow_input {
                     let dx = ((wparam.0 >> 16) as u16 as i16) as i32;
@@ -2380,6 +2591,30 @@ extern "system" fn viewer_wnd_proc(
                                 "Host Audio",
                                 if st.mute_speakers { "Muted" } else { "Unmuted" },
                                 if st.mute_speakers { [230, 175, 55, 255] } else { [56, 200, 140, 255] },
+                            );
+                            st.present_now();
+                            true
+                        }
+                        0x56 if !st.is_local_loopback && st.host_allow_mic_gamepads => {
+                            st.quick_menu_open = false;
+                            st.mic_enabled = !st.mic_enabled;
+                            if !st.mic_enabled {
+                                st.ptt_held = false;
+                            }
+                            st.sync_mic_atomics();
+                            let _ = st.to_net.send(ToNet::Ctrl(ClientMsg::MicEnable {
+                                enabled: st.mic_enabled,
+                                sample_rate: reach_media::audio::MIC_SAMPLE_RATE,
+                                channels: 1,
+                            }));
+                            st.show_toast(
+                                "Microphone",
+                                if st.mic_enabled {
+                                    if st.mic_ptt_mode { "PTT Armed" } else { "Live to host" }
+                                } else {
+                                    "Muted"
+                                },
+                                if st.mic_enabled { [56, 200, 140, 255] } else { [120, 130, 150, 255] },
                             );
                             st.present_now();
                             true
@@ -2621,6 +2856,30 @@ extern "system" fn viewer_wnd_proc(
                             st.present_now();
                             true
                         }
+                        0x56 if !st.is_local_loopback && st.host_allow_mic_gamepads => {
+                            // Ctrl+Alt+V -> Toggle Microphone (or arm/mute PTT)
+                            st.mic_enabled = !st.mic_enabled;
+                            if !st.mic_enabled {
+                                st.ptt_held = false;
+                            }
+                            st.sync_mic_atomics();
+                            let _ = st.to_net.send(ToNet::Ctrl(ClientMsg::MicEnable {
+                                enabled: st.mic_enabled,
+                                sample_rate: reach_media::audio::MIC_SAMPLE_RATE,
+                                channels: 1,
+                            }));
+                            st.show_toast(
+                                "Microphone",
+                                if st.mic_enabled {
+                                    if st.mic_ptt_mode { "PTT Armed" } else { "Live to host" }
+                                } else {
+                                    "Muted"
+                                },
+                                if st.mic_enabled { [56, 200, 140, 255] } else { [120, 130, 150, 255] },
+                            );
+                            st.present_now();
+                            true
+                        }
                         0x52 => {
                             // Ctrl+Alt+R -> Enable live resize & Force Resize
                             if !st.is_local_loopback && !st.live_resize {
@@ -2712,6 +2971,19 @@ extern "system" fn viewer_wnd_proc(
                 if st.quick_menu_open {
                     return LRESULT(0);
                 }
+                if !st.is_local_loopback
+                    && st.mic_ptt_mode
+                    && st.mic_enabled
+                    && st.host_allow_mic_gamepads
+                    && st.ptt_hotkey.matches_win_vk(vk, ext)
+                    && !(ctrl_down && alt_down)
+                {
+                    if !repeat && st.ptt_held != down {
+                        st.ptt_held = down;
+                        st.sync_mic_atomics();
+                    }
+                    return LRESULT(0);
+                }
                 if st.forward_input && st.host_allow_input && !repeat {
                     if let Some(hid) = win_scancode_to_hid(sc, ext) {
                         if down {
@@ -2760,6 +3032,7 @@ struct ViewerAttemptOutcome {
     kind: DisconnectKind,
     connected_this_attempt: bool,
     reason: String,
+    reboot_window_secs: Option<u16>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2781,6 +3054,9 @@ async fn run_viewer_client(
     closed: Arc<AtomicBool>,
     vs: Arc<Mutex<ViewerShared>>,
     shared: SharedHandle,
+    mic_capture_armed: Arc<AtomicBool>,
+    mic_transmitting: Arc<AtomicBool>,
+    mic_level_permille: Arc<AtomicU32>,
     egui_ctx: egui::Context,
 ) -> Result<()> {
     let codecs = prefs.codec.apply_to_supported(&supported_client_codecs());
@@ -2843,10 +3119,11 @@ async fn run_viewer_client(
 
     while !stop.load(Ordering::Relaxed) {
         let is_reconnect = had_connected;
+        let max_attempt_timeout = if backoff.window_secs() > 30 { 6 } else { 8 };
         let connect_timeout = if is_reconnect {
             backoff
                 .remaining_at(Instant::now())
-                .clamp(Duration::from_secs(2), Duration::from_secs(8))
+                .clamp(Duration::from_secs(2), Duration::from_secs(max_attempt_timeout))
         } else {
             Duration::from_secs(8)
         };
@@ -2870,6 +3147,9 @@ async fn run_viewer_client(
             closed.clone(),
             vs.clone(),
             shared.clone(),
+            mic_capture_armed.clone(),
+            mic_transmitting.clone(),
+            mic_level_permille.clone(),
             egui_ctx.clone(),
             player.clone(),
         )
@@ -2881,6 +3161,10 @@ async fn run_viewer_client(
         if outcome.connected_this_attempt {
             had_connected = true;
             backoff.reset();
+        }
+        if let Some(secs) = outcome.reboot_window_secs {
+            had_connected = true;
+            backoff.arm_reboot_window(secs);
         }
 
         if stop.load(Ordering::Relaxed) || outcome.kind == DisconnectKind::Terminal {
@@ -2897,7 +3181,8 @@ async fn run_viewer_client(
 
         let Some(step) = backoff.next_step(Instant::now()) else {
             last_err = Some(format!(
-                "Reconnect timed out after 30s ({})",
+                "Reconnect timed out after {}s ({})",
+                backoff.window_secs(),
                 outcome.reason
             ));
             break;
@@ -3001,6 +3286,9 @@ async fn run_viewer_attempt(
     closed: Arc<AtomicBool>,
     vs: Arc<Mutex<ViewerShared>>,
     shared: SharedHandle,
+    mic_capture_armed: Arc<AtomicBool>,
+    mic_transmitting: Arc<AtomicBool>,
+    mic_level_permille: Arc<AtomicU32>,
     egui_ctx: egui::Context,
     player: Arc<Option<WasapiPlayer>>,
 ) -> ViewerAttemptOutcome {
@@ -3021,6 +3309,7 @@ async fn run_viewer_attempt(
                 kind: DisconnectKind::UnexpectedDrop,
                 connected_this_attempt: false,
                 reason: format!("bind viewer iroh endpoint: {e:#}"),
+                reboot_window_secs: None,
             };
         }
     };
@@ -3035,6 +3324,7 @@ async fn run_viewer_attempt(
                 kind: DisconnectKind::Terminal,
                 connected_this_attempt: false,
                 reason: format!("parse host endpoint_id: {e:#}"),
+                reboot_window_secs: None,
             };
         }
     };
@@ -3058,6 +3348,7 @@ async fn run_viewer_attempt(
                 kind: DisconnectKind::UnexpectedDrop,
                 connected_this_attempt: false,
                 reason: format!("connect failed: {e}"),
+                reboot_window_secs: None,
             };
         }
         Err(_) => {
@@ -3066,6 +3357,7 @@ async fn run_viewer_attempt(
                 kind: DisconnectKind::UnexpectedDrop,
                 connected_this_attempt: false,
                 reason: "connect timed out".into(),
+                reboot_window_secs: None,
             };
         }
     };
@@ -3076,6 +3368,7 @@ async fn run_viewer_attempt(
             kind: DisconnectKind::Terminal,
             connected_this_attempt: false,
             reason: String::new(),
+            reboot_window_secs: None,
         };
     }
 
@@ -3112,6 +3405,7 @@ async fn run_viewer_attempt(
                 kind: DisconnectKind::UnexpectedDrop,
                 connected_this_attempt: false,
                 reason: format!("open_bi control: {e}"),
+                reboot_window_secs: None,
             };
         }
     };
@@ -3171,6 +3465,7 @@ async fn run_viewer_attempt(
             kind: DisconnectKind::Terminal,
             connected_this_attempt: false,
             reason: format!("encode hello: {e:#}"),
+            reboot_window_secs: None,
         };
     }
     if let Err(e) = send_stream.write_all(&wire).await {
@@ -3182,6 +3477,7 @@ async fn run_viewer_attempt(
             kind: DisconnectKind::UnexpectedDrop,
             connected_this_attempt: false,
             reason: format!("send hello: {e}"),
+            reboot_window_secs: None,
         };
     }
 
@@ -3469,7 +3765,18 @@ async fn run_viewer_attempt(
     let mut last_stream_cfg: Option<(Codec, u32, u32, bool)> = None;
     let mut outcome_kind = DisconnectKind::UnexpectedDrop;
     let mut outcome_reason = "Connection lost".to_string();
+    let mut outcome_reboot_window: Option<u16> = None;
     let mut session_established = false;
+    let mic_input = (!is_local_loopback).then(|| {
+        crate::win::audio::WasapiMicInput::start(
+            conn.clone(),
+            epoch,
+            mic_capture_armed.clone(),
+            mic_transmitting.clone(),
+            mic_level_permille.clone(),
+            attempt_stop.clone(),
+        )
+    });
     let mut stop_poll = tokio::time::interval(Duration::from_millis(100));
 
     while !attempt_stop.load(Ordering::Relaxed) && !user_stop.load(Ordering::Relaxed) {
@@ -3787,6 +4094,19 @@ async fn run_viewer_attempt(
                                     egui_ctx.request_repaint();
                                     break;
                                 }
+                                HostMsg::HostRebooting {
+                                    reconnect_window_secs,
+                                    message,
+                                } => {
+                                    tracing::info!(
+                                        "host rebooting (arming {reconnect_window_secs}s reconnect): {message}"
+                                    );
+                                    outcome_kind = DisconnectKind::UnexpectedDrop;
+                                    outcome_reason = message;
+                                    outcome_reboot_window = Some(reconnect_window_secs);
+                                    attempt_stop.store(true, Ordering::Relaxed);
+                                    break;
+                                }
                                 HostMsg::Error { message } => {
                                     if let Ok(mut g) = vs.lock() {
                                         g.error = Some(message.clone());
@@ -3887,6 +4207,7 @@ async fn run_viewer_attempt(
     }
 
     attempt_stop.store(true, Ordering::Relaxed);
+    drop(mic_input);
     vframe_queue.close();
     drop(a_tx);
     let _ = tokio::task::spawn_blocking(move || {
@@ -3918,6 +4239,7 @@ async fn run_viewer_attempt(
         kind: outcome_kind,
         connected_this_attempt: session_established,
         reason: outcome_reason,
+        reboot_window_secs: outcome_reboot_window,
     }
 }
 

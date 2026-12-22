@@ -22,6 +22,11 @@
     <binary>reach</binary>
   </provides>
   <releases>
+    <release version="0.12.0" date="2026-12-22">
+      <description>
+        <p>Official v0.12.0 milestone release featuring pre-cached instant zero-blink virtual-display resizes, Direct LAN path-aware ABR with live AV1/HEVC/H.264 codec switching, GPU Crisp Text (CAS) sharpening and full Capture/Encode/Network/Decode/Present HUD breakdown, Hyprland native reach --connect CLI and launcher shortcuts, dedicated seamless 1:1 app windows, one-click link handoff and visual in-stream file UX, Android PiP and background audio keep-alive, optional gyro aiming and saved per-game touch controller profiles, tablet stylus/S-Pen hover and palm rejection, Windows Host Keep-Awake Guard, Restart Host PC with 90-second login auto-reconnect, and Push-to-Talk voice mode with live microphone input level meters across Windows, Linux, and Android.</p>
+      </description>
+    </release>
     <release version="0.11.7" date="2026-12-22">
       <description>
         <p>Fix resolution-change slowdown and freezes by self-healing Windows WGC capture after virtual display mode switches, keeping ReachVDD at >= 60 Hz with non-disruptive preset-target CCD switches, dropping old hardware encoders before reopening on resize, throttling Linux Wayland/Vulkan swapchain recreations during Hyprland animations with finite timeouts and a 4-slot external NV12 ring, fixing NVDEC slot leaks on resize, ignoring stale FEC generation shards, and flushing decode queues on keyframes and new generations.</p>

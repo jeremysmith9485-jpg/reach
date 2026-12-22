@@ -8,6 +8,107 @@ fn default_true() -> bool {
     true
 }
 
+fn default_ptt_hotkey() -> String {
+    PttHotkeyPreset::RightAlt.id().to_string()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PttHotkeyPreset {
+    #[default]
+    RightAlt,
+    RightCtrl,
+    CapsLock,
+    F9,
+    MouseBack,
+}
+
+impl PttHotkeyPreset {
+    pub const ALL: [Self; 5] = [
+        Self::RightAlt,
+        Self::RightCtrl,
+        Self::CapsLock,
+        Self::F9,
+        Self::MouseBack,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::RightAlt => "right_alt",
+            Self::RightCtrl => "right_ctrl",
+            Self::CapsLock => "caps_lock",
+            Self::F9 => "f9",
+            Self::MouseBack => "mouse_back",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "right_ctrl" => Self::RightCtrl,
+            "caps_lock" => Self::CapsLock,
+            "f9" => Self::F9,
+            "mouse_back" => Self::MouseBack,
+            _ => Self::RightAlt,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RightAlt => "Right Alt",
+            Self::RightCtrl => "Right Ctrl",
+            Self::CapsLock => "Caps Lock",
+            Self::F9 => "F9",
+            Self::MouseBack => "Mouse Back (Button 4)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::RightAlt => "RAlt",
+            Self::RightCtrl => "RCtrl",
+            Self::CapsLock => "Caps",
+            Self::F9 => "F9",
+            Self::MouseBack => "M4",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::RightAlt => Self::RightCtrl,
+            Self::RightCtrl => Self::CapsLock,
+            Self::CapsLock => Self::F9,
+            Self::F9 => Self::MouseBack,
+            Self::MouseBack => Self::RightAlt,
+        }
+    }
+
+    /// Match a Windows virtual key code (with `is_extended` distinguishing Right Alt/Ctrl).
+    pub fn matches_win_vk(self, vk: u32, is_extended: bool) -> bool {
+        match self {
+            Self::RightAlt => vk == 0xA5 || (vk == 0x12 && is_extended),
+            Self::RightCtrl => vk == 0xA3 || (vk == 0x11 && is_extended),
+            Self::CapsLock => vk == 0x14,
+            Self::F9 => vk == 0x78,
+            Self::MouseBack => false,
+        }
+    }
+
+    /// Match a Linux evdev key code (`KEY_RIGHTALT`, `KEY_RIGHTCTRL`, `KEY_CAPSLOCK`, `KEY_F9`).
+    #[allow(dead_code)]
+    pub fn matches_linux_evdev_key(self, evdev_key: u32) -> bool {
+        match self {
+            Self::RightAlt => evdev_key == 100,
+            Self::RightCtrl => evdev_key == 97,
+            Self::CapsLock => evdev_key == 58,
+            Self::F9 => evdev_key == 67,
+            Self::MouseBack => false,
+        }
+    }
+
+    pub fn is_mouse_back(self) -> bool {
+        self == Self::MouseBack
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct UiPrefs {
@@ -27,6 +128,10 @@ pub struct UiPrefs {
     pub crisp_text_sharpening: bool,
     #[serde(default = "default_true")]
     pub auto_prompt_link_handoff: bool,
+    #[serde(default)]
+    pub mic_push_to_talk: bool,
+    #[serde(default = "default_ptt_hotkey")]
+    pub ptt_hotkey: String,
 }
 
 impl Default for UiPrefs {
@@ -42,6 +147,8 @@ impl Default for UiPrefs {
             show_viewer_corner_pill: false,
             crisp_text_sharpening: true,
             auto_prompt_link_handoff: true,
+            mic_push_to_talk: false,
+            ptt_hotkey: default_ptt_hotkey(),
         }
     }
 }
@@ -53,6 +160,7 @@ impl UiPrefs {
         };
         let mut parsed: Self = serde_json::from_slice(&raw).unwrap_or_default();
         parsed.ui_scale = parsed.ui_scale.clamp(0.85, 1.50);
+        parsed.ptt_hotkey = PttHotkeyPreset::from_id(&parsed.ptt_hotkey).id().to_string();
         parsed
     }
 
@@ -112,6 +220,8 @@ mod tests {
         assert!(!def.show_viewer_corner_pill);
         assert!(def.crisp_text_sharpening);
         assert!(def.auto_prompt_link_handoff);
+        assert!(!def.mic_push_to_talk);
+        assert_eq!(def.ptt_hotkey, "right_alt");
 
         let mut custom = def;
         custom.set_theme_mode_enum(ThemeMode::HighContrast);
@@ -123,6 +233,8 @@ mod tests {
         custom.show_viewer_corner_pill = true;
         custom.crisp_text_sharpening = false;
         custom.auto_prompt_link_handoff = false;
+        custom.mic_push_to_talk = true;
+        custom.ptt_hotkey = PttHotkeyPreset::F9.id().to_string();
         custom.custom_inbox_dir = Some(dir.join("CustomInbox").to_string_lossy().into_owned());
         custom.save(&path);
 
@@ -144,6 +256,15 @@ mod tests {
         assert!(!legacy.show_viewer_corner_pill);
         assert!(legacy.crisp_text_sharpening);
         assert!(legacy.auto_prompt_link_handoff);
+        assert!(!legacy.mic_push_to_talk);
+        assert_eq!(legacy.ptt_hotkey, "right_alt");
+
+        assert_eq!(PttHotkeyPreset::RightAlt.next(), PttHotkeyPreset::RightCtrl);
+        assert_eq!(PttHotkeyPreset::MouseBack.next(), PttHotkeyPreset::RightAlt);
+        assert!(PttHotkeyPreset::RightAlt.matches_win_vk(0x12, true));
+        assert!(!PttHotkeyPreset::RightAlt.matches_win_vk(0x12, false));
+        assert!(PttHotkeyPreset::MouseBack.is_mouse_back());
+        assert!(PttHotkeyPreset::F9.matches_linux_evdev_key(67));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -283,6 +283,9 @@ pub struct SessionSnapshot {
     pub mic_enabled: bool,
     pub mic_active: bool,
     pub mic_status: String,
+    pub mic_ptt_mode: bool,
+    pub mic_ptt_held: bool,
+    pub mic_level: f32,
     pub reconnect_attempt: u32,
     pub reconnect_remaining_secs: u32,
     pub host_allow_input: bool,
@@ -358,6 +361,9 @@ impl Default for SessionSnapshot {
             mic_enabled: false,
             mic_active: false,
             mic_status: String::new(),
+            mic_ptt_mode: false,
+            mic_ptt_held: false,
+            mic_level: 0.0,
             reconnect_attempt: 0,
             reconnect_remaining_secs: 0,
             host_allow_input: true,
@@ -600,6 +606,11 @@ struct ActiveSession {
     last_resize: Arc<Mutex<Option<DisplayRequest>>>,
     video_queue: Arc<VideoFrameQueue>,
     audio_muted: Arc<AtomicBool>,
+    mic_enabled: Arc<AtomicBool>,
+    mic_ptt_mode: Arc<AtomicBool>,
+    mic_ptt_held: Arc<AtomicBool>,
+    mic_transmitting: Arc<AtomicBool>,
+    mic_level_permille: Arc<AtomicU32>,
     conn: Arc<Mutex<Option<iroh::endpoint::Connection>>>,
     input: Arc<Mutex<input::AndroidInputState>>,
     rumble_queue: Arc<Mutex<VecDeque<GamepadRumbleEvent>>>,
@@ -1360,6 +1371,11 @@ pub fn start_session(
     let cursor_forwarding_atomic = Arc::new(AtomicBool::new(cursor_forwarding));
     let video_queue = Arc::new(VideoFrameQueue::new());
     let audio_muted = Arc::new(AtomicBool::new(false));
+    let mic_enabled_atomic = Arc::new(AtomicBool::new(false));
+    let mic_ptt_mode_atomic = Arc::new(AtomicBool::new(false));
+    let mic_ptt_held_atomic = Arc::new(AtomicBool::new(false));
+    let mic_transmitting_atomic = Arc::new(AtomicBool::new(false));
+    let mic_level_permille = Arc::new(AtomicU32::new(0));
     let conn_slot = Arc::new(Mutex::new(None));
     let input_state = Arc::new(Mutex::new(input::AndroidInputState::new()));
     let rumble_queue = Arc::new(Mutex::new(VecDeque::with_capacity(32)));
@@ -1395,6 +1411,11 @@ pub fn start_session(
             last_resize: last_resize.clone(),
             video_queue: video_queue.clone(),
             audio_muted: audio_muted.clone(),
+            mic_enabled: mic_enabled_atomic.clone(),
+            mic_ptt_mode: mic_ptt_mode_atomic.clone(),
+            mic_ptt_held: mic_ptt_held_atomic.clone(),
+            mic_transmitting: mic_transmitting_atomic.clone(),
+            mic_level_permille: mic_level_permille.clone(),
             conn: conn_slot.clone(),
             input: input_state,
             rumble_queue: rumble_queue.clone(),
@@ -1410,6 +1431,8 @@ pub fn start_session(
     let ctrl_bg = ctrl_tx.clone();
     let vq_bg = video_queue.clone();
     let am_bg = audio_muted.clone();
+    let mic_tx_bg = mic_transmitting_atomic;
+    let mic_lvl_bg = mic_level_permille;
     let rq_bg = rumble_queue;
     let cu_bg = cursor_updates;
     let pads_bg = connected_pads;
@@ -1441,6 +1464,8 @@ pub fn start_session(
             file_mgr,
             vq_bg,
             am_bg,
+            mic_tx_bg,
+            mic_lvl_bg,
             rq_bg,
             cu_bg,
             pads_bg,
@@ -1465,6 +1490,7 @@ struct AndroidAttemptOutcome {
     kind: DisconnectKind,
     connected_this_attempt: bool,
     reason: String,
+    reboot_window_secs: Option<u16>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1496,6 +1522,8 @@ async fn run_android_session(
     file_mgr: Arc<reach_files::FileTransferManager>,
     video_queue: Arc<VideoFrameQueue>,
     audio_muted: Arc<AtomicBool>,
+    mic_transmitting: Arc<AtomicBool>,
+    mic_level_permille: Arc<AtomicU32>,
     rumble_queue: Arc<Mutex<VecDeque<GamepadRumbleEvent>>>,
     cursor_updates: Arc<Mutex<VecDeque<CursorUpdateEvent>>>,
     connected_pads: Arc<Mutex<[Option<String>; 4]>>,
@@ -1507,10 +1535,11 @@ async fn run_android_session(
 
     while !stop.load(Ordering::Relaxed) {
         let is_reconnect = had_connected;
+        let max_attempt_timeout = if backoff.window_secs() > 30 { 6 } else { 12 };
         let connect_timeout = if is_reconnect {
             backoff
                 .remaining_at(Instant::now())
-                .clamp(Duration::from_secs(2), Duration::from_secs(12))
+                .clamp(Duration::from_secs(2), Duration::from_secs(max_attempt_timeout))
         } else {
             Duration::from_secs(12)
         };
@@ -1561,6 +1590,8 @@ async fn run_android_session(
             &file_mgr,
             &video_queue,
             &audio_muted,
+            &mic_transmitting,
+            &mic_level_permille,
             &rumble_queue,
             &cursor_updates,
             &connected_pads,
@@ -1574,6 +1605,10 @@ async fn run_android_session(
         if outcome.connected_this_attempt {
             had_connected = true;
             backoff.reset();
+        }
+        if let Some(secs) = outcome.reboot_window_secs {
+            had_connected = true;
+            backoff.arm_reboot_window(secs);
         }
         if stop.load(Ordering::Relaxed) || outcome.kind == DisconnectKind::Terminal {
             if !outcome.reason.is_empty() && !stop.load(Ordering::Relaxed) {
@@ -1591,7 +1626,11 @@ async fn run_android_session(
                 g.state = "closed".into();
                 g.reconnect_attempt = 0;
                 g.reconnect_remaining_secs = 0;
-                g.status_message = format!("Reconnect timed out after 30s ({})", outcome.reason);
+                g.status_message = format!(
+                    "Reconnect timed out after {}s ({})",
+                    backoff.window_secs(),
+                    outcome.reason
+                );
             }
             break;
         };
@@ -1663,6 +1702,8 @@ async fn run_android_session_attempt(
     file_mgr: &Arc<reach_files::FileTransferManager>,
     video_queue: &Arc<VideoFrameQueue>,
     audio_muted: &Arc<AtomicBool>,
+    mic_transmitting: &Arc<AtomicBool>,
+    mic_level_permille: &Arc<AtomicU32>,
     rumble_queue: &Arc<Mutex<VecDeque<GamepadRumbleEvent>>>,
     cursor_updates: &Arc<Mutex<VecDeque<CursorUpdateEvent>>>,
     connected_pads: &Arc<Mutex<[Option<String>; 4]>>,
@@ -1689,6 +1730,7 @@ async fn run_android_session_attempt(
                 kind: DisconnectKind::UnexpectedDrop,
                 connected_this_attempt: false,
                 reason: format!("bind endpoint: {e:#}"),
+                reboot_window_secs: None,
             };
         }
     };
@@ -1702,6 +1744,7 @@ async fn run_android_session_attempt(
                 kind: DisconnectKind::Terminal,
                 connected_this_attempt: false,
                 reason: format!("{e:#}"),
+                reboot_window_secs: None,
             };
         }
     };
@@ -1715,6 +1758,7 @@ async fn run_android_session_attempt(
                 kind: DisconnectKind::UnexpectedDrop,
                 connected_this_attempt: false,
                 reason: format!("connect failed: {e}"),
+                reboot_window_secs: None,
             };
         }
         Err(_) => {
@@ -1723,6 +1767,7 @@ async fn run_android_session_attempt(
                 kind: DisconnectKind::UnexpectedDrop,
                 connected_this_attempt: false,
                 reason: "connect timed out".into(),
+                reboot_window_secs: None,
             };
         }
     };
@@ -1733,6 +1778,7 @@ async fn run_android_session_attempt(
             kind: DisconnectKind::Terminal,
             connected_this_attempt: false,
             reason: String::new(),
+            reboot_window_secs: None,
         };
     }
 
@@ -1752,6 +1798,7 @@ async fn run_android_session_attempt(
                 kind: DisconnectKind::UnexpectedDrop,
                 connected_this_attempt: false,
                 reason: format!("open_bi control: {e}"),
+                reboot_window_secs: None,
             };
         }
     };
@@ -1799,6 +1846,7 @@ async fn run_android_session_attempt(
             kind: DisconnectKind::Terminal,
             connected_this_attempt: false,
             reason: format!("encode hello: {e:#}"),
+            reboot_window_secs: None,
         };
     }
     if let Err(e) = send_stream.write_all(&wire).await {
@@ -1809,6 +1857,7 @@ async fn run_android_session_attempt(
             kind: DisconnectKind::UnexpectedDrop,
             connected_this_attempt: false,
             reason: format!("send hello: {e}"),
+            reboot_window_secs: None,
         };
     }
 
@@ -1830,6 +1879,7 @@ async fn run_android_session_attempt(
     let mut mic_in: Option<aaudio::AAudioMicInput> = None;
     let mut outcome_kind = DisconnectKind::UnexpectedDrop;
     let mut outcome_reason = "Connection lost".to_string();
+    let mut outcome_reboot_window: Option<u16> = None;
 
     let mut ping_tick = tokio::time::interval(Duration::from_secs(1));
     let mut stats_tick = tokio::time::interval(Duration::from_secs(1));
@@ -1915,7 +1965,13 @@ async fn run_android_session_attempt(
             Some(enable_mic) = mic_rx.recv() => {
                 if enable_mic {
                     if mic_in.is_none() {
-                        match aaudio::AAudioMicInput::start(conn.clone(), epoch, attempt_stop.clone()) {
+                        match aaudio::AAudioMicInput::start(
+                            conn.clone(),
+                            epoch,
+                            mic_transmitting.clone(),
+                            mic_level_permille.clone(),
+                            attempt_stop.clone(),
+                        ) {
                             Ok(started) => {
                                 let lbl = started.mode_label.clone();
                                 mic_in = Some(started);
@@ -2049,6 +2105,8 @@ async fn run_android_session_attempt(
                                         .set_enabled(settings.allow_clipboard && allow_clipboard);
                                     if !allow_mic_gamepads {
                                         drop(mic_in.take());
+                                        mic_transmitting.store(false, Ordering::Release);
+                                        mic_level_permille.store(0, Ordering::Relaxed);
                                     }
                                     if let Ok(mut g) = snapshot.lock() {
                                         g.host_allow_input = allow_input;
@@ -2198,6 +2256,19 @@ async fn run_android_session_attempt(
                                     outcome_kind = DisconnectKind::Terminal;
                                     outcome_reason = "Session taken over by another device".into();
                                     user_stop.store(true, Ordering::Relaxed);
+                                    attempt_stop.store(true, Ordering::Relaxed);
+                                    break;
+                                }
+                                HostMsg::HostRebooting {
+                                    reconnect_window_secs,
+                                    message,
+                                } => {
+                                    tracing::info!(
+                                        "Android host rebooting (arming {reconnect_window_secs}s reconnect): {message}"
+                                    );
+                                    outcome_kind = DisconnectKind::UnexpectedDrop;
+                                    outcome_reason = message;
+                                    outcome_reboot_window = Some(reconnect_window_secs);
                                     attempt_stop.store(true, Ordering::Relaxed);
                                     break;
                                 }
@@ -2391,6 +2462,7 @@ async fn run_android_session_attempt(
         kind: outcome_kind,
         connected_this_attempt: session_established,
         reason: outcome_reason,
+        reboot_window_secs: outcome_reboot_window,
     }
 }
 
@@ -2727,16 +2799,64 @@ pub fn set_audio_muted(muted: bool) -> bool {
     false
 }
 
+fn sync_android_mic_tx(active: &ActiveSession) {
+    let enabled = active.mic_enabled.load(Ordering::Relaxed);
+    let ptt = active.mic_ptt_mode.load(Ordering::Relaxed);
+    let held = active.mic_ptt_held.load(Ordering::Relaxed);
+    active
+        .mic_transmitting
+        .store(enabled && (!ptt || held), Ordering::Release);
+}
+
 #[uniffi::export]
 pub fn set_mic_enabled(enabled: bool) -> bool {
     if let Ok(slot) = session_slot().lock() {
         if let Some(active) = slot.as_ref() {
+            active.mic_enabled.store(enabled, Ordering::Release);
+            if !enabled {
+                active.mic_ptt_held.store(false, Ordering::Release);
+                active.mic_level_permille.store(0, Ordering::Relaxed);
+            }
+            sync_android_mic_tx(active);
             if active.mic_tx.send(enabled).is_ok() {
                 if let Ok(mut snap) = active.snapshot.lock() {
                     snap.mic_enabled = enabled;
                 }
                 return enabled;
             }
+        }
+    }
+    false
+}
+
+#[uniffi::export]
+pub fn set_mic_ptt_mode(ptt_mode: bool) {
+    if let Ok(slot) = session_slot().lock() {
+        if let Some(active) = slot.as_ref() {
+            active.mic_ptt_mode.store(ptt_mode, Ordering::Release);
+            if !ptt_mode {
+                active.mic_ptt_held.store(false, Ordering::Release);
+            }
+            sync_android_mic_tx(active);
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn set_mic_ptt_held(held: bool) {
+    if let Ok(slot) = session_slot().lock() {
+        if let Some(active) = slot.as_ref() {
+            active.mic_ptt_held.store(held, Ordering::Release);
+            sync_android_mic_tx(active);
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn restart_host_pc() -> bool {
+    if let Ok(slot) = session_slot().lock() {
+        if let Some(active) = slot.as_ref() {
+            return active.ctrl_tx.send(ClientMsg::RestartHostPc).is_ok();
         }
     }
     false
@@ -3267,7 +3387,11 @@ pub fn get_session_snapshot() -> SessionSnapshot {
     if let Ok(slot) = session_slot().lock() {
         if let Some(active) = slot.as_ref() {
             if let Ok(snap) = active.snapshot.lock() {
-                return snap.clone();
+                let mut out = snap.clone();
+                out.mic_ptt_mode = active.mic_ptt_mode.load(Ordering::Relaxed);
+                out.mic_ptt_held = active.mic_ptt_held.load(Ordering::Relaxed);
+                out.mic_level = active.mic_level_permille.load(Ordering::Relaxed) as f32 / 1000.0;
+                return out;
             }
         }
     }
@@ -3281,6 +3405,9 @@ pub fn stop_session() {
             let _ = active.ctrl_tx.send(ClientMsg::ReleaseAll);
             let _ = active.ctrl_tx.send(ClientMsg::Goodbye);
             active.stop.store(true, Ordering::Relaxed);
+            active.mic_ptt_held.store(false, Ordering::Release);
+            active.mic_transmitting.store(false, Ordering::Release);
+            active.mic_level_permille.store(0, Ordering::Relaxed);
             active.video_queue.close();
             if let Ok(mut snap) = active.snapshot.lock() {
                 snap.state = "closed".into();

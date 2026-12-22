@@ -61,6 +61,8 @@ pub struct ReachApp {
     show_viewer_corner_pill: bool,
     crisp_text_sharpening: bool,
     auto_prompt_link_handoff: bool,
+    mic_push_to_talk: bool,
+    ptt_hotkey: crate::prefs::PttHotkeyPreset,
     minimize_to_tray: bool,
     start_on_login: bool,
     auto_host_on_launch: bool,
@@ -108,6 +110,8 @@ impl ReachApp {
             show_viewer_corner_pill,
             crisp_text_sharpening,
             auto_prompt_link_handoff,
+            mic_push_to_talk,
+            ptt_hotkey,
             minimize_to_tray,
             auto_host_on_launch,
             initial_status,
@@ -131,6 +135,8 @@ impl ReachApp {
                 g.ui_prefs.show_viewer_corner_pill,
                 g.ui_prefs.crisp_text_sharpening,
                 g.ui_prefs.auto_prompt_link_handoff,
+                g.ui_prefs.mic_push_to_talk,
+                crate::prefs::PttHotkeyPreset::from_id(&g.ui_prefs.ptt_hotkey),
                 g.ui_prefs.minimize_to_tray,
                 g.ui_prefs.auto_host_on_launch,
                 st,
@@ -174,6 +180,8 @@ impl ReachApp {
             show_viewer_corner_pill,
             crisp_text_sharpening,
             auto_prompt_link_handoff,
+            mic_push_to_talk,
+            ptt_hotkey,
             minimize_to_tray,
             start_on_login: actual_autostart,
             auto_host_on_launch,
@@ -420,6 +428,8 @@ impl ReachApp {
             g.ui_prefs.show_viewer_corner_pill = self.show_viewer_corner_pill;
             g.ui_prefs.crisp_text_sharpening = self.crisp_text_sharpening;
             g.ui_prefs.auto_prompt_link_handoff = self.auto_prompt_link_handoff;
+            g.ui_prefs.mic_push_to_talk = self.mic_push_to_talk;
+            g.ui_prefs.ptt_hotkey = self.ptt_hotkey.id().to_string();
             g.ui_prefs.minimize_to_tray = self.minimize_to_tray;
             g.ui_prefs.start_on_login = self.start_on_login;
             g.ui_prefs.auto_host_on_launch = self.auto_host_on_launch;
@@ -2258,6 +2268,10 @@ impl ReachApp {
                         "Switch displays on remote connect (keep Virtual Display disabled while idle; switch off physical screens during remote sessions)",
                     );
                     ui.checkbox(
+                        &mut s.keep_awake_while_streaming,
+                        "Keep this PC awake while a remote device is connected (normal Windows sleep resumes on disconnect)",
+                    );
+                    ui.checkbox(
                         &mut s.auto_lock_on_disconnect,
                         "Auto-lock Windows when remote session disconnects",
                     );
@@ -3701,6 +3715,30 @@ impl ReachApp {
                 {
                     self.save_ui_prefs();
                 }
+                ui.add_space(4.0);
+                if ui
+                    .checkbox(
+                        &mut self.mic_push_to_talk,
+                        "Push-to-Talk microphone mode (hold hotkey to talk; default OFF uses Ctrl+Alt+V toggle)",
+                    )
+                    .changed()
+                {
+                    self.save_ui_prefs();
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Push-to-Talk Hotkey:");
+                    let prev_key = self.ptt_hotkey;
+                    egui::ComboBox::from_id_salt("ptt_hotkey_preset")
+                        .selected_text(self.ptt_hotkey.label())
+                        .show_ui(ui, |ui| {
+                            for preset in crate::prefs::PttHotkeyPreset::ALL {
+                                ui.selectable_value(&mut self.ptt_hotkey, preset, preset.label());
+                            }
+                        });
+                    if self.ptt_hotkey != prev_key {
+                        self.save_ui_prefs();
+                    }
+                });
                 ui.add_space(6.0);
                 theme::elevated_row_frame(p).show(ui, |ui| {
                     ui.label(

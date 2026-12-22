@@ -458,6 +458,8 @@ pub enum QuickMenuAction {
     ToggleCrispText,
     ToggleAudio,
     ToggleMic,
+    ToggleMicMode,
+    CyclePttKey,
     ToggleHud,
     ToggleForwardKeys,
     SetMousePolicy(u8), // 0 = Auto, 1 = ForceAbsolute, 2 = ForceRelative
@@ -470,6 +472,7 @@ pub enum QuickMenuAction {
     SendFile,
     OpenInbox,
     OpenCopiedUrl,
+    RequestRestartHost,
     Disconnect,
 }
 
@@ -517,6 +520,10 @@ pub struct QuickMenuOverlayData {
     pub audio_muted: bool,
     pub mic_supported: bool,
     pub mic_enabled: bool,
+    pub mic_ptt_mode: bool,
+    pub ptt_key_label: String,
+    pub mic_transmitting: bool,
+    pub mic_level: f32,
     pub stats_enabled: bool,
     pub forward_keys: bool,
     pub mouse_policy: u8,
@@ -529,6 +536,7 @@ pub struct QuickMenuOverlayData {
     pub inbox_label: String,
     pub active_transfers: usize,
     pub has_copied_url: bool,
+    pub restart_confirm_armed: bool,
     pub is_local_loopback: bool,
     pub view_only: bool,
     pub hovered: Option<QuickMenuAction>,
@@ -1197,7 +1205,7 @@ pub fn render_clickable_quick_menu(d: &QuickMenuOverlayData) -> (OverlaySurface,
     let has_windows = !d.windows.is_empty();
 
     let win_extra = if has_windows { 34u32 } else { 0u32 };
-    let mon_div_y = 326u32 + win_extra;
+    let mon_div_y = 364u32 + win_extra;
     let bar_y = mon_div_y + 12;
     let footer_y = bar_y + 44;
     let height = footer_y + 22;
@@ -1380,6 +1388,10 @@ pub fn render_clickable_quick_menu(d: &QuickMenuOverlayData) -> (OverlaySurface,
     let aud_lbl = if d.audio_muted { "Audio: MUTE" } else { "Audio: ON" };
     let mic_lbl = if !d.mic_supported {
         "Mic: N/A"
+    } else if d.mic_ptt_mode && d.mic_enabled && d.mic_transmitting {
+        "Mic: TALK"
+    } else if d.mic_ptt_mode && d.mic_enabled {
+        "Mic: PTT"
     } else if d.mic_enabled {
         "Mic: ON"
     } else {
@@ -1412,8 +1424,122 @@ pub fn render_clickable_quick_menu(d: &QuickMenuOverlayData) -> (OverlaySurface,
         );
     }
 
-    // Row 5: Mouse Mode
-    let r5 = 212u32;
+    // Row 5: Voice Mode & Live Mic Input Level Meter
+    let r_voice = 212u32;
+    draw_text(&mut rgba, width, height, label_x, r_voice + 11, "VOICE/MIC", label_fg);
+    let voice_mode_lbl = if d.mic_ptt_mode { "Mode: PTT" } else { "Mode: Toggle" };
+    let key_short = if d.ptt_key_label.is_empty() { "RAlt" } else { d.ptt_key_label.as_str() };
+    let ptt_lbl = format!("Key: {key_short}");
+    let bw_mode = 114u32;
+    let bw_key = 98u32;
+    draw_button(
+        &mut rgba,
+        width,
+        height,
+        &mut buttons,
+        ctrl_x,
+        r_voice,
+        bw_mode,
+        30,
+        voice_mode_lbl,
+        d.mic_ptt_mode && d.mic_supported,
+        !d.mic_supported,
+        false,
+        d.hovered,
+        QuickMenuAction::ToggleMicMode,
+    );
+    draw_button(
+        &mut rgba,
+        width,
+        height,
+        &mut buttons,
+        ctrl_x + bw_mode + gap,
+        r_voice,
+        bw_key,
+        30,
+        &ptt_lbl,
+        d.mic_ptt_mode && d.mic_transmitting && d.mic_supported,
+        !d.mic_supported,
+        false,
+        d.hovered,
+        QuickMenuAction::CyclePttKey,
+    );
+    // Live Mic Input Level Meter pill
+    let mx = ctrl_x + bw_mode + bw_key + gap * 2;
+    let mw = width - pad - mx;
+    let mh = 30u32;
+    let meter_border = if d.mic_transmitting && d.mic_supported {
+        [52u8, 211, 153, 240]
+    } else {
+        [56, 72, 98, 220]
+    };
+    fill_rounded_rect(
+        &mut rgba,
+        width,
+        height,
+        mx,
+        r_voice,
+        mw,
+        mh,
+        7,
+        [18, 26, 40, 235],
+        Some(meter_border),
+    );
+    let tx_dot_col = if !d.mic_supported || !d.mic_enabled {
+        [100u8, 116, 139, 180]
+    } else if d.mic_transmitting {
+        [52, 211, 153, 255]
+    } else {
+        [251, 191, 36, 235]
+    };
+    draw_dot(&mut rgba, width, height, (mx + 12) as f32, (r_voice + mh / 2) as f32, 3.8, tx_dot_col);
+    draw_text(&mut rgba, width, height, mx + 22, r_voice + 11, "LVL", label_fg);
+    let bar_x = mx + 52;
+    let bar_w = mw.saturating_sub(62);
+    let bar_y_m = r_voice + 10;
+    let bar_h_m = 10u32;
+    fill_rounded_rect(
+        &mut rgba,
+        width,
+        height,
+        bar_x,
+        bar_y_m,
+        bar_w,
+        bar_h_m,
+        4,
+        [30, 41, 59, 240],
+        None,
+    );
+    let level = if d.mic_supported && d.mic_enabled {
+        d.mic_level.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let fill_w = ((bar_w as f32) * level).round() as u32;
+    if fill_w >= 2 {
+        let bar_color = if level >= 0.85 {
+            [248u8, 113, 113, 255]
+        } else if level >= 0.62 {
+            [251, 191, 36, 255]
+        } else {
+            [52, 211, 153, 255]
+        };
+        fill_rounded_rect(
+            &mut rgba,
+            width,
+            height,
+            bar_x,
+            bar_y_m,
+            fill_w.min(bar_w),
+            bar_h_m,
+            4,
+            bar_color,
+            None,
+        );
+    }
+
+    // Row 6: Mouse Mode
+    let r5 = 250u32;
     draw_text(&mut rgba, width, height, label_x, r5 + 11, "MOUSE MODE", label_fg);
     let r5_items = [
         ("Auto", d.mouse_policy == 0, d.is_local_loopback || d.view_only, QuickMenuAction::SetMousePolicy(0)),
@@ -1442,17 +1568,17 @@ pub fn render_clickable_quick_menu(d: &QuickMenuOverlayData) -> (OverlaySurface,
         );
     }
 
-    draw_hline(&mut rgba, width, height, pad, 252, inner_w, [44, 58, 82, 220]);
+    draw_hline(&mut rgba, width, height, pad, 290, inner_w, [44, 58, 82, 220]);
 
-    // Row 6: Monitors & Windows
-    draw_text(&mut rgba, width, height, label_x, 266, "MONITORS & WINDOWS", label_fg);
+    // Row 7: Monitors & Windows
+    draw_text(&mut rgba, width, height, label_x, 304, "MONITORS & WINDOWS", label_fg);
     draw_button(
         &mut rgba,
         width,
         height,
         &mut buttons,
         width - pad - 82,
-        258,
+        296,
         82,
         24,
         "Refresh",
@@ -1470,7 +1596,7 @@ pub fn render_clickable_quick_menu(d: &QuickMenuOverlayData) -> (OverlaySurface,
             &d.active_target_label
         };
         let text = truncate_ascii(fallback, 66);
-        draw_text(&mut rgba, width, height, label_x, 296, &text, [175, 190, 210, 255]);
+        draw_text(&mut rgba, width, height, label_x, 334, &text, [175, 190, 210, 255]);
     } else {
         let shown = d.monitors.len().min(4);
         let cw = (inner_w - gap * (shown.saturating_sub(1) as u32)) / shown as u32;
@@ -1483,7 +1609,7 @@ pub fn render_clickable_quick_menu(d: &QuickMenuOverlayData) -> (OverlaySurface,
                 height,
                 &mut buttons,
                 bx,
-                288,
+                326,
                 bw,
                 28,
                 name,
@@ -1508,7 +1634,7 @@ pub fn render_clickable_quick_menu(d: &QuickMenuOverlayData) -> (OverlaySurface,
                 height,
                 &mut buttons,
                 bx,
-                322,
+                360,
                 bw,
                 28,
                 name,
@@ -1523,12 +1649,14 @@ pub fn render_clickable_quick_menu(d: &QuickMenuOverlayData) -> (OverlaySurface,
 
     draw_hline(&mut rgba, width, height, pad, mon_div_y, inner_w, [44, 58, 82, 220]);
 
-    // Row 6: Bottom Actions
+    // Row 8: Bottom Actions
     let send_lbl = if d.active_transfers > 0 {
-        format!("Send File ({})", d.active_transfers)
+        format!("Send ({})", d.active_transfers)
     } else {
-        "Send File...".to_string()
+        "Send File".to_string()
     };
+    let restart_lbl = if d.restart_confirm_armed { "Confirm?" } else { "Restart PC" };
+    let restart_dis = d.is_local_loopback || d.view_only;
     if d.has_copied_url {
         draw_button(
             &mut rgba,
@@ -1537,7 +1665,7 @@ pub fn render_clickable_quick_menu(d: &QuickMenuOverlayData) -> (OverlaySurface,
             &mut buttons,
             pad,
             bar_y,
-            132,
+            106,
             34,
             &send_lbl,
             false,
@@ -1551,9 +1679,9 @@ pub fn render_clickable_quick_menu(d: &QuickMenuOverlayData) -> (OverlaySurface,
             width,
             height,
             &mut buttons,
-            pad + 140,
+            pad + 114,
             bar_y,
-            116,
+            104,
             34,
             "Open Inbox",
             false,
@@ -1567,9 +1695,9 @@ pub fn render_clickable_quick_menu(d: &QuickMenuOverlayData) -> (OverlaySurface,
             width,
             height,
             &mut buttons,
-            pad + 264,
+            pad + 226,
             bar_y,
-            116,
+            96,
             34,
             "Open Link",
             true,
@@ -1577,6 +1705,22 @@ pub fn render_clickable_quick_menu(d: &QuickMenuOverlayData) -> (OverlaySurface,
             false,
             d.hovered,
             QuickMenuAction::OpenCopiedUrl,
+        );
+        draw_button(
+            &mut rgba,
+            width,
+            height,
+            &mut buttons,
+            pad + 330,
+            bar_y,
+            108,
+            34,
+            restart_lbl,
+            d.restart_confirm_armed,
+            restart_dis,
+            d.restart_confirm_armed,
+            d.hovered,
+            QuickMenuAction::RequestRestartHost,
         );
     } else {
         draw_button(
@@ -1586,7 +1730,7 @@ pub fn render_clickable_quick_menu(d: &QuickMenuOverlayData) -> (OverlaySurface,
             &mut buttons,
             pad,
             bar_y,
-            156,
+            142,
             34,
             &send_lbl,
             false,
@@ -1600,9 +1744,9 @@ pub fn render_clickable_quick_menu(d: &QuickMenuOverlayData) -> (OverlaySurface,
             width,
             height,
             &mut buttons,
-            pad + 166,
+            pad + 150,
             bar_y,
-            132,
+            128,
             34,
             "Open Inbox",
             false,
@@ -1611,15 +1755,31 @@ pub fn render_clickable_quick_menu(d: &QuickMenuOverlayData) -> (OverlaySurface,
             d.hovered,
             QuickMenuAction::OpenInbox,
         );
+        draw_button(
+            &mut rgba,
+            width,
+            height,
+            &mut buttons,
+            pad + 286,
+            bar_y,
+            148,
+            34,
+            restart_lbl,
+            d.restart_confirm_armed,
+            restart_dis,
+            d.restart_confirm_armed,
+            d.hovered,
+            QuickMenuAction::RequestRestartHost,
+        );
     }
     draw_button(
         &mut rgba,
         width,
         height,
         &mut buttons,
-        width - pad - 134,
+        width - pad - 118,
         bar_y,
-        134,
+        118,
         34,
         "Disconnect",
         false,
@@ -1995,6 +2155,10 @@ mod tests {
             audio_muted: false,
             mic_supported: true,
             mic_enabled: true,
+            mic_ptt_mode: false,
+            ptt_key_label: "RAlt".into(),
+            mic_transmitting: true,
+            mic_level: 0.45,
             stats_enabled: false,
             forward_keys: false,
             mouse_policy: 0,
@@ -2007,6 +2171,7 @@ mod tests {
             inbox_label: "Reach Inbox".into(),
             active_transfers: 1,
             has_copied_url: false,
+            restart_confirm_armed: false,
             is_local_loopback: false,
             view_only: false,
             hovered: Some(QuickMenuAction::Disconnect),
@@ -2099,7 +2264,11 @@ mod tests {
             live_resize: true,
             audio_muted: false,
             mic_supported: true,
-            mic_enabled: false,
+            mic_enabled: true,
+            mic_ptt_mode: true,
+            ptt_key_label: "RAlt".into(),
+            mic_transmitting: true,
+            mic_level: 0.72,
             stats_enabled: true,
             forward_keys: true,
             mouse_policy: 2,
@@ -2112,13 +2281,14 @@ mod tests {
             inbox_label: "Reach Inbox".into(),
             active_transfers: 0,
             has_copied_url: true,
+            restart_confirm_armed: true,
             is_local_loopback: false,
             view_only: false,
             hovered: None,
         });
         assert_eq!(layout.width, surf.width);
         assert_eq!(layout.height, surf.height);
-        assert!(layout.buttons.len() >= 22);
+        assert!(layout.buttons.len() >= 25);
         assert!(
             layout.buttons.iter().any(|b| b.action == QuickMenuAction::ToggleCrispText),
             "quick menu should expose Crisp Text toggle"
@@ -2130,6 +2300,18 @@ mod tests {
         assert!(
             layout.buttons.iter().any(|b| b.action == QuickMenuAction::OpenCopiedUrl),
             "quick menu should expose Open Link button when URL is available"
+        );
+        assert!(
+            layout.buttons.iter().any(|b| b.action == QuickMenuAction::ToggleMicMode),
+            "quick menu should expose Voice/Mic PTT toggle"
+        );
+        assert!(
+            layout.buttons.iter().any(|b| b.action == QuickMenuAction::CyclePttKey),
+            "quick menu should expose PTT hotkey cycler"
+        );
+        assert!(
+            layout.buttons.iter().any(|b| b.action == QuickMenuAction::RequestRestartHost),
+            "quick menu should expose Restart PC button"
         );
 
         for (i, a) in layout.buttons.iter().enumerate() {

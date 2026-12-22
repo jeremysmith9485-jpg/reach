@@ -22,6 +22,9 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -67,6 +70,7 @@ import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.Mouse
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.SpaceBar
 import androidx.compose.material.icons.rounded.SportsEsports
@@ -112,8 +116,10 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -152,6 +158,7 @@ import uniffi.reach_android.pollCursorUpdates
 import uniffi.reach_android.pullRemoteClipboardFiles
 import uniffi.reach_android.refreshCaptureSources
 import uniffi.reach_android.requestDisplayResize
+import uniffi.reach_android.restartHostPc
 import uniffi.reach_android.selectCaptureMonitor
 import uniffi.reach_android.selectCaptureWindow
 import uniffi.reach_android.sendClipboardImagePng
@@ -166,6 +173,8 @@ import uniffi.reach_android.setAllowIncomingFiles
 import uniffi.reach_android.setAudioMuted
 import uniffi.reach_android.setCursorForwarding
 import uniffi.reach_android.setMicEnabled
+import uniffi.reach_android.setMicPttHeld
+import uniffi.reach_android.setMicPttMode
 import uniffi.reach_android.setMouseModePolicy
 import uniffi.reach_android.setSessionDisplayScale
 import uniffi.reach_android.setSessionTargetFps
@@ -300,6 +309,9 @@ fun SessionScreen(
     var showHud by remember { mutableStateOf(false) }
     var audioMuted by remember { mutableStateOf(false) }
     var micEnabled by remember(ticketCode) { mutableStateOf(false) }
+    var micPushToTalk by remember { mutableStateOf(ReachThemePrefs.loadMicPushToTalk(context)) }
+    var pttHeld by remember(ticketCode) { mutableStateOf(false) }
+    var showRestartConfirmDialog by remember { mutableStateOf(false) }
     var touchMode by remember { mutableStateOf(TouchInputMode.TRACKPAD) }
     var mousePolicy by remember { mutableStateOf("auto") }
     var targetFps by remember(ticketCode) { mutableIntStateOf(0) }
@@ -609,6 +621,8 @@ fun SessionScreen(
             onSuppressAutoPip(false)
             gyroBridge.stop()
             AndroidClientKeepAliveService.stop(context)
+            pttHeld = false
+            setMicPttHeld(false)
             setMicEnabled(false)
             gamepadManager.stop()
             cm?.removePrimaryClipChangedListener(clipListener)
@@ -756,6 +770,25 @@ fun SessionScreen(
         }
     }
 
+    LaunchedEffect(started, micPushToTalk) {
+        if (started) {
+            withContext(Dispatchers.IO) {
+                setMicPttMode(micPushToTalk)
+            }
+        }
+        if (!micPushToTalk) {
+            pttHeld = false
+            withContext(Dispatchers.IO) { setMicPttHeld(false) }
+        }
+    }
+
+    LaunchedEffect(micEnabled, isInPipMode) {
+        if (!micEnabled || isInPipMode) {
+            pttHeld = false
+            withContext(Dispatchers.IO) { setMicPttHeld(false) }
+        }
+    }
+
     LaunchedEffect(Unit) {
         while (isActive) {
             val s = withContext(Dispatchers.IO) { getSessionSnapshot() }
@@ -805,7 +838,7 @@ fun SessionScreen(
                 onDisconnect()
                 break
             }
-            delay(250)
+            delay(if (micEnabled) 100L else 250L)
         }
     }
 
@@ -1037,6 +1070,51 @@ fun SessionScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showNewProfileDialog = false }) { Text("Cancel") }
+            },
+        )
+    }
+
+    if (showRestartConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showRestartConfirmDialog = false },
+            title = { Text("Restart $hostName?", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "Reach will ask Windows to close open apps gracefully and restart. " +
+                        "This device will wait up to 90 seconds to auto-reconnect back to the Windows login screen " +
+                        "(remote login-screen unlock requires the ReachHost background service).",
+                )
+            },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError,
+                    ),
+                    onClick = {
+                        showRestartConfirmDialog = false
+                        showControlsSheet = false
+                        scope.launch(Dispatchers.IO) {
+                            val ok = runCatching { restartHostPc() }.getOrDefault(false)
+                            withContext(Dispatchers.Main) {
+                                onExportFeedback(
+                                    if (ok) {
+                                        "Restarting $hostName — waiting up to 90s to reconnect..."
+                                    } else {
+                                        "Could not send restart command to $hostName"
+                                    },
+                                )
+                            }
+                        }
+                    },
+                ) {
+                    Text("Restart & Reconnect")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRestartConfirmDialog = false }) {
+                    Text("Cancel")
+                }
             },
         )
     }
@@ -1762,12 +1840,20 @@ fun SessionScreen(
                 )
                 ReachToggleRow(
                     title = "Microphone Forwarding",
-                    subtitle = if (gamepadCount > 0) "$gamepadCount gamepad(s) active" else null,
+                    subtitle = if (gamepadCount > 0) {
+                        "${VoiceAndPowerControls.formatMicStatusLabel(micEnabled, micPushToTalk, pttHeld)} • $gamepadCount gamepad(s)"
+                    } else {
+                        VoiceAndPowerControls.formatMicStatusLabel(micEnabled, micPushToTalk, pttHeld)
+                    },
                     checked = micEnabled,
                     onCheckedChange = { next ->
                         if (!next) {
                             micEnabled = false
-                            scope.launch(Dispatchers.IO) { setMicEnabled(false) }
+                            pttHeld = false
+                            scope.launch(Dispatchers.IO) {
+                                setMicPttHeld(false)
+                                setMicEnabled(false)
+                            }
                         } else {
                             val hasPerm = ContextCompat.checkSelfPermission(
                                 context,
@@ -1775,7 +1861,10 @@ fun SessionScreen(
                             ) == PackageManager.PERMISSION_GRANTED
                             if (hasPerm) {
                                 micEnabled = true
-                                scope.launch(Dispatchers.IO) { setMicEnabled(true) }
+                                scope.launch(Dispatchers.IO) {
+                                    setMicPttMode(micPushToTalk)
+                                    setMicEnabled(true)
+                                }
                             } else {
                                 onSuppressAutoPip(true)
                                 micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
@@ -1783,6 +1872,84 @@ fun SessionScreen(
                         }
                     },
                 )
+
+                if (allowMicGamepads) {
+                    val meterVal = VoiceAndPowerControls.clampMeterLevel(snap?.micLevel ?: 0f)
+                    val meterColor = when (VoiceAndPowerControls.meterZone(meterVal)) {
+                        MicMeterZone.PEAK -> MaterialTheme.colorScheme.error
+                        MicMeterZone.WARM -> ext.warning
+                        MicMeterZone.NOMINAL -> ext.online
+                        MicMeterZone.SILENT -> MaterialTheme.colorScheme.primary
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        FilterChip(
+                            selected = !micPushToTalk,
+                            onClick = {
+                                micPushToTalk = false
+                                pttHeld = false
+                                ReachThemePrefs.saveMicPushToTalk(context, false)
+                                scope.launch(Dispatchers.IO) {
+                                    setMicPttMode(false)
+                                    setMicPttHeld(false)
+                                }
+                            },
+                            label = { Text("Always-On Toggle") },
+                            modifier = Modifier.heightIn(min = 44.dp),
+                        )
+                        FilterChip(
+                            selected = micPushToTalk,
+                            onClick = {
+                                micPushToTalk = true
+                                pttHeld = false
+                                ReachThemePrefs.saveMicPushToTalk(context, true)
+                                scope.launch(Dispatchers.IO) {
+                                    setMicPttMode(true)
+                                    setMicPttHeld(false)
+                                }
+                            },
+                            label = { Text("Push-to-Talk (Hold)") },
+                            modifier = Modifier.heightIn(min = 44.dp),
+                        )
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                "Mic Input Level",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Text(
+                                "${(meterVal * 100f).toInt()}%",
+                                fontFamily = FontFamily.Monospace,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (micEnabled) meterColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(8.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(MaterialTheme.colorScheme.surfaceVariant),
+                        ) {
+                            if (micEnabled && meterVal > 0.01f) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(meterVal)
+                                        .height(8.dp)
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(meterColor),
+                                )
+                            }
+                        }
+                    }
+                }
 
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1840,6 +2007,16 @@ fun SessionScreen(
                         Icon(Icons.Rounded.SaveAlt, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("Export Logs")
+                    }
+                    if (!isViewOnly) {
+                        OutlinedButton(
+                            onClick = { showRestartConfirmDialog = true },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) {
+                            Icon(Icons.Rounded.RestartAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Restart Host PC")
+                        }
                     }
                     Button(
                         colors = ButtonDefaults.buttonColors(
@@ -2092,6 +2269,73 @@ fun SessionScreen(
                                     }
                                 },
                             )
+                            if (allowMicGamepads) {
+                                val tbMeter = VoiceAndPowerControls.clampMeterLevel(snap?.micLevel ?: 0f)
+                                val tbTx = VoiceAndPowerControls.shouldTransmitMic(micEnabled, micPushToTalk, pttHeld)
+                                val tbMicColor = when {
+                                    !micEnabled -> ext.onGlass
+                                    tbTx -> ext.online
+                                    else -> ext.warning
+                                }
+                                SessionToolbarIcon(
+                                    icon = if (micEnabled) Icons.Rounded.Mic else Icons.Rounded.MicOff,
+                                    contentDesc = if (micEnabled) "Mute microphone" else "Enable microphone",
+                                    tint = tbMicColor,
+                                    active = micEnabled,
+                                    onClick = {
+                                        toolbarActivityEpoch++
+                                        if (micEnabled) {
+                                            micEnabled = false
+                                            pttHeld = false
+                                            scope.launch(Dispatchers.IO) {
+                                                setMicPttHeld(false)
+                                                setMicEnabled(false)
+                                            }
+                                        } else {
+                                            val hasPerm = ContextCompat.checkSelfPermission(
+                                                context,
+                                                Manifest.permission.RECORD_AUDIO,
+                                            ) == PackageManager.PERMISSION_GRANTED
+                                            if (hasPerm) {
+                                                micEnabled = true
+                                                scope.launch(Dispatchers.IO) {
+                                                    setMicPttMode(micPushToTalk)
+                                                    setMicEnabled(true)
+                                                }
+                                            } else {
+                                                onSuppressAutoPip(true)
+                                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                            }
+                                        }
+                                    },
+                                )
+                                if (micEnabled) {
+                                    val barColor = when (VoiceAndPowerControls.meterZone(tbMeter)) {
+                                        MicMeterZone.PEAK -> MaterialTheme.colorScheme.error
+                                        MicMeterZone.WARM -> ext.warning
+                                        MicMeterZone.NOMINAL -> ext.online
+                                        MicMeterZone.SILENT -> ext.onGlassMuted.copy(alpha = 0.5f)
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .padding(end = 4.dp)
+                                            .width(26.dp)
+                                            .height(6.dp)
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(ext.glassBorder),
+                                    ) {
+                                        if (tbMeter > 0.01f) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth(tbMeter)
+                                                    .height(6.dp)
+                                                    .clip(RoundedCornerShape(999.dp))
+                                                    .background(barColor),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                             SessionToolbarIcon(
                                 icon = Icons.Rounded.FolderOpen,
                                 contentDesc = if (activeTransferCount > 0) "File transfers ($activeTransferCount active)" else "File transfers and clipboard",
@@ -2279,6 +2523,83 @@ fun SessionScreen(
             } else {
                 12.dp
             }
+            // Floating Hold-to-Talk Push-to-Talk pill with live mic level meter
+            androidx.compose.animation.AnimatedVisibility(
+                visible = micEnabled && micPushToTalk && allowMicGamepads && !isInPipMode && !editLayoutMode,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = zoomResetBottomPad),
+            ) {
+                val pttMeter = VoiceAndPowerControls.clampMeterLevel(snap?.micLevel ?: 0f)
+                val pttColor = when (VoiceAndPowerControls.meterZone(pttMeter)) {
+                    MicMeterZone.PEAK -> MaterialTheme.colorScheme.error
+                    MicMeterZone.WARM -> ext.warning
+                    else -> ext.online
+                }
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (pttHeld) ext.online.copy(alpha = 0.28f) else ext.glassSurface,
+                    border = BorderStroke(
+                        width = if (pttHeld) 2.dp else 1.dp,
+                        color = if (pttHeld) ext.online else ext.warning.copy(alpha = 0.8f),
+                    ),
+                    shadowElevation = 6.dp,
+                    modifier = Modifier
+                        .heightIn(min = 52.dp)
+                        .pointerInput(micEnabled, micPushToTalk) {
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false)
+                                pttHeld = true
+                                hostView.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                setMicPttHeld(true)
+                                try {
+                                    waitForUpOrCancellation()
+                                } finally {
+                                    pttHeld = false
+                                    setMicPttHeld(false)
+                                }
+                            }
+                        },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (pttHeld) Icons.Rounded.Mic else Icons.Rounded.MicOff,
+                            contentDescription = null,
+                            tint = if (pttHeld) ext.online else ext.warning,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = if (pttHeld) "TALKING" else "HOLD TO TALK",
+                            color = ext.onGlass,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Box(
+                            modifier = Modifier
+                                .width(42.dp)
+                                .height(7.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(ext.glassBorder),
+                        ) {
+                            if (pttMeter > 0.01f) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(pttMeter)
+                                        .height(7.dp)
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(pttColor),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
             androidx.compose.animation.AnimatedVisibility(
                 visible = transformController.transform.isZoomed && !isInPipMode,
                 enter = fadeIn(),
@@ -2356,9 +2677,13 @@ fun SessionScreen(
                                     strokeWidth = 2.5.dp,
                                     color = ext.warning,
                                 )
+                                val isRebooting = VoiceAndPowerControls.isRebootReconnectMessage(
+                                    snap.statusMessage,
+                                    snap.reconnectRemainingSecs,
+                                )
                                 Column {
                                     Text(
-                                        text = "Reconnecting to $hostName",
+                                        text = VoiceAndPowerControls.formatReconnectTitle(hostName, isRebooting),
                                         style = MaterialTheme.typography.titleMedium,
                                         color = ext.onGlass,
                                     )

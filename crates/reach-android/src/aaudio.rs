@@ -1,6 +1,6 @@
 //! Low-latency Opus 5 ms audio decoder + wait-free SPSC jitter ring + Android NDK AAudio output.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use opus_pure::{Application, OpusDecoder, OpusEncoder, MAX_PACKET_BYTES, MAX_PACKET_SAMPLES};
@@ -749,6 +749,51 @@ impl OpusMicEncoder {
     }
 }
 
+pub(crate) fn peak_dbfs(samples: &[f32]) -> f32 {
+    let mut peak = 0.0f32;
+    for &s in samples {
+        let a = s.abs();
+        if a > peak {
+            peak = a;
+        }
+    }
+    if peak <= 1e-6 {
+        -120.0
+    } else {
+        20.0 * peak.log10()
+    }
+}
+
+pub(crate) fn dbfs_to_meter_level(dbfs: f32) -> f32 {
+    if !dbfs.is_finite() || dbfs <= -55.0 {
+        0.0
+    } else {
+        ((dbfs + 55.0) / 55.0).clamp(0.0, 1.0)
+    }
+}
+
+pub(crate) fn smooth_meter_permille(prev_permille: u32, samples: &[f32]) -> u32 {
+    let prev = prev_permille.min(1000);
+    if samples.is_empty() {
+        return decay_meter_permille(prev);
+    }
+    let inst = (dbfs_to_meter_level(peak_dbfs(samples)) * 1000.0).round() as u32;
+    if inst >= prev {
+        (prev + ((inst - prev) * 3) / 4).min(1000)
+    } else {
+        prev.saturating_sub(((prev - inst) / 10).max(6))
+    }
+}
+
+pub(crate) fn decay_meter_permille(prev_permille: u32) -> u32 {
+    let prev = prev_permille.min(1000);
+    if prev == 0 {
+        0
+    } else {
+        prev.saturating_sub((prev / 12).max(5))
+    }
+}
+
 /// Active Android AAudio 48 kHz mono microphone -> 5 ms Opus QUIC sender.
 pub struct AAudioMicInput {
     local_stop: Arc<AtomicBool>,
@@ -760,6 +805,8 @@ impl AAudioMicInput {
     pub fn start(
         conn: iroh::endpoint::Connection,
         epoch: std::time::Instant,
+        transmitting: Arc<AtomicBool>,
+        level_permille: Arc<AtomicU32>,
         session_stop: Arc<AtomicBool>,
     ) -> Result<Self, String> {
         let ring = Arc::new(MicRing::new());
@@ -797,20 +844,35 @@ impl AAudioMicInput {
 
                     ring_bg.drain_into(&mut pcm);
                     if !pcm.is_empty() {
-                        encoder.push_and_encode(&pcm, |opus_pkt| {
-                            dgram.clear();
-                            reach_proto::datagram::MicAudioHeader {
-                                seq,
-                                capture_ts_us: epoch.elapsed().as_micros() as u64,
-                            }
-                            .encode(opus_pkt, &mut dgram);
-                            let _ = conn.send_datagram(dgram.clone().into());
-                            seq = seq.wrapping_add(1);
-                        });
+                        let prev_lvl = level_permille.load(Ordering::Relaxed);
+                        level_permille.store(
+                            smooth_meter_permille(prev_lvl, &pcm),
+                            Ordering::Relaxed,
+                        );
+                        if transmitting.load(Ordering::Acquire) {
+                            encoder.push_and_encode(&pcm, |opus_pkt| {
+                                dgram.clear();
+                                reach_proto::datagram::MicAudioHeader {
+                                    seq,
+                                    capture_ts_us: epoch.elapsed().as_micros() as u64,
+                                }
+                                .encode(opus_pkt, &mut dgram);
+                                let _ = conn.send_datagram(dgram.clone().into());
+                                seq = seq.wrapping_add(1);
+                            });
+                        }
                     } else {
+                        let prev_lvl = level_permille.load(Ordering::Relaxed);
+                        if prev_lvl > 0 {
+                            level_permille.store(
+                                decay_meter_permille(prev_lvl),
+                                Ordering::Relaxed,
+                            );
+                        }
                         std::thread::sleep(std::time::Duration::from_millis(2));
                     }
                 }
+                level_permille.store(0, Ordering::Relaxed);
                 #[cfg(target_os = "android")]
                 drop(stream);
             })
@@ -909,5 +971,25 @@ mod tests {
         let count = enc.push_and_encode(&mono, |p| pkts.push(p.to_vec()));
         assert_eq!(count, 10);
         assert!(pkts.iter().all(|p| !p.is_empty()));
+    }
+
+    #[test]
+    fn android_mic_meter_attacks_and_decays_to_zero() {
+        assert_eq!(dbfs_to_meter_level(-120.0), 0.0);
+        assert_eq!(dbfs_to_meter_level(-55.0), 0.0);
+        assert!((dbfs_to_meter_level(-27.5) - 0.5).abs() < 1e-4);
+        assert_eq!(dbfs_to_meter_level(0.0), 1.0);
+
+        let loud = vec![0.5f32; 240];
+        let attacked = smooth_meter_permille(0, &loud);
+        assert!(attacked > 600, "expected fast attack, got {attacked}");
+
+        let silent = vec![0.0f32; 240];
+        let mut cur = smooth_meter_permille(attacked, &silent);
+        assert!(cur < attacked && cur > 0);
+        for _ in 0..40 {
+            cur = decay_meter_permille(cur);
+        }
+        assert_eq!(cur, 0);
     }
 }

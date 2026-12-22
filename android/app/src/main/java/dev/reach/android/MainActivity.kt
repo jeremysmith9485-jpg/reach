@@ -749,7 +749,7 @@ fun ReachAndroidApp(
                                         "Reach",
                                         style = MaterialTheme.typography.titleLarge,
                                     )
-                                    val ver = coreInfo?.version ?: "0.11.7"
+                                    val ver = coreInfo?.version ?: "0.12.0"
                                     Surface(
                                         shape = RoundedCornerShape(999.dp),
                                         color = MaterialTheme.colorScheme.surfaceVariant,
@@ -1524,6 +1524,9 @@ private fun SettingsTab(
     var stylusPalmRejection by remember {
         mutableStateOf(ReachThemePrefs.loadStylusPalmRejection(context))
     }
+    var micPushToTalk by remember {
+        mutableStateOf(ReachThemePrefs.loadMicPushToTalk(context))
+    }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1689,6 +1692,15 @@ private fun SettingsTab(
                 onCheckedChange = { next ->
                     macroHaptics = next
                     ReachThemePrefs.saveMacroHaptics(context, next)
+                },
+            )
+            ReachToggleRow(
+                title = "Push-to-Talk Microphone Mode",
+                subtitle = "Hold button to transmit voice instead of Always-On mic toggle",
+                checked = micPushToTalk,
+                onCheckedChange = { next ->
+                    micPushToTalk = next
+                    ReachThemePrefs.saveMicPushToTalk(context, next)
                 },
             )
         }

@@ -351,6 +351,38 @@ impl MicOpusDecoder {
     }
 }
 
+/// Map a peak level in dBFS (`-55.0..=0.0`) onto a normalized `0.0..=1.0` mic level meter value.
+pub fn dbfs_to_meter_level(dbfs: f32) -> f32 {
+    if !dbfs.is_finite() || dbfs <= -55.0 {
+        return 0.0;
+    }
+    ((dbfs + 55.0) / 55.0).clamp(0.0, 1.0)
+}
+
+/// Smoothly update an atomic permille (`0..=1000`) mic meter from a newly drained PCM chunk.
+pub fn smooth_meter_permille(prev_permille: u32, samples: &[f32]) -> u32 {
+    let prev = prev_permille.min(1000);
+    if samples.is_empty() {
+        return decay_meter_permille(prev);
+    }
+    let inst = (dbfs_to_meter_level(peak_dbfs(samples)) * 1000.0).round() as u32;
+    if inst >= prev {
+        (prev + ((inst - prev) * 3) / 4).min(1000)
+    } else {
+        prev.saturating_sub(((prev - inst) / 10).max(6))
+    }
+}
+
+/// Decay an atomic permille (`0..=1000`) mic meter smoothly when no new audio chunk arrived.
+pub fn decay_meter_permille(prev_permille: u32) -> u32 {
+    let prev = prev_permille.min(1000);
+    if prev == 0 {
+        0
+    } else {
+        prev.saturating_sub((prev / 12).max(5))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,5 +501,30 @@ mod tests {
             "expected audible mic stereo peak, got {} dBFS",
             peak_dbfs(&decoded_stereo)
         );
+    }
+
+    #[test]
+    fn mic_meter_dbfs_mapping_and_smoothing() {
+        assert_eq!(dbfs_to_meter_level(-120.0), 0.0);
+        assert_eq!(dbfs_to_meter_level(-55.0), 0.0);
+        assert_eq!(dbfs_to_meter_level(f32::NEG_INFINITY), 0.0);
+        assert_eq!(dbfs_to_meter_level(f32::NAN), 0.0);
+        assert!((dbfs_to_meter_level(-27.5) - 0.5).abs() < 1e-4);
+        assert_eq!(dbfs_to_meter_level(0.0), 1.0);
+        assert_eq!(dbfs_to_meter_level(6.0), 1.0);
+
+        let loud = vec![0.5f32; 240];
+        let attacked = smooth_meter_permille(0, &loud);
+        assert!(attacked > 600, "expected fast attack on loud speech, got {attacked}");
+
+        let silent = vec![0.0f32; 240];
+        let decayed = smooth_meter_permille(attacked, &silent);
+        assert!(decayed < attacked && decayed > 0, "expected smooth decay, got {decayed}");
+
+        let mut cur = decayed;
+        for _ in 0..40 {
+            cur = decay_meter_permille(cur);
+        }
+        assert_eq!(cur, 0);
     }
 }

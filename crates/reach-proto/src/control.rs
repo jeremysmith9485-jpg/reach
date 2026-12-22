@@ -225,6 +225,8 @@ pub enum ClientMsg {
     SetVideoCodec { codec: Option<Codec> },
     /// Launch a pinned app (or attach to its existing window) in a dedicated seamless 1:1 window.
     LaunchAppSeamless { app_id: String },
+    /// Request a graceful OS restart of the host PC, keeping the client in a 90s reconnect loop.
+    RestartHostPc,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -301,6 +303,12 @@ pub enum HostMsg {
         encode_p99_us: u32,
         target_kbps: u32,
         sent_kbps: u32,
+    },
+    /// Host accepted a graceful restart request — client should arm an extended auto-reconnect
+    /// window (`reconnect_window_secs`, e.g. 90s) and treat the upcoming drop as recoverable.
+    HostRebooting {
+        reconnect_window_secs: u16,
+        message: String,
     },
 }
 
@@ -794,6 +802,25 @@ mod tests {
             encode_p99_us: 7800,
             target_kbps: 30_000,
             sent_kbps: 24_500,
+        };
+        wire.clear();
+        encode_frame(&hmsg, &mut wire).unwrap();
+        let mut hdec = FrameDecoder::new();
+        hdec.push(&wire);
+        assert_eq!(hdec.next::<HostMsg>().unwrap(), Some(hmsg));
+    }
+
+    #[test]
+    fn host_reboot_messages_roundtrip() {
+        let mut wire = Vec::new();
+        encode_frame(&ClientMsg::RestartHostPc, &mut wire).unwrap();
+        let mut cdec = FrameDecoder::new();
+        cdec.push(&wire);
+        assert_eq!(cdec.next::<ClientMsg>().unwrap(), Some(ClientMsg::RestartHostPc));
+
+        let hmsg = HostMsg::HostRebooting {
+            reconnect_window_secs: 90,
+            message: "Restarting host PC — waiting up to 90s for login...".into(),
         };
         wire.clear();
         encode_frame(&hmsg, &mut wire).unwrap();

@@ -15,6 +15,7 @@ pub mod host;
 pub mod input;
 pub mod mf_enc;
 pub mod mic;
+pub mod power;
 pub mod service;
 pub mod test_card;
 pub mod vdd;

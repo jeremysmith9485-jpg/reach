@@ -2,25 +2,28 @@
 
 Low-latency, open-source remote desktop that behaves like **just another resizable window** across **Windows**, **Linux (Wayland/Hyprland)**, and **Android**. Every platform works as both **host** and **client**.
 
-> **Current milestone:** **`v0.11.0`** — download ready-to-run installers from [GitHub Releases](https://github.com/jeremysmith9485-jpg/reach/releases/latest).
+> **Current milestone:** **`v0.12.0`** — download ready-to-run installers from [GitHub Releases](https://github.com/jeremysmith9485-jpg/reach/releases/latest).
 
 ## Highlights
 
 - **Gaming-grade latency (30–144 fps, SDR & HDR10 P010)**
   - Hardware-accelerated encode & decode: AMD AMF, NVIDIA NVENC & Intel QuickSync (via zero-copy D3D11 Media Foundation on Windows), Vulkan/NVDEC/VA-API on Linux, and low-latency `MediaCodec` on Android.
-  - Iroh QUIC datagrams with adaptive bitrate control (ABR), Reed-Solomon FEC, and 5 ms Opus audio (WASAPI / PipeWire / AAudio).
+  - Iroh QUIC datagrams with path-aware Direct LAN ABR (300 ms resize-burst grace window), live `AV1`/`HEVC`/`H.264` codec switching, Reed-Solomon FEC, GPU **Crisp Text** (`CAS`) sharpening with static refinement, full pipeline latency breakdown HUD (`Ctrl+Alt+S`), and 5 ms Opus audio (WASAPI / PipeWire / AAudio).
 - **Virtual displays that match your window**
-  - Automatic Windows Virtual Display (`ReachVDD`) and Hyprland headless outputs that live-resize and match DPI scaling cleanly with zero letterboxing, plus fullscreen-game resolution freeze.
-- **Native-feeling input on every device**
+  - Automatic Windows Virtual Display (`ReachVDD`) and Hyprland headless outputs that pre-cache recent tile sizes for instant zero-blink live resizes and match DPI scaling cleanly with zero letterboxing, plus fullscreen-game resolution freeze.
+- **Hyprland native workflow & seamless app windows**
+  - `reach --connect <host|default>` CLI direct-launch and one-click desktop/launcher shortcuts (`.desktop` / `.lnk`).
+  - Dedicated seamless 1:1 remote app windows whose Hyprland tile resizes the streamed app directly.
+- **Native-feeling input & handheld console mode**
   - Auto-switching desktop absolute cursor and game pointer lock with raw relative mouse deltas.
-  - Android Chrome-Remote-Desktop-style trackpad mode (default), direct touch, BT/USB mouse capture, on-screen virtual Xbox gamepad overlay, orientation/resolution presets, and haptic shortcut macros.
-  - Controller forwarding (up to 4 pads with rumble) and client microphone forwarding.
-- **Fast file sharing & clipboard sync**
+  - Android Chrome-Remote-Desktop-style trackpad mode (default), direct touch, BT/USB mouse capture, Picture-in-Picture (PiP) & background audio keep-alive, on-screen virtual Xbox gamepad overlay with saved per-game profiles, optional **Gyro Aiming**, tablet **Stylus / S-Pen** hover preview & palm rejection, orientation/resolution presets, and haptic shortcut macros.
+  - Controller forwarding (up to 4 pads with rumble) and client microphone forwarding with optional **Push-to-Talk** mode and live **Mic Input Level Meter** across Windows, Linux, and Android.
+- **Fast file sharing & effortless link handoff**
   - Resumable, BLAKE3-verified chunked transfers on low-priority QUIC streams so video never stutters.
-  - Bidirectional text, PNG image, and lazy file clipboard sync, drag-and-drop in/out of windows, and Android Share Sheet integration.
-- **Daily-driver controls & security**
+  - Bidirectional text, PNG image, and lazy file clipboard sync, glowing drop-zone border, floating transfer progress pill, clickable **Open File** / **Show in Folder** completion toasts, one-click copied `http(s)://` link handoff, drag-and-drop in/out of windows, and Android Share Sheet integration.
+- **Unattended PC power, daily-driver controls & security**
   - One-time PIN/QR device pairing over QUIC TLS 1.3 (no accounts or cloud required) with self-hostable `iroh-relay`.
-  - Per-device permissions (`View-Only`, `Files`, `Clipboard`, `Mic & Gamepads`), Direct App & Game Launcher (auto-detecting Steam Big Picture & Playnite), persistent host settings, system tray, optional login autostart, automatic host speaker muting, opt-in auto-lock, 30-second auto-reconnect, and Wake-on-LAN.
+  - Per-device permissions (`View-Only`, `Files`, `Clipboard`, `Mic & Gamepads`), Direct App & Game Launcher (auto-detecting Steam Big Picture & Playnite), persistent host settings, system tray, optional login autostart, automatic host speaker muting, **Host Keep-Awake Guard**, **Restart Host PC & 90s Auto-Reconnect** back to the Windows login screen (`ReachHost`), opt-in auto-lock, 30-second auto-reconnect, and Wake-on-LAN.
   - Sleek clickable `Ctrl+Alt+H` desktop in-session overlay and built-in GitHub Releases update checker.
 
 ## Downloads

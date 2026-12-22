@@ -1224,6 +1224,13 @@ async fn handle_session(
                             sess_stop.store(true, Ordering::Relaxed);
                             break;
                         }
+                        ClientMsg::RestartHostPc => {
+                            let _ = msg_tx.send(HostMsg::AppLaunchResult {
+                                app_id: "__restart__".into(),
+                                launched: false,
+                                message: "Remote PC restart is only supported on Windows hosts.".into(),
+                            });
+                        }
                         _ => {}
                     }
                 }

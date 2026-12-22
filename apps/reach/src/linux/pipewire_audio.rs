@@ -4,14 +4,15 @@ use std::cell::UnsafeCell;
 use std::ffi::{c_char, c_void, CStr};
 use std::path::PathBuf;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use reach_media::audio::{
-    peak_dbfs, AudioJitterBuffer, AudioOpusDecoder, AudioOpusEncoder, MicOpusEncoder, CHANNELS,
-    FRAME_SAMPLES, MIC_BITRATE_BPS, MIC_CHANNELS, MIC_FRAME_SAMPLES, MIC_SAMPLE_RATE, SAMPLE_RATE,
+    decay_meter_permille, peak_dbfs, smooth_meter_permille, AudioJitterBuffer, AudioOpusDecoder,
+    AudioOpusEncoder, MicOpusEncoder, CHANNELS, FRAME_SAMPLES, MIC_BITRATE_BPS, MIC_CHANNELS,
+    MIC_FRAME_SAMPLES, MIC_SAMPLE_RATE, SAMPLE_RATE,
 };
 use reach_proto::datagram::{AudioHeader, MicAudioHeader};
 
@@ -790,7 +791,9 @@ impl PipeWireMicInput {
     pub fn start(
         conn: iroh::endpoint::Connection,
         epoch: Instant,
-        enabled: Arc<AtomicBool>,
+        capture_armed: Arc<AtomicBool>,
+        transmitting: Arc<AtomicBool>,
+        level_permille: Arc<AtomicU32>,
         session_stop: Arc<AtomicBool>,
     ) -> Self {
         let local_stop = Arc::new(AtomicBool::new(false));
@@ -815,7 +818,7 @@ impl PipeWireMicInput {
                 let mut seq = 0u32;
 
                 while !stop_bg.load(Ordering::Relaxed) && !session_stop.load(Ordering::Relaxed) {
-                    let want = enabled.load(Ordering::Acquire);
+                    let want = capture_armed.load(Ordering::Acquire);
                     if want && stream.is_none() {
                         ring.clear();
                         match ActiveCaptureStream::open(&ring) {
@@ -827,6 +830,7 @@ impl PipeWireMicInput {
                             Err(e) => {
                                 tracing::warn!("PipeWire mic open failed: {e}");
                                 *status_bg.lock().unwrap() = format!("Mic err ({e})");
+                                level_permille.store(0, Ordering::Relaxed);
                                 std::thread::sleep(Duration::from_millis(250));
                                 continue;
                             }
@@ -834,6 +838,7 @@ impl PipeWireMicInput {
                     } else if !want && stream.is_some() {
                         drop(stream.take());
                         ring.clear();
+                        level_permille.store(0, Ordering::Relaxed);
                         *status_bg.lock().unwrap() = "Mic: OFF".into();
                         tracing::info!("Linux PipeWire mic capture stopped");
                     }
@@ -841,23 +846,37 @@ impl PipeWireMicInput {
                     if stream.is_some() {
                         ring.drain_into(&mut pcm);
                         if !pcm.is_empty() {
-                            let _ = encoder.push_and_encode(&pcm, |opus_pkt| {
-                                dgram.clear();
-                                MicAudioHeader {
-                                    seq,
-                                    capture_ts_us: epoch.elapsed().as_micros() as u64,
-                                }
-                                .encode(opus_pkt, &mut dgram);
-                                let _ = conn.send_datagram(Bytes::copy_from_slice(&dgram));
-                                seq = seq.wrapping_add(1);
-                            });
+                            let prev_lvl = level_permille.load(Ordering::Relaxed);
+                            level_permille.store(
+                                smooth_meter_permille(prev_lvl, &pcm),
+                                Ordering::Relaxed,
+                            );
+                            if transmitting.load(Ordering::Acquire) {
+                                let _ = encoder.push_and_encode(&pcm, |opus_pkt| {
+                                    dgram.clear();
+                                    MicAudioHeader {
+                                        seq,
+                                        capture_ts_us: epoch.elapsed().as_micros() as u64,
+                                    }
+                                    .encode(opus_pkt, &mut dgram);
+                                    let _ = conn.send_datagram(Bytes::copy_from_slice(&dgram));
+                                    seq = seq.wrapping_add(1);
+                                });
+                            }
                         } else {
+                            let prev_lvl = level_permille.load(Ordering::Relaxed);
+                            if prev_lvl > 0 {
+                                level_permille
+                                    .store(decay_meter_permille(prev_lvl), Ordering::Relaxed);
+                            }
                             std::thread::sleep(Duration::from_millis(2));
                         }
                     } else {
+                        level_permille.store(0, Ordering::Relaxed);
                         std::thread::sleep(Duration::from_millis(25));
                     }
                 }
+                level_permille.store(0, Ordering::Relaxed);
                 drop(stream);
             })
             .ok();

@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -14,9 +14,11 @@ use eframe::egui;
 use hdrhistogram::Histogram;
 use iroh::endpoint::Connection;
 use reach_media::audio::{
-    peak_dbfs, AudioOpusDecoder, AudioOpusEncoder, CHANNELS, SAMPLE_RATE,
+    decay_meter_permille, peak_dbfs, smooth_meter_permille, AudioOpusDecoder, AudioOpusEncoder,
+    MicOpusEncoder, CHANNELS, MIC_BITRATE_BPS, MIC_CHANNELS, MIC_FRAME_SAMPLES, MIC_SAMPLE_RATE,
+    SAMPLE_RATE,
 };
-use reach_proto::datagram::AudioHeader;
+use reach_proto::datagram::{AudioHeader, MicAudioHeader};
 use serde::{Deserialize, Serialize};
 use windows::core::{GUID, HRESULT, PCWSTR};
 use windows::Win32::Media::Audio::*;
@@ -216,6 +218,208 @@ impl WasapiPlayer {
 impl Drop for WasapiPlayer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn make_f32_mono_mic_format() -> WAVEFORMATEX {
+    WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_IEEE_FLOAT,
+        nChannels: MIC_CHANNELS as u16,
+        nSamplesPerSec: MIC_SAMPLE_RATE,
+        nAvgBytesPerSec: MIC_SAMPLE_RATE * MIC_CHANNELS as u32 * 4,
+        nBlockAlign: (MIC_CHANNELS * 4) as u16,
+        wBitsPerSample: 32,
+        cbSize: 0,
+    }
+}
+
+struct WasapiMicStream {
+    _client: IAudioClient,
+    capture: IAudioCaptureClient,
+}
+
+impl WasapiMicStream {
+    fn open() -> Result<Self> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                    .context("CoCreateInstance(MMDeviceEnumerator)")?;
+            let device = enumerator
+                .GetDefaultAudioEndpoint(eCapture, eCommunications)
+                .or_else(|_| enumerator.GetDefaultAudioEndpoint(eCapture, eConsole))
+                .context("GetDefaultAudioEndpoint(eCapture)")?;
+            let client: IAudioClient =
+                device.Activate(CLSCTX_ALL, None).context("Activate capture IAudioClient")?;
+            let fmt = make_f32_mono_mic_format();
+            let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+            client
+                .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 250_000, 0, &fmt, None)
+                .context("IAudioClient::Initialize(mic)")?;
+            let capture: IAudioCaptureClient =
+                client.GetService().context("GetService(IAudioCaptureClient mic)")?;
+            client.Start().context("IAudioClient::Start(mic)")?;
+            Ok(Self { _client: client, capture })
+        }
+    }
+
+    fn read_available(&mut self, out: &mut Vec<f32>) -> Result<usize> {
+        let mut total_frames = 0usize;
+        unsafe {
+            loop {
+                let next = self.capture.GetNextPacketSize()?;
+                if next == 0 {
+                    break;
+                }
+                let mut data_ptr: *mut u8 = std::ptr::null_mut();
+                let mut frames = 0u32;
+                let mut flags = 0u32;
+                self.capture
+                    .GetBuffer(&mut data_ptr, &mut frames, &mut flags, None, None)?;
+                let n_samples = frames as usize * MIC_CHANNELS;
+                if (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null() {
+                    out.resize(out.len() + n_samples, 0.0);
+                } else {
+                    let slice = std::slice::from_raw_parts(data_ptr as *const f32, n_samples);
+                    out.extend_from_slice(slice);
+                }
+                total_frames += frames as usize;
+                self.capture.ReleaseBuffer(frames)?;
+            }
+        }
+        Ok(total_frames)
+    }
+}
+
+/// On-demand Windows WASAPI 48 kHz mono microphone -> 5 ms Opus QUIC sender with live level meter.
+pub struct WasapiMicInput {
+    status: Arc<Mutex<String>>,
+    thread: Option<JoinHandle<()>>,
+    local_stop: Arc<AtomicBool>,
+}
+
+impl WasapiMicInput {
+    pub fn start(
+        conn: Connection,
+        epoch: Instant,
+        capture_armed: Arc<AtomicBool>,
+        transmitting: Arc<AtomicBool>,
+        level_permille: Arc<AtomicU32>,
+        session_stop: Arc<AtomicBool>,
+    ) -> Self {
+        let local_stop = Arc::new(AtomicBool::new(false));
+        let status = Arc::new(Mutex::new("Mic: OFF".to_string()));
+        let status_bg = Arc::clone(&status);
+        let stop_bg = Arc::clone(&local_stop);
+
+        let thread = std::thread::Builder::new()
+            .name("reach-win-mic-tx".into())
+            .spawn(move || {
+                let mut stream: Option<WasapiMicStream> = None;
+                let mut encoder = match MicOpusEncoder::new(MIC_BITRATE_BPS) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        *status_bg.lock().unwrap() = format!("Mic err: {e}");
+                        return;
+                    }
+                };
+                let mut pcm = Vec::with_capacity(MIC_FRAME_SAMPLES * 8);
+                let mut dgram = Vec::with_capacity(256);
+                let mut seq = 0u32;
+
+                while !stop_bg.load(Ordering::Relaxed) && !session_stop.load(Ordering::Relaxed) {
+                    let want = capture_armed.load(Ordering::Acquire);
+                    if want && stream.is_none() {
+                        match WasapiMicStream::open() {
+                            Ok(s) => {
+                                tracing::info!("Windows WASAPI 48kHz mono mic capture started");
+                                *status_bg.lock().unwrap() = "Mic: ON (WASAPI 48kHz)".into();
+                                stream = Some(s);
+                            }
+                            Err(e) => {
+                                tracing::warn!("WASAPI mic open failed: {e:#}");
+                                *status_bg.lock().unwrap() = format!("Mic err: {e}");
+                                level_permille.store(0, Ordering::Relaxed);
+                                std::thread::sleep(Duration::from_millis(300));
+                                continue;
+                            }
+                        }
+                    } else if !want && stream.is_some() {
+                        drop(stream.take());
+                        level_permille.store(0, Ordering::Relaxed);
+                        *status_bg.lock().unwrap() = "Mic: OFF".into();
+                        tracing::info!("Windows WASAPI mic capture stopped");
+                    }
+
+                    if let Some(s) = stream.as_mut() {
+                        pcm.clear();
+                        match s.read_available(&mut pcm) {
+                            Ok(frames) if frames > 0 && !pcm.is_empty() => {
+                                let prev_lvl = level_permille.load(Ordering::Relaxed);
+                                level_permille.store(
+                                    smooth_meter_permille(prev_lvl, &pcm),
+                                    Ordering::Relaxed,
+                                );
+                                if transmitting.load(Ordering::Acquire) {
+                                    let _ = encoder.push_and_encode(&pcm, |opus_pkt| {
+                                        dgram.clear();
+                                        MicAudioHeader {
+                                            seq,
+                                            capture_ts_us: epoch.elapsed().as_micros() as u64,
+                                        }
+                                        .encode(opus_pkt, &mut dgram);
+                                        let _ = conn.send_datagram(Bytes::copy_from_slice(&dgram));
+                                        seq = seq.wrapping_add(1);
+                                    });
+                                }
+                            }
+                            Ok(_) => {
+                                let prev_lvl = level_permille.load(Ordering::Relaxed);
+                                if prev_lvl > 0 {
+                                    level_permille
+                                        .store(decay_meter_permille(prev_lvl), Ordering::Relaxed);
+                                }
+                                std::thread::sleep(Duration::from_millis(3));
+                            }
+                            Err(e) => {
+                                tracing::warn!("WASAPI mic read failed ({e:#}); reopening");
+                                stream = None;
+                                level_permille.store(0, Ordering::Relaxed);
+                                std::thread::sleep(Duration::from_millis(200));
+                            }
+                        }
+                    } else {
+                        level_permille.store(0, Ordering::Relaxed);
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                }
+                level_permille.store(0, Ordering::Relaxed);
+                drop(stream);
+            })
+            .ok();
+
+        Self {
+            status,
+            thread,
+            local_stop,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn status_label(&self) -> String {
+        self.status
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "Mic: OFF".into())
+    }
+}
+
+impl Drop for WasapiMicInput {
+    fn drop(&mut self) {
+        self.local_stop.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }

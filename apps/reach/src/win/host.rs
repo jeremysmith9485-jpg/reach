@@ -1344,6 +1344,10 @@ async fn handle_session(
         })
     };
 
+    let mut keep_awake_guard = (settings.keep_awake_while_streaming && !is_loopback)
+        .then(crate::win::power::HostKeepAwakeGuard::enter);
+    let reboot_requested = Arc::new(AtomicBool::new(false));
+
     // Spawn control reader task.
     let ctrl_task = {
         let injector = injector.clone();
@@ -1380,6 +1384,7 @@ async fn handle_session(
         let capture_cursor_ctrl = capture_cursor.clone();
         let active_perms_ctrl = active_perms.clone();
         let dnd_ctrl = dnd_bridge.clone();
+        let reboot_ctrl = reboot_requested.clone();
         tokio::spawn(async move {
             let mut buf = [0u8; 8192];
             while !sess_stop.load(Ordering::Relaxed) && !master_stop.load(Ordering::Relaxed) {
@@ -1817,6 +1822,38 @@ async fn handle_session(
                                 }
                             }
                         }
+                        ClientMsg::RestartHostPc => {
+                            if !crate::win::power::can_accept_remote_reboot(
+                                is_loopback,
+                                perms.allow_input,
+                            ) {
+                                let msg = if is_loopback {
+                                    "Remote restart is disabled in local loopback tests.".into()
+                                } else {
+                                    "Cannot restart host PC while in View-Only mode.".into()
+                                };
+                                let _ = msg_tx.send(HostMsg::AppLaunchResult {
+                                    app_id: "__restart__".into(),
+                                    launched: false,
+                                    message: msg,
+                                });
+                                continue;
+                            }
+                            tracing::info!(
+                                "accepted remote RestartHostPc request; restoring guards and arming 90s reconnect"
+                            );
+                            let _ = msg_tx.send(HostMsg::HostRebooting {
+                                reconnect_window_secs: reach_net::reconnect::REBOOT_RECONNECT_WINDOW
+                                    .as_secs() as u16,
+                                message: format!(
+                                    "Restarting {} — waiting up to 90s for Windows login...",
+                                    host_computer_name()
+                                ),
+                            });
+                            reboot_ctrl.store(true, Ordering::Release);
+                            sess_stop.store(true, Ordering::Release);
+                            break;
+                        }
                         ClientMsg::Goodbye => {
                             sess_stop.store(true, Ordering::Relaxed);
                             break;
@@ -2003,21 +2040,29 @@ async fn handle_session(
         }
     })
     .await;
-    if dpi_guard.is_some() || audio_mute_guard.is_some() || solo_guard.is_some() {
+    if dpi_guard.is_some()
+        || audio_mute_guard.is_some()
+        || solo_guard.is_some()
+        || keep_awake_guard.is_some()
+    {
         let _ = tokio::task::spawn_blocking(move || {
             // Restore virtual display DPI while the virtual path is still active, before SoloGuard restores topology.
             drop(dpi_guard.take());
             drop(audio_mute_guard.take());
             drop(solo_guard.take());
+            drop(keep_awake_guard.take());
         })
         .await;
     }
-    if crate::state::should_auto_lock_on_disconnect(
-        settings.auto_lock_on_disconnect,
-        is_loopback,
-        taken_over.load(Ordering::Relaxed),
-        master_stopping,
-    ) {
+    let do_reboot = reboot_requested.load(Ordering::Acquire);
+    if !do_reboot
+        && crate::state::should_auto_lock_on_disconnect(
+            settings.auto_lock_on_disconnect,
+            is_loopback,
+            taken_over.load(Ordering::Relaxed),
+            master_stopping,
+        )
+    {
         tokio::time::sleep(Duration::from_millis(150)).await;
         let _ = tokio::task::spawn_blocking(move || {
             if is_service {
@@ -2033,12 +2078,25 @@ async fn handle_session(
     dgram_task.abort();
     ctrl_task.abort();
     let _ = tokio::time::timeout(Duration::from_millis(350), writer_task).await;
+    if do_reboot {
+        // Give QUIC a brief moment to deliver HostMsg::HostRebooting before closing the connection.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
     conn.close(0u32.into(), b"session ended");
     if let Some(dnd) = dnd_bridge {
         let _ = tokio::task::spawn_blocking(move || dnd.stop()).await;
     }
     if let Some(fb) = file_bridge {
         fb.stop();
+    }
+    if do_reboot {
+        let reboot_res =
+            tokio::task::spawn_blocking(crate::win::power::initiate_graceful_system_reboot).await;
+        match reboot_res {
+            Ok(Ok(())) => tracing::info!("host restart initiated cleanly"),
+            Ok(Err(e)) => tracing::error!("failed initiating graceful host restart: {e:#}"),
+            Err(e) => tracing::error!("host restart task panicked: {e}"),
+        }
     }
     let refreshed_monitors = tokio::task::spawn_blocking(|| {
         vdd::list_monitors()

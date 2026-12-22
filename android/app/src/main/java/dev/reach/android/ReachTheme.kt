@@ -91,6 +91,7 @@ object ReachThemePrefs {
     private const val KEY_STYLUS_PALM_REJECTION = "stylus_palm_rejection"
     private const val KEY_ACTIVE_CONTROLLER_PROFILE = "active_controller_profile_id"
     private const val KEY_CONTROLLER_PROFILES = "controller_profiles_v1"
+    private const val KEY_MIC_PUSH_TO_TALK = "mic_push_to_talk"
 
     fun loadThemeMode(context: Context): ReachThemeMode {
         val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -280,6 +281,17 @@ object ReachThemePrefs {
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_CONTROLLER_PROFILES, TouchControllerProfileCodec.encodeProfiles(profiles))
+            .apply()
+    }
+
+    fun loadMicPushToTalk(context: Context): Boolean =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_MIC_PUSH_TO_TALK, false)
+
+    fun saveMicPushToTalk(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_MIC_PUSH_TO_TALK, enabled)
             .apply()
     }
 }

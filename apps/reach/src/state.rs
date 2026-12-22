@@ -124,6 +124,10 @@ pub struct AudioRenderDeviceEntry {
 
 pub const MAX_RECENT_VDD_MODES: usize = 16;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HostSettings {
@@ -144,6 +148,8 @@ pub struct HostSettings {
     pub mute_host_speakers: bool,
     pub silent_audio_device_id: String,
     pub auto_lock_on_disconnect: bool,
+    #[serde(default = "default_true")]
+    pub keep_awake_while_streaming: bool,
     pub allow_clipboard: bool,
     pub enable_gamepads: bool,
     pub allow_client_mic: bool,
@@ -244,6 +250,7 @@ impl Default for HostSettings {
             mute_host_speakers: true,
             silent_audio_device_id: String::new(),
             auto_lock_on_disconnect: false,
+            keep_awake_while_streaming: true,
             allow_clipboard: true,
             enable_gamepads: true,
             allow_client_mic: true,
@@ -493,6 +500,7 @@ mod tests {
             mute_host_speakers: false,
             silent_audio_device_id: "steam-speakers-123".to_string(),
             auto_lock_on_disconnect: true,
+            keep_awake_while_streaming: false,
             allow_clipboard: false,
             enable_gamepads: false,
             allow_client_mic: false,
@@ -560,5 +568,28 @@ mod tests {
         s.sanitize();
         assert!(s.recent_vdd_modes.len() <= MAX_RECENT_VDD_MODES);
         assert!(!s.recent_vdd_modes.contains(&(100, 100)));
+    }
+
+    #[test]
+    fn keep_awake_defaults_true_for_legacy_json_and_roundtrips() {
+        let dir = std::env::temp_dir().join(format!("reach-keepawake-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("host_settings.json");
+
+        std::fs::write(&path, r#"{"bitrate_mbps":40}"#).unwrap();
+        let legacy = HostSettings::load(&path);
+        assert!(legacy.keep_awake_while_streaming);
+
+        let mut custom = legacy;
+        custom.keep_awake_while_streaming = false;
+        custom.save(&path);
+        assert!(!HostSettings::load(&path).keep_awake_while_streaming);
+
+        custom.keep_awake_while_streaming = true;
+        custom.save(&path);
+        assert!(HostSettings::load(&path).keep_awake_while_streaming);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

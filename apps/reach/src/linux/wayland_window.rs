@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -379,6 +379,8 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
     let stop_flag = Arc::new(AtomicBool::new(false));
     let audio_muted = Arc::new(AtomicBool::new(false));
     let mic_enabled = Arc::new(AtomicBool::new(false));
+    let mic_transmitting = Arc::new(AtomicBool::new(false));
+    let mic_level_permille = Arc::new(AtomicU32::new(0));
     let window_focused = Arc::new(AtomicBool::new(true));
     let is_live = matches!(mode, WindowMode::LiveStream { .. });
 
@@ -397,7 +399,13 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         nv_probe.supports(Codec::Hevc),
         true,
     ];
-    let (default_show_hud, default_corner_pill, default_crisp_text) = shared
+    let (
+        default_show_hud,
+        default_corner_pill,
+        default_crisp_text,
+        default_mic_ptt,
+        default_ptt_key,
+    ) = shared
         .lock()
         .ok()
         .map(|g| {
@@ -405,9 +413,17 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
                 g.ui_prefs.default_show_hud,
                 g.ui_prefs.show_viewer_corner_pill,
                 g.ui_prefs.crisp_text_sharpening,
+                g.ui_prefs.mic_push_to_talk,
+                crate::prefs::PttHotkeyPreset::from_id(&g.ui_prefs.ptt_hotkey),
             )
         })
-        .unwrap_or((false, false, true));
+        .unwrap_or((
+            false,
+            false,
+            true,
+            false,
+            crate::prefs::PttHotkeyPreset::RightAlt,
+        ));
     let data_device_mgr = DataDeviceManagerState::bind(&globals, &qh).ok();
     let mut app = App {
         registry_state: RegistryState::new(&globals),
@@ -521,6 +537,13 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         to_net: None,
         audio_muted: audio_muted.clone(),
         mic_enabled: mic_enabled.clone(),
+        mic_ptt_mode: default_mic_ptt,
+        ptt_hotkey: default_ptt_key,
+        ptt_held: false,
+        mic_transmitting: mic_transmitting.clone(),
+        mic_level_permille: mic_level_permille.clone(),
+        last_meter_draw: Instant::now() - Duration::from_secs(1),
+        restart_confirm_until: None,
         window_focused: window_focused.clone(),
         held_ctrl: false,
         held_alt: false,
@@ -673,6 +696,8 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
             let stop_c = stop_flag.clone();
             let muted_c = audio_muted;
             let mic_c = mic_enabled;
+            let mic_tx_c = mic_transmitting;
+            let mic_lvl_c = mic_level_permille;
             let focused_c = window_focused;
             let shared_c = shared.clone();
             let ctx_c = egui_ctx.clone();
@@ -699,6 +724,8 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
                         stop_c,
                         muted_c,
                         mic_c,
+                        mic_tx_c,
+                        mic_lvl_c,
                         focused_c,
                         shared_c,
                         ctx_c,
@@ -985,6 +1012,21 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
                     }
                 }
             }
+            if let Some(until) = app.restart_confirm_until {
+                if Instant::now() >= until {
+                    app.restart_confirm_until = None;
+                    app.overlay_dirty = true;
+                    need_overlay_redraw = true;
+                }
+            }
+            if app.quick_menu_open
+                && app.mic_enabled.load(Ordering::Relaxed)
+                && app.last_meter_draw.elapsed() >= Duration::from_millis(60)
+            {
+                app.last_meter_draw = Instant::now();
+                app.overlay_dirty = true;
+                need_overlay_redraw = true;
+            }
             if need_overlay_redraw {
                 app.draw_live(&qh);
             }
@@ -1089,6 +1131,7 @@ struct WlAttemptOutcome {
     kind: DisconnectKind,
     connected_this_attempt: bool,
     reason: String,
+    reboot_window_secs: Option<u16>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1104,6 +1147,8 @@ async fn run_net_client(
     user_stop: Arc<AtomicBool>,
     audio_muted: Arc<AtomicBool>,
     mic_enabled: Arc<AtomicBool>,
+    mic_transmitting: Arc<AtomicBool>,
+    mic_level_permille: Arc<AtomicU32>,
     window_focused: Arc<AtomicBool>,
     shared: SharedHandle,
     egui_ctx: egui::Context,
@@ -1251,10 +1296,11 @@ async fn run_net_client(
 
     while !user_stop.load(Ordering::Relaxed) {
         let is_reconnect = had_connected;
+        let max_attempt_timeout = if backoff.window_secs() > 30 { 6 } else { 8 };
         let connect_timeout = if is_reconnect {
             backoff
                 .remaining_at(Instant::now())
-                .clamp(Duration::from_secs(2), Duration::from_secs(8))
+                .clamp(Duration::from_secs(2), Duration::from_secs(max_attempt_timeout))
         } else {
             Duration::from_secs(5)
         };
@@ -1273,6 +1319,8 @@ async fn run_net_client(
             user_stop.clone(),
             audio_muted.clone(),
             mic_enabled.clone(),
+            mic_transmitting.clone(),
+            mic_level_permille.clone(),
             window_focused.clone(),
             shared.clone(),
             egui_ctx.clone(),
@@ -1285,6 +1333,10 @@ async fn run_net_client(
         if outcome.connected_this_attempt {
             had_connected = true;
             backoff.reset();
+        }
+        if let Some(secs) = outcome.reboot_window_secs {
+            had_connected = true;
+            backoff.arm_reboot_window(secs);
         }
         if user_stop.load(Ordering::Relaxed) || outcome.kind == DisconnectKind::Terminal {
             if !outcome.reason.is_empty() && !user_stop.load(Ordering::Relaxed) {
@@ -1317,7 +1369,8 @@ async fn run_net_client(
 
         let Some(step) = backoff.next_step(Instant::now()) else {
             last_err = Some(format!(
-                "Reconnect timed out after 30s ({})",
+                "Reconnect timed out after {}s ({})",
+                backoff.window_secs(),
                 outcome.reason
             ));
             break;
@@ -1387,6 +1440,8 @@ async fn run_net_attempt(
     user_stop: Arc<AtomicBool>,
     audio_muted: Arc<AtomicBool>,
     mic_enabled: Arc<AtomicBool>,
+    mic_transmitting: Arc<AtomicBool>,
+    mic_level_permille: Arc<AtomicU32>,
     window_focused: Arc<AtomicBool>,
     shared: SharedHandle,
     egui_ctx: egui::Context,
@@ -1411,6 +1466,7 @@ async fn run_net_attempt(
                 kind: DisconnectKind::UnexpectedDrop,
                 connected_this_attempt: false,
                 reason: format!("bind client iroh endpoint: {e:#}"),
+                reboot_window_secs: None,
             };
         }
     };
@@ -1430,6 +1486,7 @@ async fn run_net_attempt(
                 kind: DisconnectKind::Terminal,
                 connected_this_attempt: false,
                 reason: format!("parse host endpoint_id: {e:#}"),
+                reboot_window_secs: None,
             };
         }
     };
@@ -1457,6 +1514,7 @@ async fn run_net_attempt(
                 kind: DisconnectKind::UnexpectedDrop,
                 connected_this_attempt: false,
                 reason: format!("connect failed: {e}"),
+                reboot_window_secs: None,
             };
         }
         Err(_) => {
@@ -1465,6 +1523,7 @@ async fn run_net_attempt(
                 kind: DisconnectKind::UnexpectedDrop,
                 connected_this_attempt: false,
                 reason: "connect timed out".into(),
+                reboot_window_secs: None,
             };
         }
     };
@@ -1475,6 +1534,7 @@ async fn run_net_attempt(
             kind: DisconnectKind::Terminal,
             connected_this_attempt: false,
             reason: String::new(),
+            reboot_window_secs: None,
         };
     }
 
@@ -1513,6 +1573,7 @@ async fn run_net_attempt(
                 kind: DisconnectKind::UnexpectedDrop,
                 connected_this_attempt: false,
                 reason: format!("open_bi control: {e}"),
+                reboot_window_secs: None,
             };
         }
     };
@@ -1573,6 +1634,7 @@ async fn run_net_attempt(
             kind: DisconnectKind::Terminal,
             connected_this_attempt: false,
             reason: format!("encode hello: {e:#}"),
+            reboot_window_secs: None,
         };
     }
     if let Err(e) = send_stream.write_all(&wire).await {
@@ -1584,6 +1646,7 @@ async fn run_net_attempt(
             kind: DisconnectKind::UnexpectedDrop,
             connected_this_attempt: false,
             reason: format!("send hello: {e}"),
+            reboot_window_secs: None,
         };
     }
 
@@ -1646,6 +1709,8 @@ async fn run_net_attempt(
         conn.clone(),
         epoch,
         mic_enabled.clone(),
+        mic_transmitting.clone(),
+        mic_level_permille.clone(),
         attempt_stop.clone(),
     );
     let host_mic_status = Arc::new(std::sync::Mutex::new(String::new()));
@@ -1696,6 +1761,7 @@ async fn run_net_attempt(
                 kind: DisconnectKind::UnexpectedDrop,
                 connected_this_attempt: false,
                 reason: format!("clone wake fd: {e}"),
+                reboot_window_secs: None,
             };
         }
     };
@@ -1886,6 +1952,7 @@ async fn run_net_attempt(
     let mut stop_poll = tokio::time::interval(Duration::from_millis(100));
     let mut outcome_kind = DisconnectKind::UnexpectedDrop;
     let mut outcome_reason = "Connection lost".to_string();
+    let mut outcome_reboot_window: Option<u16> = None;
     let mut session_established = false;
 
     let audio_muted_net = audio_muted;
@@ -2076,6 +2143,19 @@ async fn run_net_attempt(
                                     wake_up(&mut wake);
                                     break;
                                 }
+                                HostMsg::HostRebooting {
+                                    reconnect_window_secs,
+                                    message,
+                                } => {
+                                    tracing::info!(
+                                        "host rebooting (arming {reconnect_window_secs}s reconnect): {message}"
+                                    );
+                                    outcome_kind = DisconnectKind::UnexpectedDrop;
+                                    outcome_reason = message.clone();
+                                    outcome_reboot_window = Some(*reconnect_window_secs);
+                                    attempt_stop.store(true, Ordering::Relaxed);
+                                    break;
+                                }
                                 HostMsg::Error { message } => {
                                     outcome_kind = DisconnectKind::Terminal;
                                     outcome_reason = message.clone();
@@ -2240,6 +2320,7 @@ async fn run_net_attempt(
         kind: outcome_kind,
         connected_this_attempt: session_established,
         reason: outcome_reason,
+        reboot_window_secs: outcome_reboot_window,
     }
 }
 
@@ -2362,6 +2443,13 @@ struct App {
     to_net: Option<mpsc::Sender<WaylandToNet>>,
     audio_muted: Arc<AtomicBool>,
     mic_enabled: Arc<AtomicBool>,
+    mic_ptt_mode: bool,
+    ptt_hotkey: crate::prefs::PttHotkeyPreset,
+    ptt_held: bool,
+    mic_transmitting: Arc<AtomicBool>,
+    mic_level_permille: Arc<AtomicU32>,
+    last_meter_draw: Instant,
+    restart_confirm_until: Option<Instant>,
     window_focused: Arc<AtomicBool>,
     held_ctrl: bool,
     held_alt: bool,
@@ -2695,6 +2783,8 @@ impl App {
                 }
                 if !allow_mic_gamepads {
                     self.mic_enabled.store(false, Ordering::Release);
+                    self.ptt_held = false;
+                    self.sync_mic_atomics();
                 }
                 let host_lbl = if self.base_host_name.is_empty() {
                     "Host"
@@ -3097,13 +3187,22 @@ impl App {
             .unwrap_or(false)
     }
 
+    fn sync_mic_atomics(&self) {
+        let armed = self.host_allow_mic_gamepads && self.mic_enabled.load(Ordering::Relaxed);
+        let tx = armed && (!self.mic_ptt_mode || self.ptt_held);
+        self.mic_transmitting.store(tx, Ordering::Release);
+    }
+
     fn set_quick_menu_open(&mut self, open: bool, qh: &QueueHandle<Self>) {
         if self.quick_menu_open == open {
             return;
         }
         self.quick_menu_open = open;
         self.quick_menu_hovered = None;
+        self.restart_confirm_until = None;
         if open {
+            self.ptt_held = false;
+            self.sync_mic_atomics();
             self.refresh_latest_copied_url();
             self.was_locked_before_menu = self.pointer_lock_wanted;
             self.left_button_down = false;
@@ -3207,6 +3306,10 @@ impl App {
             QuickMenuAction::ToggleMic => {
                 let next = !self.mic_enabled.load(Ordering::Relaxed);
                 self.mic_enabled.store(next, Ordering::Release);
+                if !next {
+                    self.ptt_held = false;
+                }
+                self.sync_mic_atomics();
                 self.send_ctrl(ClientMsg::MicEnable {
                     enabled: next,
                     sample_rate: reach_media::audio::MIC_SAMPLE_RATE,
@@ -3214,6 +3317,58 @@ impl App {
                 });
                 self.overlay_dirty = true;
                 self.draw_live(qh);
+            }
+            QuickMenuAction::ToggleMicMode => {
+                self.mic_ptt_mode = !self.mic_ptt_mode;
+                self.ptt_held = false;
+                if self.mic_ptt_mode && !self.mic_enabled.load(Ordering::Relaxed) {
+                    self.mic_enabled.store(true, Ordering::Release);
+                    self.send_ctrl(ClientMsg::MicEnable {
+                        enabled: true,
+                        sample_rate: reach_media::audio::MIC_SAMPLE_RATE,
+                        channels: 1,
+                    });
+                }
+                self.sync_mic_atomics();
+                if let Ok(mut g) = self.shared.lock() {
+                    g.ui_prefs.mic_push_to_talk = self.mic_ptt_mode;
+                    g.ui_prefs.save(&crate::identity::ui_prefs_path());
+                }
+                self.overlay_dirty = true;
+                self.draw_live(qh);
+            }
+            QuickMenuAction::CyclePttKey => {
+                self.ptt_hotkey = self.ptt_hotkey.next();
+                self.ptt_held = false;
+                self.sync_mic_atomics();
+                if let Ok(mut g) = self.shared.lock() {
+                    g.ui_prefs.ptt_hotkey = self.ptt_hotkey.id().to_string();
+                    g.ui_prefs.save(&crate::identity::ui_prefs_path());
+                }
+                self.overlay_dirty = true;
+                self.draw_live(qh);
+            }
+            QuickMenuAction::RequestRestartHost => {
+                if self.is_live && self.host_allow_input {
+                    let confirmed = self
+                        .restart_confirm_until
+                        .is_some_and(|u| Instant::now() < u);
+                    if confirmed {
+                        self.restart_confirm_until = None;
+                        self.send_ctrl(ClientMsg::RestartHostPc);
+                        self.set_quick_menu_open(false, qh);
+                        self.show_toast(
+                            "Restart Host PC",
+                            "Restart requested — auto-reconnect armed (90s)",
+                            [251, 191, 36, 255],
+                        );
+                        self.draw_live(qh);
+                    } else {
+                        self.restart_confirm_until = Some(Instant::now() + Duration::from_secs(4));
+                        self.overlay_dirty = true;
+                        self.draw_live(qh);
+                    }
+                }
             }
             QuickMenuAction::ToggleHud => {
                 self.overlay_enabled = !self.overlay_enabled;
@@ -3403,8 +3558,12 @@ impl App {
             codec_supported: self.codec_supported,
             live_resize: self.live_resize,
             audio_muted: self.audio_muted.load(Ordering::Relaxed),
-            mic_supported: true,
+            mic_supported: self.host_allow_mic_gamepads,
             mic_enabled: self.mic_enabled.load(Ordering::Relaxed),
+            mic_ptt_mode: self.mic_ptt_mode,
+            ptt_key_label: self.ptt_hotkey.short_label().to_string(),
+            mic_transmitting: self.mic_transmitting.load(Ordering::Relaxed),
+            mic_level: self.mic_level_permille.load(Ordering::Relaxed) as f32 / 1000.0,
             stats_enabled: self.overlay_enabled,
             forward_keys: self.forward_super,
             mouse_policy,
@@ -3441,6 +3600,9 @@ impl App {
             inbox_label,
             active_transfers,
             has_copied_url: self.latest_copied_url.is_some(),
+            restart_confirm_armed: self
+                .restart_confirm_until
+                .is_some_and(|u| Instant::now() < u),
             is_local_loopback: !self.is_live,
             view_only: !self.host_allow_input,
             hovered: self.quick_menu_hovered,
@@ -4386,6 +4548,21 @@ impl PointerHandler for App {
                             self.last_press_serial = serial;
                         }
                     }
+                    if self.is_live
+                        && button == BTN_SIDE
+                        && self.mic_ptt_mode
+                        && self.mic_enabled.load(Ordering::Relaxed)
+                        && self.host_allow_mic_gamepads
+                        && self.ptt_hotkey.is_mouse_back()
+                    {
+                        self.ptt_held = down;
+                        self.sync_mic_atomics();
+                        if self.quick_menu_open {
+                            self.overlay_dirty = true;
+                            self.draw_live(qh);
+                        }
+                        continue;
+                    }
                     let btn = match button {
                         BTN_LEFT => Some(MouseButton::Left),
                         BTN_RIGHT => Some(MouseButton::Right),
@@ -4510,6 +4687,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                 app.window_focused.store(false, Ordering::Release);
                 app.held_ctrl = false;
                 app.held_alt = false;
+                app.ptt_held = false;
+                app.sync_mic_atomics();
                 if app.is_live {
                     app.send_ctrl(ClientMsg::ReleaseAll);
                 }
@@ -4570,6 +4749,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                         KEY_V => {
                             let next = !app.mic_enabled.load(Ordering::Relaxed);
                             app.mic_enabled.store(next, Ordering::Release);
+                            if !next {
+                                app.ptt_held = false;
+                            }
+                            app.sync_mic_atomics();
                             app.send_ctrl(ClientMsg::MicEnable {
                                 enabled: next,
                                 sample_rate: reach_media::audio::MIC_SAMPLE_RATE,
@@ -4578,7 +4761,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                             app.quick_menu_open = false;
                             app.show_toast(
                                 "Microphone",
-                                if next { "Live to host" } else { "Muted" },
+                                if next {
+                                    if app.mic_ptt_mode { "PTT Armed" } else { "Live to host" }
+                                } else {
+                                    "Muted"
+                                },
                                 if next { [56, 200, 140, 255] } else { [120, 130, 150, 255] },
                             );
                             app.draw_live(qh);
@@ -4808,6 +4995,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                         KEY_V => {
                             let next = !app.mic_enabled.load(Ordering::Relaxed);
                             app.mic_enabled.store(next, Ordering::Release);
+                            if !next {
+                                app.ptt_held = false;
+                            }
+                            app.sync_mic_atomics();
                             app.send_ctrl(ClientMsg::MicEnable {
                                 enabled: next,
                                 sample_rate: reach_media::audio::MIC_SAMPLE_RATE,
@@ -4815,7 +5006,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                             });
                             app.show_toast(
                                 "Microphone",
-                                if next { "Live to host" } else { "Muted" },
+                                if next {
+                                    if app.mic_ptt_mode { "PTT Armed" } else { "Live to host" }
+                                } else {
+                                    "Muted"
+                                },
                                 if next { [56, 200, 140, 255] } else { [120, 130, 150, 255] },
                             );
                             tracing::info!("Ctrl+Alt+V: mic_enabled={next}");
@@ -4846,7 +5041,22 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                 }
 
                 if app.is_live {
-                    if app.quick_menu_open || !app.host_allow_input {
+                    if app.quick_menu_open {
+                        return;
+                    }
+                    if app.mic_ptt_mode
+                        && app.mic_enabled.load(Ordering::Relaxed)
+                        && app.host_allow_mic_gamepads
+                        && app.ptt_hotkey.matches_linux_evdev_key(key)
+                        && !(app.held_ctrl && app.held_alt)
+                    {
+                        if app.ptt_held != down {
+                            app.ptt_held = down;
+                            app.sync_mic_atomics();
+                        }
+                        return;
+                    }
+                    if !app.host_allow_input {
                         return;
                     }
                     if let Some(usage) = evdev_to_hid(key) {
