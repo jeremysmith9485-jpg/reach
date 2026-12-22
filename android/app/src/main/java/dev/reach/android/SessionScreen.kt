@@ -49,11 +49,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.CallEnd
 import androidx.compose.material.icons.rounded.Cast
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DesktopWindows
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.FitScreen
 import androidx.compose.material.icons.rounded.FolderOpen
@@ -62,6 +65,7 @@ import androidx.compose.material.icons.rounded.KeyboardHide
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.Mouse
+import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.SpaceBar
@@ -88,6 +92,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -153,6 +158,7 @@ import uniffi.reach_android.sendClipboardImagePng
 import uniffi.reach_android.sendClipboardText
 import uniffi.reach_android.sendFileFromPath
 import uniffi.reach_android.sendKeyHid
+import uniffi.reach_android.sendMouseRel
 import uniffi.reach_android.sendReleaseAll
 import uniffi.reach_android.sendSharedFileFromPath
 import uniffi.reach_android.setAllowClipboardSync
@@ -225,6 +231,20 @@ fun SessionScreen(
     pendingSharedUris: List<Uri> = emptyList(),
     pendingSharedText: String? = null,
     onSharedConsumed: () -> Unit = {},
+    isInPipMode: Boolean = false,
+    pipMuteToggleSeq: Int = 0,
+    pipDisconnectSeq: Int = 0,
+    onUpdatePipState: (
+        streaming: Boolean,
+        streamW: Int,
+        streamH: Int,
+        fallbackW: Int,
+        fallbackH: Int,
+        pipEnabled: Boolean,
+        audioMuted: Boolean,
+    ) -> Unit = { _, _, _, _, _, _, _ -> },
+    onRequestEnterPip: () -> Boolean = { false },
+    onSuppressAutoPip: (Boolean) -> Unit = {},
     onPairRequested: (String) -> Unit,
     onExportFeedback: (String) -> Unit,
     onDisconnect: () -> Unit,
@@ -320,11 +340,60 @@ fun SessionScreen(
     var virtualGamepadHaptics by remember {
         mutableStateOf(ReachThemePrefs.loadVirtualGamepadHaptics(context))
     }
+    var pipEnabled by remember {
+        mutableStateOf(ReachThemePrefs.loadPipEnabled(context))
+    }
+    var stylusPalmRejection by remember {
+        mutableStateOf(ReachThemePrefs.loadStylusPalmRejection(context))
+    }
+    var controllerProfiles by remember {
+        mutableStateOf(ReachThemePrefs.loadControllerProfiles(context))
+    }
+    var activeProfileId by remember(ticketCode, initialLaunchAppId) {
+        val loaded = ReachThemePrefs.loadControllerProfiles(context)
+        val savedId = ReachThemePrefs.loadActiveControllerProfileId(context)
+        mutableStateOf(resolveProfileForApp(loaded, savedId, initialLaunchAppId).id)
+    }
+    var activeAppContextId by remember(ticketCode) { mutableStateOf(initialLaunchAppId) }
+    var editLayoutMode by remember(ticketCode) { mutableStateOf(false) }
+    var showNewProfileDialog by remember { mutableStateOf(false) }
+    var newProfileNameInput by remember { mutableStateOf("") }
+    var lastNotifMuteSeq by remember { mutableLongStateOf(AndroidClientKeepAliveService.muteToggleRequestedSeq) }
+    var lastNotifDiscSeq by remember { mutableLongStateOf(AndroidClientKeepAliveService.disconnectRequestedSeq) }
+    var savedTransformBeforePip by remember(ticketCode) { mutableStateOf<ViewportTransform?>(null) }
+    var lastHandledPipMuteSeq by remember(ticketCode) { mutableIntStateOf(pipMuteToggleSeq) }
+    var lastHandledPipDiscSeq by remember(ticketCode) { mutableIntStateOf(pipDisconnectSeq) }
+
+    val activeProfile = remember(controllerProfiles, activeProfileId) {
+        controllerProfiles.firstOrNull { it.id == activeProfileId } ?: controllerProfiles.firstOrNull() ?: defaultControllerProfiles().first()
+    }
+
+    fun updateActiveProfile(transform: (TouchControllerProfile) -> TouchControllerProfile) {
+        val nextList = controllerProfiles.map { if (it.id == activeProfile.id) transform(it) else it }
+        controllerProfiles = nextList
+        ReachThemePrefs.saveControllerProfiles(context, nextList)
+    }
+
     val gamepadManager = remember(ticketCode) {
         AndroidGamepadManager(
             context = context,
             onCountChanged = { count -> gamepadCount = count },
             onVirtualPadVisibleChanged = { visible -> virtualGamepadVisible = visible },
+        )
+    }
+    val gyroBridge = remember(ticketCode) {
+        AndroidGyroSensorBridge(
+            context = context,
+            getDisplayRotation = {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    context.display?.rotation ?: GyroAimMath.ROT_0
+                } else {
+                    activity?.windowManager?.defaultDisplay?.rotation ?: GyroAimMath.ROT_0
+                }
+            },
+            getLeftTrigger = { gamepadManager.currentPrimaryLeftTrigger() },
+            onStickDelta = { rx, ry -> gamepadManager.updateGyroStickDelta(rx, ry) },
+            onMouseDelta = { dx, dy -> sendMouseRel(dx, dy) },
         )
     }
     var showFilesPanel by remember { mutableStateOf(false) }
@@ -365,6 +434,7 @@ fun SessionScreen(
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
+        onSuppressAutoPip(false)
         if (granted) {
             micEnabled = true
             scope.launch(Dispatchers.IO) { setMicEnabled(true) }
@@ -377,6 +447,7 @@ fun SessionScreen(
     val pickFileLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments(),
     ) { uris ->
+        onSuppressAutoPip(false)
         if (uris.isNotEmpty()) {
             scope.launch {
                 val res = withContext(Dispatchers.IO) {
@@ -532,7 +603,12 @@ fun SessionScreen(
         }
         cm?.addPrimaryClipChangedListener(clipListener)
         gamepadManager.start()
+        AndroidClientKeepAliveService.startOrUpdate(context, hostName, audioMuted)
         onDispose {
+            onUpdatePipState(false, 16, 9, 16, 9, false, false)
+            onSuppressAutoPip(false)
+            gyroBridge.stop()
+            AndroidClientKeepAliveService.stop(context)
             setMicEnabled(false)
             gamepadManager.stop()
             cm?.removePrimaryClipChangedListener(clipListener)
@@ -545,6 +621,87 @@ fun SessionScreen(
         }
     }
 
+    LaunchedEffect(
+        snapshot?.state,
+        snapshot?.streamWidth,
+        snapshot?.streamHeight,
+        viewportW,
+        viewportH,
+        pipEnabled,
+        audioMuted,
+    ) {
+        val isStreaming = snapshot?.state == "streaming"
+        onUpdatePipState(
+            isStreaming,
+            snapshot?.streamWidth?.toInt() ?: 0,
+            snapshot?.streamHeight?.toInt() ?: 0,
+            viewportW.coerceAtLeast(16),
+            viewportH.coerceAtLeast(9),
+            pipEnabled,
+            audioMuted,
+        )
+        if (isStreaming) {
+            AndroidClientKeepAliveService.startOrUpdate(context, hostName, audioMuted)
+        }
+    }
+
+    LaunchedEffect(isInPipMode) {
+        if (isInPipMode) {
+            showControlsSheet = false
+            showFilesPanel = false
+            showDisplayDialog = false
+            editLayoutMode = false
+            savedTransformBeforePip = transformController.transform
+            transformController.reset()
+        } else {
+            val prev = savedTransformBeforePip
+            savedTransformBeforePip = null
+            if (prev != null) {
+                transformController.applyTransform(prev)
+            }
+        }
+    }
+
+    LaunchedEffect(pipMuteToggleSeq) {
+        if (pipMuteToggleSeq != lastHandledPipMuteSeq) {
+            lastHandledPipMuteSeq = pipMuteToggleSeq
+            val next = !audioMuted
+            audioMuted = next
+            scope.launch(Dispatchers.IO) { setAudioMuted(next) }
+            AndroidClientKeepAliveService.startOrUpdate(context, hostName, next)
+        }
+    }
+
+    LaunchedEffect(pipDisconnectSeq) {
+        if (pipDisconnectSeq != lastHandledPipDiscSeq) {
+            lastHandledPipDiscSeq = pipDisconnectSeq
+            releaseLatchedModifiers()
+            stopSession()
+            onDisconnect()
+        }
+    }
+
+    LaunchedEffect(
+        activeProfile.gyroMode,
+        activeProfile.gyroTarget,
+        activeProfile.gyroSensitivity,
+        activeProfile.gyroInvertY,
+        activeProfile.stickDeadzone,
+        snapshot?.state,
+        isInPipMode,
+        isViewOnly,
+        allowMicGamepads,
+    ) {
+        gamepadManager.setConfiguredStickDeadzone(activeProfile.stickDeadzone)
+        gyroBridge.configure(
+            active = snapshot?.state == "streaming" && !isInPipMode && !isViewOnly && allowMicGamepads,
+            mode = activeProfile.gyroMode,
+            target = activeProfile.gyroTarget,
+            sensitivity = activeProfile.gyroSensitivity,
+            invertY = activeProfile.gyroInvertY,
+        )
+    }
+
     LaunchedEffect(portraitHandheldMode) {
         transformController.topLockFraction = if (portraitHandheldMode) {
             PORTRAIT_HANDHELD_TOP_FRACTION
@@ -554,7 +711,8 @@ fun SessionScreen(
         inputViewRef?.lockViewportToTop = portraitHandheldMode
     }
 
-    LaunchedEffect(ticketCode, viewportW, viewportH, resolutionPreset, portraitHandheldMode, imeOpen) {
+    LaunchedEffect(ticketCode, viewportW, viewportH, resolutionPreset, portraitHandheldMode, imeOpen, isInPipMode) {
+        if (isInPipMode) return@LaunchedEffect
         val pv = presetViewport ?: return@LaunchedEffect
         if (!started) {
             started = true
@@ -633,6 +791,20 @@ fun SessionScreen(
                 }
             }
             clipboardStatus = withContext(Dispatchers.IO) { getClipboardStatus() }
+            if (AndroidClientKeepAliveService.muteToggleRequestedSeq != lastNotifMuteSeq) {
+                lastNotifMuteSeq = AndroidClientKeepAliveService.muteToggleRequestedSeq
+                val next = !audioMuted
+                audioMuted = next
+                setAudioMuted(next)
+                AndroidClientKeepAliveService.startOrUpdate(context, hostName, next)
+            }
+            if (AndroidClientKeepAliveService.disconnectRequestedSeq != lastNotifDiscSeq) {
+                lastNotifDiscSeq = AndroidClientKeepAliveService.disconnectRequestedSeq
+                releaseLatchedModifiers()
+                stopSession()
+                onDisconnect()
+                break
+            }
             delay(250)
         }
     }
@@ -832,6 +1004,43 @@ fun SessionScreen(
     }
     val curZoom = transformController.transform.zoom
 
+    if (showNewProfileDialog) {
+        AlertDialog(
+            onDismissRequest = { showNewProfileDialog = false },
+            title = { Text("Save Controller Profile") },
+            text = {
+                OutlinedTextField(
+                    value = newProfileNameInput,
+                    onValueChange = { newProfileNameInput = it },
+                    label = { Text("Profile name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val trimmed = newProfileNameInput.trim().ifBlank { "Custom ${controllerProfiles.size + 1}" }
+                        val newId = "custom_${System.currentTimeMillis()}"
+                        val copy = activeProfile.copy(id = newId, name = trimmed, linkedAppId = activeAppContextId)
+                        val nextList = controllerProfiles + copy
+                        controllerProfiles = nextList
+                        activeProfileId = newId
+                        ReachThemePrefs.saveControllerProfiles(context, nextList)
+                        ReachThemePrefs.saveActiveControllerProfileId(context, newId)
+                        newProfileNameInput = ""
+                        showNewProfileDialog = false
+                    },
+                ) {
+                    Text("Save")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showNewProfileDialog = false }) { Text("Cancel") }
+            },
+        )
+    }
+
     if (showControlsSheet) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(
@@ -885,6 +1094,12 @@ fun SessionScreen(
                             pinnedApps.forEach { app ->
                                 AssistChip(
                                     onClick = {
+                                        activeAppContextId = app.id
+                                        val matched = resolveProfileForApp(controllerProfiles, activeProfileId, app.id)
+                                        if (matched.id != activeProfileId) {
+                                            activeProfileId = matched.id
+                                            ReachThemePrefs.saveActiveControllerProfileId(context, matched.id)
+                                        }
                                         scope.launch(Dispatchers.IO) {
                                             launchHostApp(app.id)
                                         }
@@ -1274,6 +1489,215 @@ fun SessionScreen(
 
                 HorizontalDivider(color = ext.cardBorder)
 
+                Text("Controller Profile & Gyro Aim", style = MaterialTheme.typography.titleSmall)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    controllerProfiles.forEach { prof ->
+                        FilterChip(
+                            selected = prof.id == activeProfile.id,
+                            onClick = {
+                                activeProfileId = prof.id
+                                ReachThemePrefs.saveActiveControllerProfileId(context, prof.id)
+                            },
+                            label = {
+                                Text(
+                                    if (prof.linkedAppId.isNotBlank()) "${prof.name} ★" else prof.name,
+                                    maxLines = 1,
+                                )
+                            },
+                            modifier = Modifier.heightIn(min = 44.dp),
+                        )
+                    }
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            newProfileNameInput = ""
+                            showNewProfileDialog = true
+                        },
+                        modifier = Modifier.heightIn(min = 44.dp),
+                    ) {
+                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Save New")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            showControlsSheet = false
+                            virtualGamepadRequested = true
+                            editLayoutMode = true
+                        },
+                        modifier = Modifier.heightIn(min = 44.dp),
+                    ) {
+                        Icon(Icons.Rounded.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Customize Layout")
+                    }
+                    if (activeAppContextId.isNotBlank()) {
+                        OutlinedButton(
+                            onClick = {
+                                val nextLink = if (activeProfile.linkedAppId.equals(activeAppContextId, ignoreCase = true)) {
+                                    ""
+                                } else {
+                                    activeAppContextId
+                                }
+                                updateActiveProfile { it.copy(linkedAppId = nextLink) }
+                            },
+                            modifier = Modifier.heightIn(min = 44.dp),
+                        ) {
+                            Text(if (activeProfile.linkedAppId.equals(activeAppContextId, ignoreCase = true)) "Unlink App" else "Link to App")
+                        }
+                    }
+                    if (controllerProfiles.size > 1 && activeProfile.id != "default") {
+                        OutlinedButton(
+                            onClick = {
+                                val nextList = controllerProfiles.filterNot { it.id == activeProfile.id }
+                                controllerProfiles = nextList
+                                activeProfileId = nextList.first().id
+                                ReachThemePrefs.saveControllerProfiles(context, nextList)
+                                ReachThemePrefs.saveActiveControllerProfileId(context, activeProfileId)
+                            },
+                            modifier = Modifier.heightIn(min = 44.dp),
+                        ) {
+                            Icon(Icons.Rounded.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Delete")
+                        }
+                    }
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Stick Deadzone", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "${(activeProfile.stickDeadzone * 100f).toInt()}%",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    Slider(
+                        value = activeProfile.stickDeadzone,
+                        onValueChange = { dz -> updateActiveProfile { it.copy(stickDeadzone = dz.coerceIn(0.02f, 0.30f)) } },
+                        valueRange = 0.02f..0.30f,
+                    )
+                }
+                ReachToggleRow(
+                    title = "LT Trigger Lock (Toggle ADS)",
+                    subtitle = "Tap LT once to hold aim until tapped again",
+                    checked = activeProfile.triggerLockLt,
+                    onCheckedChange = { v -> updateActiveProfile { it.copy(triggerLockLt = v) } },
+                )
+                ReachToggleRow(
+                    title = "RT Trigger Lock (Cruise)",
+                    subtitle = "Tap RT once to hold throttle/fire until tapped again",
+                    checked = activeProfile.triggerLockRt,
+                    onCheckedChange = { v -> updateActiveProfile { it.copy(triggerLockRt = v) } },
+                )
+                ReachToggleRow(
+                    title = "Swap Left Stick & D-Pad",
+                    checked = activeProfile.swapLeftStickAndDpad,
+                    onCheckedChange = { v -> updateActiveProfile { it.copy(swapLeftStickAndDpad = v) } },
+                )
+                ReachToggleRow(
+                    title = "Swap Right Stick & ABXY",
+                    checked = activeProfile.swapRightStickAndFaceButtons,
+                    onCheckedChange = { v -> updateActiveProfile { it.copy(swapRightStickAndFaceButtons = v) } },
+                )
+                Text("Gyro Aiming", style = MaterialTheme.typography.titleSmall)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    GyroAimMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = activeProfile.gyroMode == mode,
+                            onClick = { updateActiveProfile { it.copy(gyroMode = mode) } },
+                            label = { Text(mode.label) },
+                            modifier = Modifier.heightIn(min = 44.dp),
+                        )
+                    }
+                }
+                if (activeProfile.gyroMode != GyroAimMode.OFF) {
+                    if (!gyroBridge.isSensorAvailable) {
+                        Text(
+                            "No hardware gyroscope detected on this device.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ext.warning,
+                        )
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        GyroAimTarget.entries.forEach { target ->
+                            FilterChip(
+                                selected = activeProfile.gyroTarget == target,
+                                onClick = { updateActiveProfile { it.copy(gyroTarget = target) } },
+                                label = { Text(target.label) },
+                                modifier = Modifier.heightIn(min = 44.dp),
+                            )
+                        }
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("Gyro Sensitivity", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                "%.2f×".format(activeProfile.gyroSensitivity),
+                                style = MaterialTheme.typography.labelLarge,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                        Slider(
+                            value = activeProfile.gyroSensitivity,
+                            onValueChange = { s -> updateActiveProfile { it.copy(gyroSensitivity = s.coerceIn(0.25f, 3.00f)) } },
+                            valueRange = 0.25f..3.00f,
+                        )
+                    }
+                    ReachToggleRow(
+                        title = "Invert Gyro Vertical (Y)",
+                        checked = activeProfile.gyroInvertY,
+                        onCheckedChange = { v -> updateActiveProfile { it.copy(gyroInvertY = v) } },
+                    )
+                }
+
+                HorizontalDivider(color = ext.cardBorder)
+
+                Text("Picture-in-Picture & Stylus", style = MaterialTheme.typography.titleSmall)
+                ReachToggleRow(
+                    title = "Picture-in-Picture on Home",
+                    subtitle = "Keep audio & video active in a floating mini-window when switching apps",
+                    checked = pipEnabled,
+                    onCheckedChange = { next ->
+                        pipEnabled = next
+                        ReachThemePrefs.savePipEnabled(context, next)
+                    },
+                )
+                ReachToggleRow(
+                    title = "Tablet Stylus / S-Pen Palm Rejection",
+                    subtitle = "Ignore accidental finger touches while a stylus hovers or writes",
+                    checked = stylusPalmRejection,
+                    onCheckedChange = { next ->
+                        stylusPalmRejection = next
+                        ReachThemePrefs.saveStylusPalmRejection(context, next)
+                    },
+                )
+
+                HorizontalDivider(color = ext.cardBorder)
+
                 ReachToggleRow(
                     title = "Quick Modifier Keys Bar",
                     subtitle = "Show Ctrl, Alt, Win, F1-F12 & arrows below the screen",
@@ -1353,6 +1777,7 @@ fun SessionScreen(
                                 micEnabled = true
                                 scope.launch(Dispatchers.IO) { setMicEnabled(true) }
                             } else {
+                                onSuppressAutoPip(true)
                                 micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                             }
                         }
@@ -1363,6 +1788,17 @@ fun SessionScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    OutlinedButton(
+                        onClick = {
+                            showControlsSheet = false
+                            onRequestEnterPip()
+                        },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Icon(Icons.Rounded.PictureInPictureAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Enter PiP")
+                    }
                     OutlinedButton(
                         onClick = {
                             showControlsSheet = false
@@ -1466,6 +1902,7 @@ fun SessionScreen(
                         v.sessionUsesCursorForwarding = sessionCursorForwarding
                         v.trackpadSensitivity = trackpadSensitivity
                         v.naturalScroll = naturalScroll
+                        v.stylusPalmRejection = stylusPalmRejection
                         v.lockViewportToTop = portraitHandheldMode
                         v.onPointerCaptureChangedCallback = { cap -> pointerCaptured = cap }
                         v.hasLatchedModifiers = { latchedMods.values.any { it } }
@@ -1483,6 +1920,7 @@ fun SessionScreen(
                     v.sessionUsesCursorForwarding = sessionCursorForwarding
                     v.trackpadSensitivity = trackpadSensitivity
                     v.naturalScroll = naturalScroll
+                    v.stylusPalmRejection = stylusPalmRejection
                     v.hostMouseMode = snap?.hostMouseMode ?: "absolute"
                     v.mousePolicy = mousePolicy
                     v.streamWidth = snap?.streamWidth?.toInt() ?: 0
@@ -1496,7 +1934,7 @@ fun SessionScreen(
                 },
             )
 
-            if (showVirtualGamepad) {
+            if (showVirtualGamepad && !isInPipMode) {
                 AndroidView(
                     modifier = Modifier.fillMaxSize(),
                     factory = { ctx ->
@@ -1504,6 +1942,15 @@ fun SessionScreen(
                             v.overlayOpacity = virtualGamepadOpacity
                             v.overlayScale = virtualGamepadScale
                             v.hapticsEnabled = virtualGamepadHaptics
+                            v.profile = activeProfile
+                            v.editLayoutMode = editLayoutMode
+                            v.onProfileControlMoved = { ctrlId, nextOff ->
+                                updateActiveProfile { it.copy(controlOffsets = it.controlOffsets + (ctrlId to nextOff)) }
+                            }
+                            v.onResetLayoutOffsets = {
+                                updateActiveProfile { it.copy(controlOffsets = emptyMap()) }
+                            }
+                            v.onExitEditLayout = { editLayoutMode = false }
                             v.onStateChanged = { out -> gamepadManager.updateVirtualPadState(out) }
                         }
                     },
@@ -1511,6 +1958,15 @@ fun SessionScreen(
                         v.overlayOpacity = virtualGamepadOpacity
                         v.overlayScale = virtualGamepadScale
                         v.hapticsEnabled = virtualGamepadHaptics
+                        v.profile = activeProfile
+                        v.editLayoutMode = editLayoutMode
+                        v.onProfileControlMoved = { ctrlId, nextOff ->
+                            updateActiveProfile { it.copy(controlOffsets = it.controlOffsets + (ctrlId to nextOff)) }
+                        }
+                        v.onResetLayoutOffsets = {
+                            updateActiveProfile { it.copy(controlOffsets = emptyMap()) }
+                        }
+                        v.onExitEditLayout = { editLayoutMode = false }
                         v.onStateChanged = { out -> gamepadManager.updateVirtualPadState(out) }
                     },
                 )
@@ -1518,7 +1974,7 @@ fun SessionScreen(
 
             // Sleek Floating Translucent Top Toolbar (collapsible without resizing video surface)
             androidx.compose.animation.AnimatedVisibility(
-                visible = toolbarExpanded,
+                visible = toolbarExpanded && !isInPipMode && !editLayoutMode,
                 enter = fadeIn() + slideInVertically { -it / 2 },
                 exit = fadeOut() + slideOutVertically { -it / 2 },
                 modifier = Modifier
@@ -1692,7 +2148,7 @@ fun SessionScreen(
                 null
             }
             androidx.compose.animation.AnimatedVisibility(
-                visible = !toolbarExpanded,
+                visible = !toolbarExpanded && !isInPipMode && !editLayoutMode,
                 enter = fadeIn(),
                 exit = fadeOut(),
                 modifier = if (handheldBezelPillTopDp != null) {
@@ -1747,7 +2203,7 @@ fun SessionScreen(
             // Incoming File Toast overlay with Save to Downloads & Files shortcut
             val arrived = arrivalToastTransfer
             androidx.compose.animation.AnimatedVisibility(
-                visible = arrived != null && !showFilesPanel,
+                visible = arrived != null && !showFilesPanel && !isInPipMode,
                 enter = fadeIn() + slideInVertically { it / 2 },
                 exit = fadeOut() + slideOutVertically { it / 2 },
                 modifier = Modifier
@@ -1824,7 +2280,7 @@ fun SessionScreen(
                 12.dp
             }
             androidx.compose.animation.AnimatedVisibility(
-                visible = transformController.transform.isZoomed,
+                visible = transformController.transform.isZoomed && !isInPipMode,
                 enter = fadeIn(),
                 exit = fadeOut(),
                 modifier = Modifier
@@ -2019,7 +2475,7 @@ fun SessionScreen(
                 }
             }
 
-            if (showHud && snap != null) {
+            if (showHud && snap != null && !isInPipMode) {
                 Surface(
                     color = ext.glassSurface,
                     border = BorderStroke(1.dp, ext.glassBorder),
@@ -2072,7 +2528,7 @@ fun SessionScreen(
                 }
             }
 
-            if (showFilesPanel) {
+            if (showFilesPanel && !isInPipMode) {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     border = BorderStroke(ext.cardBorderWidth, ext.cardBorder),
@@ -2099,7 +2555,10 @@ fun SessionScreen(
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Button(
                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                    onClick = { pickFileLauncher.launch(arrayOf("*/*")) },
+                                    onClick = {
+                                        onSuppressAutoPip(true)
+                                        pickFileLauncher.launch(arrayOf("*/*"))
+                                    },
                                     modifier = Modifier.heightIn(min = 44.dp),
                                 ) {
                                     Text("Send", fontSize = 12.sp)
@@ -2302,7 +2761,7 @@ fun SessionScreen(
         }
 
         // Docked Modifier & Quick-Keys Bar (shown automatically with soft keyboard or toggled via Controls)
-        if (showKeysBar || imeOpen) {
+        if ((showKeysBar || imeOpen) && !isInPipMode && !editLayoutMode) {
             Surface(
                 color = MaterialTheme.colorScheme.surface,
                 border = BorderStroke(1.dp, ext.cardBorder),

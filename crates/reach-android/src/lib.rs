@@ -451,6 +451,7 @@ struct VideoQueueInner {
     stream_gen_offset: u32,
     last_enqueued_frame_id: Option<u32>,
     need_keyframe: bool,
+    surface_active: bool,
     closed: bool,
 }
 
@@ -468,9 +469,22 @@ impl VideoFrameQueue {
                 stream_gen_offset: 0,
                 last_enqueued_frame_id: None,
                 need_keyframe: true,
+                surface_active: true,
                 closed: false,
             }),
             cv: Condvar::new(),
+        }
+    }
+
+    fn set_surface_active(&self, active: bool) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.surface_active = active;
+            g.need_keyframe = true;
+            if !active {
+                g.frames.clear();
+                g.last_enqueued_frame_id = None;
+            }
+            self.cv.notify_all();
         }
     }
 
@@ -498,7 +512,7 @@ impl VideoFrameQueue {
         let Ok(mut g) = self.inner.lock() else {
             return false;
         };
-        if g.closed {
+        if g.closed || !g.surface_active {
             return false;
         }
         frame.stream_gen = frame.stream_gen.wrapping_add(g.stream_gen_offset);
@@ -2688,6 +2702,18 @@ pub fn request_keyframe() {
 }
 
 #[uniffi::export]
+pub fn set_video_surface_active(active: bool) {
+    if let Ok(slot) = session_slot().lock() {
+        if let Some(session) = slot.as_ref() {
+            session.video_queue.set_surface_active(active);
+            if active {
+                let _ = session.ctrl_tx.send(ClientMsg::RequestKeyframe);
+            }
+        }
+    }
+}
+
+#[uniffi::export]
 pub fn set_audio_muted(muted: bool) -> bool {
     if let Ok(slot) = session_slot().lock() {
         if let Some(active) = slot.as_ref() {
@@ -3748,5 +3774,39 @@ mod tests {
     fn set_cursor_forwarding_returns_false_without_active_session() {
         assert!(!set_cursor_forwarding(true));
         assert!(!set_cursor_forwarding(false));
+    }
+
+    #[test]
+    fn inactive_surface_drops_frames_without_keyframe_spam_and_recovers_on_resume() {
+        let mk = |frame_id: u32, is_keyframe: bool| EncodedVideoFrame {
+            codec: "hevc".into(),
+            width: 1280,
+            height: 720,
+            stream_gen: 1,
+            frame_id,
+            capture_ts_us: frame_id as u64 * 16_666,
+            is_keyframe,
+            is_hdr_10bit: false,
+            data: vec![1, 2, 3],
+        };
+
+        let q = VideoFrameQueue::new();
+        assert!(!q.push(mk(0, true)));
+        assert!(q.poll(5).is_some());
+
+        // Background / audio-only keep-alive: drop frames silently without requesting keyframes.
+        q.set_surface_active(false);
+        assert!(!q.push(mk(1, false)));
+        assert!(!q.push(mk(2, true)));
+        assert!(q.poll(5).is_none());
+
+        // Resume surface: wait for a fresh keyframe, then decode P-frames normally.
+        q.set_surface_active(true);
+        assert!(q.push(mk(3, false)));
+        assert!(q.poll(5).is_none());
+        assert!(!q.push(mk(4, true)));
+        assert!(!q.push(mk(5, false)));
+        assert_eq!(q.poll(5).unwrap().frame_id, 4);
+        assert_eq!(q.poll(5).unwrap().frame_id, 5);
     }
 }

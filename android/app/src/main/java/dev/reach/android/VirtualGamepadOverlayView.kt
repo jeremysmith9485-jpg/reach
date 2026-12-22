@@ -40,7 +40,38 @@ class VirtualGamepadOverlayView(context: Context) : View(context) {
         }
 
     var hapticsEnabled: Boolean = true
+    var profile: TouchControllerProfile = defaultControllerProfiles().first()
+        set(value) {
+            if (field != value) {
+                field = value
+                engine.stickDeadzone = value.stickDeadzone
+                engine.triggerLockLt = value.triggerLockLt
+                engine.triggerLockRt = value.triggerLockRt
+                rebuildLayout()
+                invalidate()
+            }
+        }
+    var editLayoutMode: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                draggingControl = null
+                if (value) {
+                    resetAndEmit()
+                }
+                invalidate()
+            }
+        }
     var onStateChanged: (VirtualGamepadOutput) -> Unit = {}
+    var onProfileControlMoved: (VirtualControlId, ControlOffset) -> Unit = { _, _ -> }
+    var onResetLayoutOffsets: () -> Unit = {}
+    var onExitEditLayout: () -> Unit = {}
+
+    private var draggingControl: VirtualControlId? = null
+    private var dragLastX: Float = 0f
+    private var dragLastY: Float = 0f
+    private val editResetBtnRect = RectF()
+    private val editDoneBtnRect = RectF()
 
     // Pre-allocated drawing objects (zero allocations inside onDraw).
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
@@ -85,14 +116,16 @@ class VirtualGamepadOverlayView(context: Context) : View(context) {
 
     private fun rebuildLayout() {
         if (width <= 0 || height <= 0) return
-        engine.updateLayout(
-            computeVirtualGamepadLayout(
-                width = width.toFloat(),
-                height = height.toFloat(),
-                density = density,
-                scale = overlayScale,
-            ),
+        val base = computeVirtualGamepadLayout(
+            width = width.toFloat(),
+            height = height.toFloat(),
+            density = density,
+            scale = overlayScale,
         )
+        engine.stickDeadzone = profile.stickDeadzone
+        engine.triggerLockLt = profile.triggerLockLt
+        engine.triggerLockRt = profile.triggerLockRt
+        engine.updateLayout(applyProfileToLayout(base, profile))
     }
 
     private fun resetAndEmit() {
@@ -102,6 +135,9 @@ class VirtualGamepadOverlayView(context: Context) : View(context) {
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (editLayoutMode) {
+            return handleEditLayoutTouch(event)
+        }
         val prev = engine.output
         var handled = false
         when (event.actionMasked) {
@@ -153,10 +189,55 @@ class VirtualGamepadOverlayView(context: Context) : View(context) {
         return handled
     }
 
+    private fun canonicalClusterId(id: VirtualControlId): VirtualControlId = when (id) {
+        VirtualControlId.BTN_B, VirtualControlId.BTN_X, VirtualControlId.BTN_Y -> VirtualControlId.BTN_A
+        else -> id
+    }
+
+    private fun handleEditLayoutTouch(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                if (editResetBtnRect.contains(event.x, event.y)) {
+                    onResetLayoutOffsets()
+                    return true
+                }
+                if (editDoneBtnRect.contains(event.x, event.y)) {
+                    onExitEditLayout()
+                    return true
+                }
+                val hit = engine.hitTestControl(event.x, event.y)
+                draggingControl = hit?.let { canonicalClusterId(it) }
+                dragLastX = event.x
+                dragLastY = event.y
+                invalidate()
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val ctrl = draggingControl ?: return true
+                if (width > 0 && height > 0) {
+                    val dxNorm = (event.x - dragLastX) / width.toFloat()
+                    val dyNorm = (event.y - dragLastY) / height.toFloat()
+                    dragLastX = event.x
+                    dragLastY = event.y
+                    val prev = profile.controlOffsets[ctrl] ?: ControlOffset()
+                    val next = ControlOffset(prev.dxNorm + dxNorm, prev.dyNorm + dyNorm).clamped()
+                    onProfileControlMoved(ctrl, next)
+                }
+                return true
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                draggingControl = null
+                invalidate()
+                return true
+            }
+        }
+        return true
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val l = engine.layout ?: return
-        val op = overlayOpacity.coerceIn(0.20f, 1.00f)
+        val op = if (editLayoutMode) 0.90f else overlayOpacity.coerceIn(0.20f, 1.00f)
 
         // Portrait handheld console deck framing underneath controls (clips zoomed video cleanly).
         if (height > width) {
@@ -169,9 +250,13 @@ class VirtualGamepadOverlayView(context: Context) : View(context) {
         }
 
         // Shoulder pills (LT/LB/RT/RB).
-        drawPill(canvas, l.btnLt, "LT", engine.output.leftTrigger > 0, op, colAccent)
+        val ltLabel = if (profile.triggerLockLt) "LT • LOCK" else "LT"
+        val rtLabel = if (profile.triggerLockRt) "RT • LOCK" else "RT"
+        val ltAccent = if (engine.isLtLatched) Color.rgb(251, 191, 36) else colAccent
+        val rtAccent = if (engine.isRtLatched) Color.rgb(251, 191, 36) else colAccent
+        drawPill(canvas, l.btnLt, ltLabel, engine.output.leftTrigger > 0, op, ltAccent)
         drawPill(canvas, l.btnLb, "LB", engine.isButtonPressed(XINPUT_LEFT_SHOULDER), op, colAccent)
-        drawPill(canvas, l.btnRt, "RT", engine.output.rightTrigger > 0, op, colAccent)
+        drawPill(canvas, l.btnRt, rtLabel, engine.output.rightTrigger > 0, op, rtAccent)
         drawPill(canvas, l.btnRb, "RB", engine.isButtonPressed(XINPUT_RIGHT_SHOULDER), op, colAccent)
 
         // Analog thumbsticks.
@@ -195,6 +280,48 @@ class VirtualGamepadOverlayView(context: Context) : View(context) {
         drawPill(canvas, l.btnBack, "VIEW", engine.isButtonPressed(XINPUT_BACK), op, colAccent)
         drawPill(canvas, l.btnGuide, "X", engine.isButtonPressed(XINPUT_GUIDE), op, colA)
         drawPill(canvas, l.btnStart, "MENU", engine.isButtonPressed(XINPUT_START), op, colAccent)
+
+        if (editLayoutMode) {
+            drawEditBanner(canvas)
+        }
+    }
+
+    private fun drawEditBanner(canvas: Canvas) {
+        val bannerW = (340f * density).coerceAtMost(width * 0.92f)
+        val bannerH = 50f * density
+        val left = (width - bannerW) * 0.5f
+        val top = 16f * density
+        rectF.set(left, top, left + bannerW, top + bannerH)
+        fillPaint.color = Color.argb(232, 12, 18, 28)
+        canvas.drawRoundRect(rectF, 14f * density, 14f * density, fillPaint)
+        strokePaint.strokeWidth = 1.6f * density
+        strokePaint.color = Color.argb(220, 96, 165, 250)
+        canvas.drawRoundRect(rectF, 14f * density, 14f * density, strokePaint)
+
+        textPaint.textSize = 12f * density
+        textPaint.color = Color.WHITE
+        textPaint.textAlign = Paint.Align.LEFT
+        val ty = top + bannerH * 0.5f - (textPaint.descent() + textPaint.ascent()) * 0.5f
+        val label = if (draggingControl != null) "Dragging..." else "Drag controls"
+        canvas.drawText(label, left + 14f * density, ty, textPaint)
+        textPaint.textAlign = Paint.Align.CENTER
+
+        val btnH = 34f * density
+        val btnTop = top + (bannerH - btnH) * 0.5f
+        val doneW = 72f * density
+        val resetW = 100f * density
+        editDoneBtnRect.set(left + bannerW - 10f * density - doneW, btnTop, left + bannerW - 10f * density, btnTop + btnH)
+        editResetBtnRect.set(editDoneBtnRect.left - 8f * density - resetW, btnTop, editDoneBtnRect.left - 8f * density, btnTop + btnH)
+
+        fillPaint.color = Color.argb(220, 51, 65, 85)
+        canvas.drawRoundRect(editResetBtnRect, 9f * density, 9f * density, fillPaint)
+        textPaint.textSize = 11f * density
+        textPaint.color = Color.WHITE
+        canvas.drawText("Reset", editResetBtnRect.centerX(), ty, textPaint)
+
+        fillPaint.color = Color.rgb(59, 130, 246)
+        canvas.drawRoundRect(editDoneBtnRect, 9f * density, 9f * density, fillPaint)
+        canvas.drawText("Done", editDoneBtnRect.centerX(), ty, textPaint)
     }
 
     private fun alpha(base: Int, op: Float): Int =

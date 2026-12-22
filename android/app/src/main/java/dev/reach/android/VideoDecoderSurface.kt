@@ -25,6 +25,7 @@ import uniffi.reach_android.logInfo
 import uniffi.reach_android.pollNextVideoFrame
 import uniffi.reach_android.reportDecodeStats
 import uniffi.reach_android.requestKeyframe
+import uniffi.reach_android.setVideoSurfaceActive
 
 @Composable
 fun VideoDecoderSurface(
@@ -85,6 +86,8 @@ private class TextureDecoderController(
             outputSurface = surface
             decoder = LowLatencyVideoDecoder(surface).also { it.start() }
         }
+        setVideoSurfaceActive(true)
+        requestKeyframe()
     }
 
     override fun onSurfaceTextureSizeChanged(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
@@ -110,6 +113,7 @@ private class TextureDecoderController(
         // Always stop the MediaCodec worker thread before releasing the backing Surface.
         d?.stop()
         s?.release()
+        setVideoSurfaceActive(false)
     }
 }
 

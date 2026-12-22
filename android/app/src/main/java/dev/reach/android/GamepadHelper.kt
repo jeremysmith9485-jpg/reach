@@ -113,6 +113,9 @@ class AndroidGamepadManager(
     private var autoHideVirtualOnPhysical: Boolean = true
     private var virtualPadHapticsEnabled: Boolean = true
     private var lastVirtualOutput: VirtualGamepadOutput? = null
+    private var gyroStickRxDelta: Int = 0
+    private var gyroStickRyDelta: Int = 0
+    private var configuredStickDeadzone: Float = 0.08f
     private var started = false
 
     val isVirtualPadActive: Boolean
@@ -120,6 +123,41 @@ class AndroidGamepadManager(
 
     val physicalGamepadCount: Int
         get() = slots.count { it != null }
+
+    fun setConfiguredStickDeadzone(deadzone: Float) {
+        configuredStickDeadzone = deadzone.coerceIn(0.02f, 0.30f)
+    }
+
+    fun currentPrimaryLeftTrigger(): Int {
+        val vOut = lastVirtualOutput
+        if (virtualPadSlot != null && vOut != null) {
+            return vOut.leftTrigger
+        }
+        return slots[0]?.lt ?: 0
+    }
+
+    fun updateGyroStickDelta(rxDelta: Int, ryDelta: Int) {
+        if (gyroStickRxDelta == rxDelta && gyroStickRyDelta == ryDelta) return
+        gyroStickRxDelta = rxDelta
+        gyroStickRyDelta = ryDelta
+        val vSlot = virtualPadSlot
+        val vOut = lastVirtualOutput
+        if (vSlot != null && vOut != null) {
+            sendGamepadState(
+                padId = vSlot.toUInt(),
+                buttons = vOut.buttons.toUInt(),
+                leftTrigger = vOut.leftTrigger.toUInt(),
+                rightTrigger = vOut.rightTrigger.toUInt(),
+                thumbLx = vOut.thumbLx,
+                thumbLy = vOut.thumbLy,
+                thumbRx = GyroAimMath.combineStickWithGyro(vOut.thumbRx, gyroStickRxDelta),
+                thumbRy = GyroAimMath.combineStickWithGyro(vOut.thumbRy, gyroStickRyDelta),
+            )
+            return
+        }
+        val p0 = slots[0] ?: return
+        emitState(p0)
+    }
 
     fun configureVirtualPad(
         enabled: Boolean,
@@ -143,8 +181,8 @@ class AndroidGamepadManager(
             rightTrigger = output.rightTrigger.toUInt(),
             thumbLx = output.thumbLx,
             thumbLy = output.thumbLy,
-            thumbRx = output.thumbRx,
-            thumbRy = output.thumbRy,
+            thumbRx = GyroAimMath.combineStickWithGyro(output.thumbRx, gyroStickRxDelta),
+            thumbRy = GyroAimMath.combineStickWithGyro(output.thumbRy, gyroStickRyDelta),
         )
     }
 
@@ -530,6 +568,8 @@ class AndroidGamepadManager(
     }
 
     private fun emitState(st: PadState) {
+        val rxOut = if (st.padId == 0) GyroAimMath.combineStickWithGyro(st.rx, gyroStickRxDelta) else st.rx
+        val ryOut = if (st.padId == 0) GyroAimMath.combineStickWithGyro(st.ry, gyroStickRyDelta) else st.ry
         sendGamepadState(
             padId = st.padId.toUInt(),
             buttons = st.buttons.toUInt(),
@@ -537,8 +577,8 @@ class AndroidGamepadManager(
             rightTrigger = st.rt.toUInt(),
             thumbLx = st.lx,
             thumbLy = st.ly,
-            thumbRx = st.rx,
-            thumbRy = st.ry,
+            thumbRx = rxOut,
+            thumbRy = ryOut,
         )
     }
 
@@ -560,7 +600,8 @@ class AndroidGamepadManager(
     private fun centeredAxis(event: MotionEvent, dev: InputDevice, axis: Int): Float {
         val range = dev.getMotionRange(axis, event.source) ?: return 0f
         val v = event.getAxisValue(axis)
-        return if (abs(v) > range.flat) v.coerceIn(-1f, 1f) else 0f
+        val dead = max(range.flat, configuredStickDeadzone)
+        return if (abs(v) > dead) v.coerceIn(-1f, 1f) else 0f
     }
 
     private fun floatToStick(v: Float, invert: Boolean): Int {

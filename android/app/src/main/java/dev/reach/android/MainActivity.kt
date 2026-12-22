@@ -1,11 +1,15 @@
 package dev.reach.android
 
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.res.Configuration
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
+import androidx.core.content.ContextCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -139,11 +143,41 @@ import uniffi.reach_android.wakeSavedHost
 class MainActivity : ComponentActivity() {
     private val sharedUrisState = mutableStateOf<List<Uri>>(emptyList())
     private val sharedTextState = mutableStateOf<String?>(null)
+    private val isInPipModeState = mutableStateOf(false)
+    private val pipMuteToggleSeqState = mutableIntStateOf(0)
+    private val pipDisconnectSeqState = mutableIntStateOf(0)
+    private var pipAutoEnterAllowed = false
+    private var pipChildActivitySuppressed = false
+    private var pipParamsSpec = PipParamsSpec()
+
+    private data class PipParamsSpec(
+        val streaming: Boolean = false,
+        val streamW: Int = 16,
+        val streamH: Int = 9,
+        val fallbackW: Int = 16,
+        val fallbackH: Int = 9,
+        val pipEnabled: Boolean = true,
+        val audioMuted: Boolean = false,
+    )
+
+    private val pipActionReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                ACTION_PIP_TOGGLE_MUTE -> pipMuteToggleSeqState.intValue += 1
+                ACTION_PIP_DISCONNECT -> pipDisconnectSeqState.intValue += 1
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         handleIncomingShareIntent(intent)
+        val filter = IntentFilter().apply {
+            addAction(ACTION_PIP_TOGGLE_MUTE)
+            addAction(ACTION_PIP_DISCONNECT)
+        }
+        ContextCompat.registerReceiver(this, pipActionReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
         setContent {
             var themeMode by remember { mutableStateOf(ReachThemePrefs.loadThemeMode(this)) }
             ReachTheme(mode = themeMode) {
@@ -163,10 +197,88 @@ class MainActivity : ComponentActivity() {
                             sharedUrisState.value = emptyList()
                             sharedTextState.value = null
                         },
+                        isInPipMode = isInPipModeState.value,
+                        pipMuteToggleSeq = pipMuteToggleSeqState.intValue,
+                        pipDisconnectSeq = pipDisconnectSeqState.intValue,
+                        onUpdatePipState = { streaming, streamW, streamH, fallbackW, fallbackH, pipEnabled, audioMuted ->
+                            pipParamsSpec = PipParamsSpec(
+                                streaming = streaming,
+                                streamW = streamW,
+                                streamH = streamH,
+                                fallbackW = fallbackW,
+                                fallbackH = fallbackH,
+                                pipEnabled = pipEnabled,
+                                audioMuted = audioMuted,
+                            )
+                            refreshPipParams()
+                        },
+                        onRequestEnterPip = { enterPipNow() },
+                        onSuppressAutoPip = { suppressed ->
+                            pipChildActivitySuppressed = suppressed
+                            refreshPipParams()
+                        },
                     )
                 }
             }
         }
+    }
+
+    override fun onDestroy() {
+        runCatching { unregisterReceiver(pipActionReceiver) }
+        super.onDestroy()
+    }
+
+    private fun refreshPipParams() {
+        val spec = pipParamsSpec
+        pipAutoEnterAllowed = shouldAutoEnterPip(
+            hasActiveStreamingSession = spec.streaming,
+            pipPrefEnabled = spec.pipEnabled,
+            isLaunchingChildActivity = pipChildActivitySuppressed,
+        )
+        runCatching {
+            val params = buildSessionPipParams(
+                context = this,
+                streamW = spec.streamW,
+                streamH = spec.streamH,
+                fallbackW = spec.fallbackW,
+                fallbackH = spec.fallbackH,
+                autoEnter = pipAutoEnterAllowed,
+                audioMuted = spec.audioMuted,
+            )
+            setPictureInPictureParams(params)
+        }
+    }
+
+    private fun enterPipNow(): Boolean {
+        val spec = pipParamsSpec
+        if (!spec.streaming) return false
+        return runCatching {
+            val params = buildSessionPipParams(
+                context = this,
+                streamW = spec.streamW,
+                streamH = spec.streamH,
+                fallbackW = spec.fallbackW,
+                fallbackH = spec.fallbackH,
+                autoEnter = false,
+                audioMuted = spec.audioMuted,
+            )
+            enterPictureInPictureMode(params)
+        }.getOrDefault(false)
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S && pipAutoEnterAllowed && !isInPictureInPictureMode) {
+            enterPipNow()
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration,
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        isInPipModeState.value = isInPictureInPictureMode
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -233,6 +345,20 @@ fun ReachAndroidApp(
     pendingSharedUris: List<Uri> = emptyList(),
     pendingSharedText: String? = null,
     onClearShared: () -> Unit = {},
+    isInPipMode: Boolean = false,
+    pipMuteToggleSeq: Int = 0,
+    pipDisconnectSeq: Int = 0,
+    onUpdatePipState: (
+        streaming: Boolean,
+        streamW: Int,
+        streamH: Int,
+        fallbackW: Int,
+        fallbackH: Int,
+        pipEnabled: Boolean,
+        audioMuted: Boolean,
+    ) -> Unit = { _, _, _, _, _, _, _ -> },
+    onRequestEnterPip: () -> Boolean = { false },
+    onSuppressAutoPip: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -479,8 +605,15 @@ fun ReachAndroidApp(
             pendingSharedUris = pendingSharedUris,
             pendingSharedText = pendingSharedText,
             onSharedConsumed = onClearShared,
+            isInPipMode = isInPipMode,
+            pipMuteToggleSeq = pipMuteToggleSeq,
+            pipDisconnectSeq = pipDisconnectSeq,
+            onUpdatePipState = onUpdatePipState,
+            onRequestEnterPip = onRequestEnterPip,
+            onSuppressAutoPip = onSuppressAutoPip,
             onPairRequested = { code ->
                 activeSession = null
+                onUpdatePipState(false, 16, 9, 16, 9, false, false)
                 pairDialogCode = code
             },
             onExportFeedback = { msg ->
@@ -489,6 +622,7 @@ fun ReachAndroidApp(
             },
             onDisconnect = {
                 activeSession = null
+                onUpdatePipState(false, 16, 9, 16, 9, false, false)
                 refreshStateFromRust()
                 statusBanner = "Disconnected from ${target.hostName}"
             },
@@ -1384,6 +1518,12 @@ private fun SettingsTab(
     var virtualGamepadHaptics by remember {
         mutableStateOf(ReachThemePrefs.loadVirtualGamepadHaptics(context))
     }
+    var pipEnabled by remember {
+        mutableStateOf(ReachThemePrefs.loadPipEnabled(context))
+    }
+    var stylusPalmRejection by remember {
+        mutableStateOf(ReachThemePrefs.loadStylusPalmRejection(context))
+    }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1617,6 +1757,24 @@ private fun SettingsTab(
                 onCheckedChange = { next ->
                     virtualGamepadHaptics = next
                     ReachThemePrefs.saveVirtualGamepadHaptics(context, next)
+                },
+            )
+            ReachToggleRow(
+                title = "Picture-in-Picture on Home",
+                subtitle = "Keep streaming & audio running in a floating window when switching apps",
+                checked = pipEnabled,
+                onCheckedChange = { next ->
+                    pipEnabled = next
+                    ReachThemePrefs.savePipEnabled(context, next)
+                },
+            )
+            ReachToggleRow(
+                title = "Stylus / S-Pen Palm Rejection",
+                subtitle = "Ignore accidental finger touches while a stylus hovers or writes",
+                checked = stylusPalmRejection,
+                onCheckedChange = { next ->
+                    stylusPalmRejection = next
+                    ReachThemePrefs.saveStylusPalmRejection(context, next)
                 },
             )
         }

@@ -385,6 +385,130 @@ fun computeVirtualGamepadLayout(
     )
 }
 
+private fun shiftCircle(c: CircleHit, dx: Float, dy: Float, w: Float, h: Float): CircleHit {
+    val nx = (c.cx + dx).coerceIn(c.radius, max(c.radius, w - c.radius))
+    val ny = (c.cy + dy).coerceIn(c.radius, max(c.radius, h - c.radius))
+    return c.copy(cx = nx, cy = ny)
+}
+
+private fun shiftStick(s: StickHit, dx: Float, dy: Float, w: Float, h: Float): StickHit {
+    val nx = (s.cx + dx).coerceIn(s.outerRadius, max(s.outerRadius, w - s.outerRadius))
+    val ny = (s.cy + dy).coerceIn(s.outerRadius, max(s.outerRadius, h - s.outerRadius))
+    return s.copy(cx = nx, cy = ny)
+}
+
+private fun shiftPill(p: PillHit, dx: Float, dy: Float, w: Float, h: Float): PillHit {
+    val pw = p.width
+    val ph = p.height
+    val nl = (p.left + dx).coerceIn(0f, max(0f, w - pw))
+    val nt = (p.top + dy).coerceIn(0f, max(0f, h - ph))
+    return p.copy(left = nl, top = nt, right = nl + pw, bottom = nt + ph)
+}
+
+/**
+ * Applies a [TouchControllerProfile]'s cluster swaps and per-control normalized offsets on top
+ * of a responsive base layout while keeping every hitbox strictly inside viewport bounds.
+ */
+fun applyProfileToLayout(
+    base: VirtualGamepadLayout,
+    profile: TouchControllerProfile,
+): VirtualGamepadLayout {
+    val w = base.width
+    val h = base.height
+    var leftStick = base.leftStick
+    var dpad = base.dpad
+    if (profile.swapLeftStickAndDpad) {
+        leftStick = shiftStick(base.leftStick, base.dpad.cx - base.leftStick.cx, base.dpad.cy - base.leftStick.cy, w, h)
+        dpad = shiftCircle(base.dpad, base.leftStick.cx - base.dpad.cx, base.leftStick.cy - base.dpad.cy, w, h)
+    }
+
+    var rightStick = base.rightStick
+    var btnA = base.btnA
+    var btnB = base.btnB
+    var btnX = base.btnX
+    var btnY = base.btnY
+    val faceCenterX = (base.btnA.cx + base.btnB.cx + base.btnX.cx + base.btnY.cx) * 0.25f
+    val faceCenterY = (base.btnA.cy + base.btnB.cy + base.btnX.cy + base.btnY.cy) * 0.25f
+    if (profile.swapRightStickAndFaceButtons) {
+        val toFaceDx = faceCenterX - base.rightStick.cx
+        val toFaceDy = faceCenterY - base.rightStick.cy
+        rightStick = shiftStick(base.rightStick, toFaceDx, toFaceDy, w, h)
+        val toStickDx = base.rightStick.cx - faceCenterX
+        val toStickDy = base.rightStick.cy - faceCenterY
+        btnA = shiftCircle(base.btnA, toStickDx, toStickDy, w, h)
+        btnB = shiftCircle(base.btnB, toStickDx, toStickDy, w, h)
+        btnX = shiftCircle(base.btnX, toStickDx, toStickDy, w, h)
+        btnY = shiftCircle(base.btnY, toStickDx, toStickDy, w, h)
+    }
+
+    fun offPx(id: VirtualControlId): Pair<Float, Float> {
+        val off = profile.controlOffsets[id]?.clamped() ?: return 0f to 0f
+        return (off.dxNorm * w) to (off.dyNorm * h)
+    }
+
+    val (lsDx, lsDy) = offPx(VirtualControlId.LEFT_STICK)
+    leftStick = shiftStick(leftStick, lsDx, lsDy, w, h)
+
+    val (rsDx, rsDy) = offPx(VirtualControlId.RIGHT_STICK)
+    rightStick = shiftStick(rightStick, rsDx, rsDy, w, h)
+
+    val (dpDx, dpDy) = offPx(VirtualControlId.DPAD)
+    dpad = shiftCircle(dpad, dpDx, dpDy, w, h)
+
+    // Move the ABXY diamond as a single cohesive cluster when any face button offset is set.
+    val faceOff = profile.controlOffsets[VirtualControlId.BTN_A]
+        ?: profile.controlOffsets[VirtualControlId.BTN_B]
+        ?: profile.controlOffsets[VirtualControlId.BTN_X]
+        ?: profile.controlOffsets[VirtualControlId.BTN_Y]
+    if (faceOff != null && !faceOff.isZero) {
+        val fDx = faceOff.clamped().dxNorm * w
+        val fDy = faceOff.clamped().dyNorm * h
+        btnA = shiftCircle(btnA, fDx, fDy, w, h)
+        btnB = shiftCircle(btnB, fDx, fDy, w, h)
+        btnX = shiftCircle(btnX, fDx, fDy, w, h)
+        btnY = shiftCircle(btnY, fDx, fDy, w, h)
+    }
+
+    val (l3Dx, l3Dy) = offPx(VirtualControlId.BTN_L3)
+    val btnL3 = shiftCircle(base.btnL3, l3Dx, l3Dy, w, h)
+    val (r3Dx, r3Dy) = offPx(VirtualControlId.BTN_R3)
+    val btnR3 = shiftCircle(base.btnR3, r3Dx, r3Dy, w, h)
+
+    val (ltDx, ltDy) = offPx(VirtualControlId.BTN_LT)
+    val btnLt = shiftPill(base.btnLt, ltDx, ltDy, w, h)
+    val (lbDx, lbDy) = offPx(VirtualControlId.BTN_LB)
+    val btnLb = shiftPill(base.btnLb, lbDx, lbDy, w, h)
+    val (rtDx, rtDy) = offPx(VirtualControlId.BTN_RT)
+    val btnRt = shiftPill(base.btnRt, rtDx, rtDy, w, h)
+    val (rbDx, rbDy) = offPx(VirtualControlId.BTN_RB)
+    val btnRb = shiftPill(base.btnRb, rbDx, rbDy, w, h)
+    val (bkDx, bkDy) = offPx(VirtualControlId.BTN_BACK)
+    val btnBack = shiftPill(base.btnBack, bkDx, bkDy, w, h)
+    val (gdDx, gdDy) = offPx(VirtualControlId.BTN_GUIDE)
+    val btnGuide = shiftPill(base.btnGuide, gdDx, gdDy, w, h)
+    val (stDx, stDy) = offPx(VirtualControlId.BTN_START)
+    val btnStart = shiftPill(base.btnStart, stDx, stDy, w, h)
+
+    return base.copy(
+        leftStick = leftStick,
+        rightStick = rightStick,
+        dpad = dpad,
+        btnA = btnA,
+        btnB = btnB,
+        btnX = btnX,
+        btnY = btnY,
+        btnL3 = btnL3,
+        btnR3 = btnR3,
+        btnLt = btnLt,
+        btnLb = btnLb,
+        btnRt = btnRt,
+        btnRb = btnRb,
+        btnBack = btnBack,
+        btnGuide = btnGuide,
+        btnStart = btnStart,
+    )
+}
+
 /**
  * Pure-Kotlin multi-touch state machine backing [VirtualGamepadOverlayView].
  *
@@ -405,6 +529,34 @@ class VirtualGamepadEngine {
     )
 
     var layout: VirtualGamepadLayout? = null
+        private set
+
+    var stickDeadzone: Float = STICK_DEADZONE
+        set(value) {
+            field = value.coerceIn(0.02f, 0.30f)
+        }
+
+    var triggerLockLt: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                if (!value) isLtLatched = false
+                layout?.let { recomputeOutput(it) }
+            }
+        }
+
+    var triggerLockRt: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                if (!value) isRtLatched = false
+                layout?.let { recomputeOutput(it) }
+            }
+        }
+
+    var isLtLatched: Boolean = false
+        private set
+    var isRtLatched: Boolean = false
         private set
 
     private val activeTouches = LinkedHashMap<Int, ActiveTouch>()
@@ -442,6 +594,11 @@ class VirtualGamepadEngine {
         val prevButtons = output.buttons
         val prevLt = output.leftTrigger
         val prevRt = output.rightTrigger
+        if (hit == VirtualControlId.BTN_LT && triggerLockLt) {
+            isLtLatched = !isLtLatched
+        } else if (hit == VirtualControlId.BTN_RT && triggerLockRt) {
+            isRtLatched = !isRtLatched
+        }
         activeTouches[pointerId] = ActiveTouch(hit, x, y)
         recomputeOutput(l)
         lastEventTriggeredPress = hasNewDigitalPress(prevButtons, prevLt, prevRt, output)
@@ -488,6 +645,8 @@ class VirtualGamepadEngine {
     fun resetAll(): VirtualGamepadOutput {
         lastEventTriggeredPress = false
         activeTouches.clear()
+        isLtLatched = false
+        isRtLatched = false
         leftStickNormX = 0f
         leftStickNormY = 0f
         rightStickNormX = 0f
@@ -499,8 +658,8 @@ class VirtualGamepadEngine {
 
     private fun recomputeOutput(l: VirtualGamepadLayout) {
         var buttons = 0
-        var lt = 0
-        var rt = 0
+        var lt = if (triggerLockLt && isLtLatched) 255 else 0
+        var rt = if (triggerLockRt && isRtLatched) 255 else 0
         var lsX = 0f
         var lsY = 0f
         var rsX = 0f
@@ -528,8 +687,8 @@ class VirtualGamepadEngine {
                 VirtualControlId.BTN_Y -> buttons = buttons or XINPUT_Y
                 VirtualControlId.BTN_LB -> buttons = buttons or XINPUT_LEFT_SHOULDER
                 VirtualControlId.BTN_RB -> buttons = buttons or XINPUT_RIGHT_SHOULDER
-                VirtualControlId.BTN_LT -> lt = 255
-                VirtualControlId.BTN_RT -> rt = 255
+                VirtualControlId.BTN_LT -> if (!triggerLockLt) lt = 255
+                VirtualControlId.BTN_RT -> if (!triggerLockRt) rt = 255
                 VirtualControlId.BTN_L3 -> buttons = buttons or XINPUT_LEFT_THUMB
                 VirtualControlId.BTN_R3 -> buttons = buttons or XINPUT_RIGHT_THUMB
                 VirtualControlId.BTN_BACK -> buttons = buttons or XINPUT_BACK
@@ -563,8 +722,9 @@ class VirtualGamepadEngine {
         val dist = hypot(dx, dy)
         if (dist <= 0.001f) return 0f to 0f
         val rawMag = (dist / maxDist).coerceIn(0f, 1f)
-        if (rawMag < STICK_DEADZONE) return 0f to 0f
-        val rescaled = ((rawMag - STICK_DEADZONE) / (1f - STICK_DEADZONE)).coerceIn(0f, 1f)
+        val dz = stickDeadzone.coerceIn(0.02f, 0.30f)
+        if (rawMag < dz) return 0f to 0f
+        val rescaled = ((rawMag - dz) / (1f - dz)).coerceIn(0f, 1f)
         val nx = (dx / dist) * rescaled
         val ny = (dy / dist) * rescaled
         return nx to ny
@@ -589,6 +749,11 @@ class VirtualGamepadEngine {
             deg < -112.5 && deg >= -157.5 -> XINPUT_DPAD_LEFT or XINPUT_DPAD_UP
             else -> XINPUT_DPAD_LEFT
         }
+    }
+
+    fun hitTestControl(x: Float, y: Float): VirtualControlId? {
+        val l = layout ?: return null
+        return hitTest(l, x, y)
     }
 
     private fun hitTest(l: VirtualGamepadLayout, x: Float, y: Float): VirtualControlId? {

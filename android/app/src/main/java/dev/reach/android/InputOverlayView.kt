@@ -108,6 +108,9 @@ class ReachInputOverlayView(context: Context) : View(context) {
     var onConsumeLatchedModifiers: () -> Unit = {}
     var onPointerCaptureChangedCallback: (Boolean) -> Unit = {}
     var gamepadManager: AndroidGamepadManager? = null
+    var stylusPalmRejection: Boolean = true
+    private val stylusController = StylusInputController()
+    private var activeStylusPointerId: Int = MotionEvent.INVALID_POINTER_ID
 
     private enum class TwoFingerMode {
         UNDECIDED,
@@ -315,11 +318,26 @@ class ReachInputOverlayView(context: Context) : View(context) {
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         if (width <= 0 || height <= 0 || streamWidth <= 0 || streamHeight <= 0) return
-        if (touchMode != TouchInputMode.TRACKPAD) return
-        if (cursorMode == TrackpadCursorMode.HOST_VIDEO && !sessionUsesCursorForwarding) return
-        if (isRelativeTarget() || hasPointerCapture() || !hostCursorVisible) return
+        val stylusHover = stylusController.isHovering
+        if (!stylusHover) {
+            if (touchMode != TouchInputMode.TRACKPAD) return
+            if (cursorMode == TrackpadCursorMode.HOST_VIDEO && !sessionUsesCursorForwarding) return
+            if (isRelativeTarget() || hasPointerCapture() || !hostCursorVisible) return
+        }
 
-        val (sx, sy) = if (isCenteredPanActive()) {
+        val (sx, sy) = if (stylusHover) {
+            ViewportGeometry.normalizedToViewCoords(
+                nx = stylusController.lastCursorX,
+                ny = stylusController.lastCursorY,
+                viewW = width.toFloat(),
+                viewH = height.toFloat(),
+                streamW = streamWidth,
+                streamH = streamHeight,
+                transform = transformController?.transform ?: ViewportTransform(),
+                allowOverscroll = transformController?.allowOverscroll ?: false,
+                topLockFraction = transformController?.topLockFraction,
+            )
+        } else if (isCenteredPanActive()) {
             (width * 0.5f) to (height * 0.5f)
         } else {
             ViewportGeometry.normalizedToViewCoords(
@@ -335,7 +353,11 @@ class ReachInputOverlayView(context: Context) : View(context) {
             )
         }
 
-        if (trackpadDragLocked) {
+        if (stylusHover) {
+            cursorRingPaint.color = Color.argb(215, 56, 189, 248)
+            cursorRingPaint.strokeWidth = 2.0f * density
+            canvas.drawCircle(sx, sy, 10f * density, cursorRingPaint)
+        } else if (trackpadDragLocked) {
             cursorRingPaint.color = Color.argb(215, 52, 211, 153)
             cursorRingPaint.strokeWidth = 2.2f * density
             canvas.drawCircle(sx, sy, 13f * density, cursorRingPaint)
@@ -622,9 +644,137 @@ class ReachInputOverlayView(context: Context) : View(context) {
         return true
     }
 
+    private fun cancelActiveFingerGesture() {
+        cancelDirectLongPress()
+        if (trackpadDragLocked || directDragging) {
+            trackpadDragLocked = false
+            directDragging = false
+            sendMouseButton(0u, false)
+        }
+        activePointerId = MotionEvent.INVALID_POINTER_ID
+        maxPointerCount = 0
+        twoFingerMode = TwoFingerMode.UNDECIDED
+        threeFingerPanning = false
+    }
+
+    private fun dispatchStylusActions(actions: List<StylusAction>) {
+        for (a in actions) {
+            when (a) {
+                is StylusAction.CancelFingerGesture -> cancelActiveFingerGesture()
+                is StylusAction.MoveAbs -> {
+                    cursorX = a.nx
+                    cursorY = a.ny
+                    sendMouseAbs(a.nx, a.ny)
+                }
+                is StylusAction.MouseButton -> sendMouseButton(a.button, a.down)
+                is StylusAction.HapticFeedback -> performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            }
+        }
+        invalidate()
+    }
+
+    private fun findStylusPointerIndex(event: MotionEvent): Int {
+        for (i in 0 until event.pointerCount) {
+            if (activeStylusPointerId != MotionEvent.INVALID_POINTER_ID &&
+                event.getPointerId(i) == activeStylusPointerId
+            ) {
+                return i
+            }
+            if (StylusInputController.isStylusToolType(event.getToolType(i))) {
+                return i
+            }
+        }
+        return -1
+    }
+
+    override fun onHoverEvent(event: MotionEvent): Boolean {
+        val stylusIdx = findStylusPointerIndex(event)
+        val isStylus = stylusIdx >= 0 || event.isFromSource(InputDevice.SOURCE_STYLUS)
+        if (isStylus) {
+            val idx = if (stylusIdx >= 0) stylusIdx else 0
+            val (nx, ny) = viewCoordsToNormalized(event.getX(idx), event.getY(idx))
+            val nowMs = SystemClock.uptimeMillis()
+            val actions = when (event.actionMasked) {
+                MotionEvent.ACTION_HOVER_ENTER -> stylusController.onHoverEnter(nx, ny, nowMs)
+                MotionEvent.ACTION_HOVER_MOVE -> stylusController.onHoverMove(nx, ny, event.buttonState, nowMs)
+                MotionEvent.ACTION_HOVER_EXIT -> stylusController.onHoverExit(nowMs)
+                else -> emptyList()
+            }
+            dispatchStylusActions(actions)
+            return true
+        }
+        if (isPointerMouse(event)) {
+            mouseDeviceSeen = true
+            syncPointerCapture()
+            if (hasPointerCapture()) {
+                return true
+            }
+            if (event.actionMasked == MotionEvent.ACTION_HOVER_MOVE ||
+                event.actionMasked == MotionEvent.ACTION_HOVER_ENTER
+            ) {
+                val (nx, ny) = viewCoordsToNormalized(event.x, event.y)
+                cursorX = nx
+                cursorY = ny
+                sendMouseAbs(nx, ny)
+                return true
+            }
+        }
+        return super.onHoverEvent(event)
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (!hasFocus()) {
             requestFocus()
+        }
+        val stylusIdx = findStylusPointerIndex(event)
+        if (stylusIdx >= 0) {
+            val nowMs = SystemClock.uptimeMillis()
+            val actionIdx = event.actionIndex
+            val actionPointerId = event.getPointerId(actionIdx)
+            val actionTool = event.getToolType(actionIdx)
+            val (nx, ny) = viewCoordsToNormalized(event.getX(stylusIdx), event.getY(stylusIdx))
+            val actions = when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    activeStylusPointerId = event.getPointerId(stylusIdx)
+                    stylusController.onTouchDown(nx, ny, event.getToolType(stylusIdx), event.buttonState, nowMs)
+                }
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    if (StylusInputController.isStylusToolType(actionTool)) {
+                        activeStylusPointerId = actionPointerId
+                        val (snx, sny) = viewCoordsToNormalized(event.getX(actionIdx), event.getY(actionIdx))
+                        stylusController.onTouchDown(snx, sny, actionTool, event.buttonState, nowMs)
+                    } else {
+                        stylusController.onTouchMove(nx, ny, nowMs)
+                    }
+                }
+                MotionEvent.ACTION_MOVE -> stylusController.onTouchMove(nx, ny, nowMs)
+                MotionEvent.ACTION_POINTER_UP -> {
+                    if (actionPointerId == activeStylusPointerId) {
+                        activeStylusPointerId = MotionEvent.INVALID_POINTER_ID
+                        stylusController.onTouchUp(nowMs)
+                    } else {
+                        emptyList()
+                    }
+                }
+                MotionEvent.ACTION_UP -> {
+                    activeStylusPointerId = MotionEvent.INVALID_POINTER_ID
+                    stylusController.onTouchUp(nowMs)
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    activeStylusPointerId = MotionEvent.INVALID_POINTER_ID
+                    stylusController.onTouchCancel(nowMs)
+                }
+                else -> emptyList()
+            }
+            dispatchStylusActions(actions)
+            return true
+        }
+        if (activeStylusPointerId != MotionEvent.INVALID_POINTER_ID &&
+            (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL)
+        ) {
+            activeStylusPointerId = MotionEvent.INVALID_POINTER_ID
+            dispatchStylusActions(stylusController.onTouchCancel(SystemClock.uptimeMillis()))
+            return true
         }
         if (isPointerMouse(event)) {
             mouseDeviceSeen = true
@@ -637,6 +787,9 @@ class ReachInputOverlayView(context: Context) : View(context) {
             cursorY = ny
             sendMouseAbs(nx, ny)
             uncapturedButtonMask = syncButtonMask(uncapturedButtonMask, event.buttonState)
+            return true
+        }
+        if (stylusController.shouldRejectFingerTouch(stylusPalmRejection, SystemClock.uptimeMillis())) {
             return true
         }
 

@@ -87,6 +87,10 @@ object ReachThemePrefs {
     private const val KEY_ORIENTATION_LOCK = "orientation_lock"
     private const val KEY_RESOLUTION_PRESET = "resolution_preset"
     private const val KEY_MACRO_HAPTICS = "macro_haptics"
+    private const val KEY_PIP_ENABLED = "pip_enabled"
+    private const val KEY_STYLUS_PALM_REJECTION = "stylus_palm_rejection"
+    private const val KEY_ACTIVE_CONTROLLER_PROFILE = "active_controller_profile_id"
+    private const val KEY_CONTROLLER_PROFILES = "controller_profiles_v1"
 
     fun loadThemeMode(context: Context): ReachThemeMode {
         val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -228,6 +232,54 @@ object ReachThemePrefs {
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_MACRO_HAPTICS, enabled)
+            .apply()
+    }
+
+    fun loadPipEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_PIP_ENABLED, true)
+
+    fun savePipEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_PIP_ENABLED, enabled)
+            .apply()
+    }
+
+    fun loadStylusPalmRejection(context: Context): Boolean =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_STYLUS_PALM_REJECTION, true)
+
+    fun saveStylusPalmRejection(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_STYLUS_PALM_REJECTION, enabled)
+            .apply()
+    }
+
+    fun loadActiveControllerProfileId(context: Context): String =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_ACTIVE_CONTROLLER_PROFILE, "default")
+            .orEmpty()
+            .ifBlank { "default" }
+
+    fun saveActiveControllerProfileId(context: Context, id: String) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_ACTIVE_CONTROLLER_PROFILE, id)
+            .apply()
+    }
+
+    fun loadControllerProfiles(context: Context): List<TouchControllerProfile> {
+        val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_CONTROLLER_PROFILES, null)
+        return TouchControllerProfileCodec.decodeProfiles(raw)
+    }
+
+    fun saveControllerProfiles(context: Context, profiles: List<TouchControllerProfile>) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_CONTROLLER_PROFILES, TouchControllerProfileCodec.encodeProfiles(profiles))
             .apply()
     }
 }
