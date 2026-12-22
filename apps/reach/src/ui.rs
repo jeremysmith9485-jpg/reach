@@ -59,6 +59,7 @@ pub struct ReachApp {
     ui_scale: f32,
     default_show_hud: bool,
     show_viewer_corner_pill: bool,
+    crisp_text_sharpening: bool,
     minimize_to_tray: bool,
     start_on_login: bool,
     auto_host_on_launch: bool,
@@ -104,6 +105,7 @@ impl ReachApp {
             ui_scale,
             default_show_hud,
             show_viewer_corner_pill,
+            crisp_text_sharpening,
             minimize_to_tray,
             auto_host_on_launch,
             initial_status,
@@ -125,6 +127,7 @@ impl ReachApp {
                 g.ui_prefs.ui_scale,
                 g.ui_prefs.default_show_hud,
                 g.ui_prefs.show_viewer_corner_pill,
+                g.ui_prefs.crisp_text_sharpening,
                 g.ui_prefs.minimize_to_tray,
                 g.ui_prefs.auto_host_on_launch,
                 st,
@@ -166,6 +169,7 @@ impl ReachApp {
             ui_scale,
             default_show_hud,
             show_viewer_corner_pill,
+            crisp_text_sharpening,
             minimize_to_tray,
             start_on_login: actual_autostart,
             auto_host_on_launch,
@@ -410,6 +414,7 @@ impl ReachApp {
             g.ui_prefs.ui_scale = self.ui_scale;
             g.ui_prefs.default_show_hud = self.default_show_hud;
             g.ui_prefs.show_viewer_corner_pill = self.show_viewer_corner_pill;
+            g.ui_prefs.crisp_text_sharpening = self.crisp_text_sharpening;
             g.ui_prefs.minimize_to_tray = self.minimize_to_tray;
             g.ui_prefs.start_on_login = self.start_on_login;
             g.ui_prefs.auto_host_on_launch = self.auto_host_on_launch;
@@ -3599,6 +3604,15 @@ impl ReachApp {
                     .checkbox(
                         &mut self.show_viewer_corner_pill,
                         "Show subtle corner menu pill in stream window (OFF by default — press Ctrl+Alt+H anytime)",
+                    )
+                    .changed()
+                {
+                    self.save_ui_prefs();
+                }
+                if ui
+                    .checkbox(
+                        &mut self.crisp_text_sharpening,
+                        "Crisp Text sharpening (subtle GPU CAS filter — toggle anytime in Ctrl+Alt+H)",
                     )
                     .changed()
                 {

@@ -50,6 +50,28 @@ pub struct CapturedFrame {
     pub dxgi_format: DXGI_FORMAT,
     pub is_hdr_surface: bool,
     pub pointer_visible: Option<bool>,
+    pub capture_us: u32,
+}
+
+fn wgc_capture_latency_us(sys_rel_100ns: Option<i64>, fallback_elapsed: Duration) -> u32 {
+    if let Some(sys_rel) = sys_rel_100ns {
+        if sys_rel > 0 {
+            let (mut qpc, mut qpf) = (0i64, 0i64);
+            let ok = unsafe {
+                windows::Win32::System::Performance::QueryPerformanceCounter(&mut qpc).is_ok()
+                    && windows::Win32::System::Performance::QueryPerformanceFrequency(&mut qpf)
+                        .is_ok()
+                    && qpf > 0
+            };
+            if ok {
+                let now_100ns = (qpc as i128 * 10_000_000 / qpf as i128) as i64;
+                if now_100ns >= sys_rel && (now_100ns - sys_rel) < 2_500_000 {
+                    return ((now_100ns - sys_rel) / 10).max(1) as u32;
+                }
+            }
+        }
+    }
+    fallback_elapsed.as_micros().clamp(1, 250_000) as u32
 }
 
 #[allow(dead_code)]
@@ -594,6 +616,8 @@ impl WgcCapturer {
         loop {
             match self.pool.TryGetNextFrame() {
                 Ok(frame) => {
+                    let t_copy = Instant::now();
+                    let sys_rel = frame.SystemRelativeTime().ok().map(|ts| ts.duration);
                     let content_size = frame.ContentSize()?;
                     let surface = frame.Surface()?;
                     let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
@@ -622,6 +646,7 @@ impl WgcCapturer {
                     } else {
                         false
                     };
+                    let capture_us = wgc_capture_latency_us(sys_rel, t_copy.elapsed());
 
                     // Always close and release the acquired frame before calling pool.Recreate().
                     drop(src_tex);
@@ -654,6 +679,7 @@ impl WgcCapturer {
                             dxgi_format: src_desc.Format,
                             is_hdr_surface: is_hdr_dxgi_format(src_desc.Format),
                             pointer_visible: None,
+                            capture_us,
                         }));
                     }
                     return Ok(None);
@@ -855,6 +881,7 @@ impl DdaCapturer {
                 self.holding = false;
                 return Ok(None);
             }
+            let t0 = Instant::now();
             let tex: ID3D11Texture2D = resource.context("missing resource")?.cast()?;
             let mut src_desc = D3D11_TEXTURE2D_DESC::default();
             tex.GetDesc(&mut src_desc);
@@ -877,6 +904,7 @@ impl DdaCapturer {
                 dxgi_format: src_desc.Format,
                 is_hdr_surface: is_hdr_dxgi_format(src_desc.Format),
                 pointer_visible: Some(self.pointer_visible),
+                capture_us: t0.elapsed().as_micros().clamp(1, 250_000) as u32,
             }))
         }
     }
@@ -1030,6 +1058,7 @@ impl Capturer {
                 dxgi_format: w.dxgi_fmt,
                 is_hdr_surface: is_hdr_dxgi_format(w.dxgi_fmt),
                 pointer_visible: None,
+                capture_us: 50,
             }),
             Self::Dda(d) if d.has_captured_frame => {
                 let last_slot = (d.next_slot + d.pool.len() - 1) % d.pool.len();
@@ -1040,6 +1069,7 @@ impl Capturer {
                     dxgi_format: d.pool_fmt,
                     is_hdr_surface: is_hdr_dxgi_format(d.pool_fmt),
                     pointer_visible: Some(d.pointer_visible),
+                    capture_us: 50,
                 })
             }
             _ => None,

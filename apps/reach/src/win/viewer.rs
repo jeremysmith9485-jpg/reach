@@ -21,8 +21,9 @@ use reach_media::presenter_assets::{
     CORNER_PILL_WIDTH,
 };
 use reach_media::{create_decoder_with_d3d11_hdr, supported_client_codecs, DecodedFrame};
+use reach_net::abr::ClockSyncEstimator;
 use reach_net::fec::{QueuedVideoFrame, Reassembler, VideoFrameQueue};
-use reach_net::hosts::{PerHostSettings, PresentationMode, SavedHostStore};
+use reach_net::hosts::{CodecPref, PerHostSettings, PresentationMode, SavedHostStore};
 use reach_net::reconnect::{DisconnectKind, ReconnectBackoff};
 use reach_net::ticket::ConnectionTicket;
 use reach_proto::control::{
@@ -139,6 +140,12 @@ struct ViewerShared {
     fps: u64,
     decode_p50_ms: f64,
     decode_p99_ms: f64,
+    cap_ms: f64,
+    enc_ms: f64,
+    net_ms: f64,
+    present_ms: f64,
+    bitrate_mbps: f64,
+    target_bitrate_mbps: f64,
     rtt_ms: f64,
     fec_recovered: u64,
     frames_lost: u64,
@@ -167,6 +174,12 @@ impl Default for ViewerShared {
             fps: 0,
             decode_p50_ms: 0.0,
             decode_p99_ms: 0.0,
+            cap_ms: 0.0,
+            enc_ms: 0.0,
+            net_ms: 0.0,
+            present_ms: 0.0,
+            bitrate_mbps: 0.0,
+            target_bitrate_mbps: 0.0,
             rtt_ms: 0.0,
             fec_recovered: 0,
             frames_lost: 0,
@@ -437,6 +450,10 @@ struct WindowState {
     focused: bool,
     mute_speakers: bool,
     show_overlay: bool,
+    crisp_text: bool,
+    codec_pref: CodecPref,
+    codec_supported: [bool; 3],
+    present_ms_ema: f64,
     quick_menu_open: bool,
     quick_menu_layout: QuickMenuLayout,
     quick_menu_hovered: Option<QuickMenuAction>,
@@ -585,6 +602,9 @@ impl WindowState {
                     stream_fps: snap.fps as u32,
                     low_latency_mode: self.presenter.presentation_mode()
                         == PresentationMode::LowestLatency,
+                    crisp_text: self.crisp_text,
+                    codec_pref: codec_pref_to_u8(self.codec_pref),
+                    codec_supported: self.codec_supported,
                     live_resize: self.live_resize,
                     audio_muted: self.mute_speakers,
                     mic_supported: false,
@@ -676,6 +696,13 @@ impl WindowState {
                     fps: snap.fps as u32,
                     dec_p50_ms: snap.decode_p50_ms,
                     dec_p99_ms: snap.decode_p99_ms,
+                    cap_ms: snap.cap_ms,
+                    enc_ms: snap.enc_ms,
+                    net_ms: snap.net_ms,
+                    present_ms: snap.present_ms,
+                    bitrate_mbps: snap.bitrate_mbps,
+                    target_bitrate_mbps: snap.target_bitrate_mbps,
+                    crisp_text: self.crisp_text,
                     rtt_ms: snap.rtt_ms,
                     fec_recovered: snap.fec_recovered,
                     fec_lost: snap.frames_lost,
@@ -848,6 +875,50 @@ impl WindowState {
                     hdr_p010_supported: true,
                     hdr_enabled: self.hdr_enabled,
                 }));
+                self.mark_overlay_dirty();
+                self.present_now();
+            }
+            QuickMenuAction::SetVideoCodec(code) if !self.is_local_loopback => {
+                let next = u8_to_codec_pref(code);
+                self.codec_pref = next;
+                let _ = self.to_net.send(ToNet::Ctrl(ClientMsg::SetVideoCodec {
+                    codec: next.forced(),
+                }));
+                if let Ok(mut store) = SavedHostStore::load(crate::identity::saved_hosts_path()) {
+                    if let Some(h) = store.get(&self.endpoint_id) {
+                        let mut s = h.settings.clone();
+                        s.codec = next;
+                        let _ = store.update_settings(&self.endpoint_id, s);
+                        if let Ok(mut g) = self.shared.lock() {
+                            g.saved_hosts = store.hosts().to_vec();
+                        }
+                    }
+                }
+                self.show_toast(
+                    "Video Codec",
+                    &format!("Switching live to {}", next.label()),
+                    [96, 165, 250, 255],
+                );
+                self.mark_overlay_dirty();
+                self.present_now();
+            }
+            QuickMenuAction::SetVideoCodec(_) => {}
+            QuickMenuAction::ToggleCrispText => {
+                self.crisp_text = !self.crisp_text;
+                self.presenter.set_crisp_text(self.crisp_text);
+                if let Ok(mut g) = self.shared.lock() {
+                    g.ui_prefs.crisp_text_sharpening = self.crisp_text;
+                    g.ui_prefs.save(&crate::identity::ui_prefs_path());
+                }
+                self.show_toast(
+                    "Crisp Text",
+                    if self.crisp_text {
+                        "GPU CAS sharpening: ON"
+                    } else {
+                        "GPU CAS sharpening: OFF"
+                    },
+                    [56, 152, 236, 255],
+                );
                 self.mark_overlay_dirty();
                 self.present_now();
             }
@@ -1029,7 +1100,34 @@ impl WindowState {
             || self.show_overlay
             || self.toast.is_some()
             || self.show_corner_pill_pref();
-        let _ = self.presenter.present(self.preserve_aspect(), show);
+        if let Ok(ms) = self.presenter.present(self.preserve_aspect(), show) {
+            self.present_ms_ema = if self.present_ms_ema <= 0.0 {
+                ms
+            } else {
+                0.2 * ms + 0.8 * self.present_ms_ema
+            };
+            if let Ok(mut g) = self.vs.lock() {
+                g.present_ms = self.present_ms_ema;
+            }
+        }
+    }
+}
+
+fn codec_pref_to_u8(pref: CodecPref) -> u8 {
+    match pref {
+        CodecPref::Auto => 0,
+        CodecPref::Av1 => 1,
+        CodecPref::Hevc => 2,
+        CodecPref::H264 => 3,
+    }
+}
+
+fn u8_to_codec_pref(code: u8) -> CodecPref {
+    match code {
+        1 => CodecPref::Av1,
+        2 => CodecPref::Hevc,
+        3 => CodecPref::H264,
+        _ => CodecPref::Auto,
     }
 }
 
@@ -1181,11 +1279,25 @@ fn run_d3d11_window(
         hdr_enabled: prefs.hdr_enabled,
     }));
 
-    let (default_show_hud, default_corner_pill) = shared
+    let (default_show_hud, default_corner_pill, default_crisp_text) = shared
         .lock()
         .ok()
-        .map(|g| (g.ui_prefs.default_show_hud, g.ui_prefs.show_viewer_corner_pill))
-        .unwrap_or((false, false));
+        .map(|g| {
+            (
+                g.ui_prefs.default_show_hud,
+                g.ui_prefs.show_viewer_corner_pill,
+                g.ui_prefs.crisp_text_sharpening,
+            )
+        })
+        .unwrap_or((false, false, true));
+    let sup_codecs = supported_client_codecs();
+    let codec_supported = [
+        sup_codecs.contains(&Codec::Av1),
+        sup_codecs.contains(&Codec::Hevc),
+        sup_codecs.contains(&Codec::H264),
+    ];
+    let mut presenter = presenter;
+    presenter.set_crisp_text(default_crisp_text);
     let (ll_key_tx, ll_key_rx) = mpsc::channel::<(u16, bool)>();
     let mut state = Box::new(WindowState {
         hwnd,
@@ -1216,6 +1328,10 @@ fn run_d3d11_window(
         focused: true,
         mute_speakers: mute_initial,
         show_overlay: default_show_hud,
+        crisp_text: default_crisp_text,
+        codec_pref: prefs.codec,
+        codec_supported,
+        present_ms_ema: 0.0,
         quick_menu_open: false,
         quick_menu_layout: QuickMenuLayout::default(),
         quick_menu_hovered: None,
@@ -2772,6 +2888,8 @@ async fn run_viewer_attempt(
 
     let epoch = Instant::now();
     let rtt_us = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let net_us_atomic = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let host_enc_us_atomic = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let fec_rec_atomic = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let fec_lost_atomic = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let audio_pkts_atomic = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -2840,6 +2958,7 @@ async fn run_viewer_attempt(
     let shared_vdec = shared.clone();
     let ctx_vdec = egui_ctx.clone();
     let rtt_c = rtt_us.clone();
+    let net_c = net_us_atomic.clone();
     let fec_rec_c = fec_rec_atomic.clone();
     let fec_lost_c = fec_lost_atomic.clone();
     let apkt_c = audio_pkts_atomic.clone();
@@ -2955,6 +3074,7 @@ async fn run_viewer_attempt(
                     let p50 = hist.value_at_quantile(0.5) as f64 / 1e3;
                     let p99 = hist.value_at_quantile(0.99) as f64 / 1e3;
                     let rtt = rtt_c.load(Ordering::Relaxed) as f64 / 1e3;
+                    let net_ms = net_c.load(Ordering::Relaxed) as f64 / 1e3;
                     let fec_r = fec_rec_c.load(Ordering::Relaxed);
                     let fec_l = fec_lost_c.load(Ordering::Relaxed);
                     let apkts = apkt_c.swap(0, Ordering::Relaxed);
@@ -2972,6 +3092,7 @@ async fn run_viewer_attempt(
                         g.fps = fps;
                         g.decode_p50_ms = p50;
                         g.decode_p99_ms = p99;
+                        g.net_ms = net_ms;
                         g.rtt_ms = rtt;
                         g.fec_recovered = fec_r;
                         g.frames_lost = fec_l;
@@ -3040,6 +3161,7 @@ async fn run_viewer_attempt(
 
     // Reader loop: control + video/audio datagrams.
     let mut dec_ctrl = FrameDecoder::new();
+    let mut clock_sync = ClockSyncEstimator::new();
     let mut ctrl_buf = [0u8; 8192];
     let mut reasm = Reassembler::new();
     let mut last_lost = 0u64;
@@ -3290,9 +3412,25 @@ async fn run_viewer_attempt(
                                     });
                                     post_host_event(&hwnd_raw);
                                 }
-                                HostMsg::Pong { client_ts_us, .. } => {
+                                HostMsg::Pong { client_ts_us, host_ts_us } => {
                                     let now_us = epoch.elapsed().as_micros() as u64;
                                     rtt_us.store(now_us.saturating_sub(client_ts_us), Ordering::Relaxed);
+                                    clock_sync.on_pong(client_ts_us, host_ts_us, now_us, Instant::now());
+                                }
+                                HostMsg::HostPipelineStats {
+                                    capture_p50_us,
+                                    encode_p50_us,
+                                    target_kbps,
+                                    sent_kbps,
+                                    ..
+                                } => {
+                                    host_enc_us_atomic.store(encode_p50_us, Ordering::Relaxed);
+                                    if let Ok(mut g) = vs.lock() {
+                                        g.cap_ms = capture_p50_us as f64 / 1e3;
+                                        g.enc_ms = encode_p50_us as f64 / 1e3;
+                                        g.target_bitrate_mbps = target_kbps as f64 / 1e3;
+                                        g.bitrate_mbps = sent_kbps as f64 / 1e3;
+                                    }
                                 }
                                 HostMsg::TakenOver => {
                                     tracing::info!("session taken over by another device");
@@ -3388,6 +3526,16 @@ async fn run_viewer_attempt(
                                 }
                             }
                             if let Some(frame) = maybe_frame {
+                                let now_us = epoch.elapsed().as_micros() as u64;
+                                let rtt_ms_now = rtt_us.load(Ordering::Relaxed) as f64 / 1e3;
+                                let enc_us_now = host_enc_us_atomic.load(Ordering::Relaxed);
+                                let net_ms = clock_sync.estimate_net_ms(
+                                    frame.capture_ts_us,
+                                    now_us,
+                                    enc_us_now,
+                                    rtt_ms_now,
+                                );
+                                net_us_atomic.store((net_ms * 1000.0) as u64, Ordering::Relaxed);
                                 let is_kf = frame.flags.keyframe();
                                 if is_kf {
                                     need_kf = false;

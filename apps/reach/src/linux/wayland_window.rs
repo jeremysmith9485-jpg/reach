@@ -25,8 +25,9 @@ use reach_media::presenter_assets::{
     CORNER_PILL_WIDTH,
 };
 use reach_media::{nvdec, DecodedFrame, ExternalNv12SlotDesc, VideoDecoder};
+use reach_net::abr::ClockSyncEstimator;
 use reach_net::fec::{QueuedVideoFrame, Reassembler, VideoFrameQueue};
-use reach_net::hosts::{PerHostSettings, PresentationMode, SavedHostStore};
+use reach_net::hosts::{CodecPref, PerHostSettings, PresentationMode, SavedHostStore};
 use reach_net::reconnect::{DisconnectKind, ReconnectBackoff};
 use reach_net::ticket::ConnectionTicket;
 use reach_proto::control::{
@@ -134,6 +135,11 @@ struct LinuxStreamStats {
     video_h: u32,
     dec_p50_ms: f64,
     dec_p99_ms: f64,
+    cap_ms: f64,
+    enc_ms: f64,
+    net_ms: f64,
+    bitrate_mbps: f64,
+    target_bitrate_mbps: f64,
     rtt_ms: f64,
     fec_recovered: u64,
     fec_lost: u64,
@@ -315,19 +321,32 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
     let window_focused = Arc::new(AtomicBool::new(true));
     let is_live = matches!(mode, WindowMode::LiveStream { .. });
 
-    let (init_host_name, init_endpoint_id, init_max_bps) = match &mode {
-        WindowMode::OfflineHyprlandTest => (String::new(), String::new(), 30),
+    let (init_host_name, init_endpoint_id, init_max_bps, init_codec_pref) = match &mode {
+        WindowMode::OfflineHyprlandTest => (String::new(), String::new(), 30, CodecPref::Auto),
         WindowMode::LiveStream { ticket, prefs, .. } => (
             ticket.host_name.clone(),
             ticket.endpoint_id.clone(),
             prefs.max_bitrate_mbps,
+            prefs.codec,
         ),
     };
-    let (default_show_hud, default_corner_pill) = shared
+    let nv_probe = nvdec::probe();
+    let codec_supported = [
+        nv_probe.supports(Codec::Av1),
+        nv_probe.supports(Codec::Hevc),
+        true,
+    ];
+    let (default_show_hud, default_corner_pill, default_crisp_text) = shared
         .lock()
         .ok()
-        .map(|g| (g.ui_prefs.default_show_hud, g.ui_prefs.show_viewer_corner_pill))
-        .unwrap_or((false, false));
+        .map(|g| {
+            (
+                g.ui_prefs.default_show_hud,
+                g.ui_prefs.show_viewer_corner_pill,
+                g.ui_prefs.crisp_text_sharpening,
+            )
+        })
+        .unwrap_or((false, false, true));
     let data_device_mgr = DataDeviceManagerState::bind(&globals, &qh).ok();
     let mut app = App {
         registry_state: RegistryState::new(&globals),
@@ -361,6 +380,11 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         vulkan: None,
         presentation_mode,
         overlay_enabled: default_show_hud,
+        crisp_text: default_crisp_text,
+        codec_pref: init_codec_pref,
+        codec_supported,
+        stream_codec: None,
+        present_ms_ema: 0.0,
         quick_menu_open: false,
         quick_menu_layout: QuickMenuLayout::default(),
         quick_menu_hovered: None,
@@ -494,7 +518,8 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
             init_phys_h,
             presentation_mode,
         ) {
-            Ok(vk) => {
+            Ok(mut vk) => {
+                vk.set_crisp_text(app.crisp_text);
                 let info = format!(
                     "Vulkan presenter ready: {} | {}x{} | present_mode={} | ext_mem_fd={}",
                     vk.gpu_name(),
@@ -1397,6 +1422,11 @@ async fn run_net_attempt(
 
     let epoch = Instant::now();
     let rtt_ms = Arc::new(AtomicU64::new(0));
+    let net_us = Arc::new(AtomicU64::new(0));
+    let host_cap_us = Arc::new(AtomicU64::new(0));
+    let host_enc_us = Arc::new(AtomicU64::new(0));
+    let host_target_kbps = Arc::new(AtomicU64::new(0));
+    let host_sent_kbps = Arc::new(AtomicU64::new(0));
     let fec_recovered = Arc::new(AtomicU64::new(0));
     let fec_lost = Arc::new(AtomicU64::new(0));
     let (ext_offer_tx, ext_offer_rx) =
@@ -1475,6 +1505,11 @@ async fn run_net_attempt(
     let shared_dec = shared.clone();
     let ctx_dec = egui_ctx.clone();
     let rtt_dec = rtt_ms.clone();
+    let net_dec = net_us.clone();
+    let cap_dec = host_cap_us.clone();
+    let enc_dec = host_enc_us.clone();
+    let target_kbps_dec = host_target_kbps.clone();
+    let sent_kbps_dec = host_sent_kbps.clone();
     let fec_rec_dec = fec_recovered.clone();
     let fec_lost_dec = fec_lost.clone();
     let audio_label_dec = audio_label_slot.clone();
@@ -1514,6 +1549,13 @@ async fn run_net_attempt(
                 while let Ok((new_c, w, h)) = codec_rx.try_recv() {
                     last_dims = (w, h);
                     if decoder.as_ref().map(|d| d.codec()) != Some(new_c) {
+                        // Drop old hardware decoder and detach any active external NV12 ring
+                        // BEFORE opening the replacement codec decoder to avoid VRAM/context races.
+                        drop(decoder.take());
+                        if let Some(prev_gen) = active_ext_gen.take() {
+                            let _ = to_wl_dec.send(NetToWayland::ExternalRingDetached(prev_gen));
+                            wake_up(&mut wake_dec);
+                        }
                         match reach_media::create_decoder_with_size(new_c, w, h) {
                             Ok(d) => {
                                 tracing::info!("decoder active: {} ({new_c:?} {w}x{h})", d.name());
@@ -1629,6 +1671,11 @@ async fn run_net_attempt(
                         video_h: last_dims.1,
                         dec_p50_ms: p50,
                         dec_p99_ms: p99,
+                        cap_ms: cap_dec.load(Ordering::Relaxed) as f64 / 1e3,
+                        enc_ms: enc_dec.load(Ordering::Relaxed) as f64 / 1e3,
+                        net_ms: net_dec.load(Ordering::Relaxed) as f64 / 1e3,
+                        bitrate_mbps: sent_kbps_dec.load(Ordering::Relaxed) as f64 / 1e3,
+                        target_bitrate_mbps: target_kbps_dec.load(Ordering::Relaxed) as f64 / 1e3,
                         rtt_ms: rtt,
                         fec_recovered: f_rec,
                         fec_lost: f_lost,
@@ -1662,6 +1709,7 @@ async fn run_net_attempt(
 
     // Control reader + datagram reader.
     let mut dec_ctrl = FrameDecoder::new();
+    let mut clock_sync = ClockSyncEstimator::new();
     let mut ctrl_buf = [0u8; 8192];
     let mut reasm = Reassembler::new();
     let mut last_lost = 0u64;
@@ -1802,9 +1850,22 @@ async fn run_net_attempt(
                                     }
                                     let _ = codec_tx.send((*codec, *width, *height));
                                 }
-                                HostMsg::Pong { client_ts_us, .. } => {
+                                HostMsg::Pong { client_ts_us, host_ts_us } => {
                                     let now_us = epoch.elapsed().as_micros() as u64;
                                     rtt_ms.store(now_us.saturating_sub(*client_ts_us), Ordering::Relaxed);
+                                    clock_sync.on_pong(*client_ts_us, *host_ts_us, now_us, Instant::now());
+                                }
+                                HostMsg::HostPipelineStats {
+                                    capture_p50_us,
+                                    encode_p50_us,
+                                    target_kbps,
+                                    sent_kbps,
+                                    ..
+                                } => {
+                                    host_cap_us.store(*capture_p50_us as u64, Ordering::Relaxed);
+                                    host_enc_us.store(*encode_p50_us as u64, Ordering::Relaxed);
+                                    host_target_kbps.store(*target_kbps as u64, Ordering::Relaxed);
+                                    host_sent_kbps.store(*sent_kbps as u64, Ordering::Relaxed);
                                 }
                                 HostMsg::TakenOver => {
                                     outcome_kind = DisconnectKind::Terminal;
@@ -1910,6 +1971,16 @@ async fn run_net_attempt(
                                     }
                                 }
                                 if let Some(frame) = maybe_frame {
+                                    let now_us = epoch.elapsed().as_micros() as u64;
+                                    let rtt_ms_now = rtt_ms.load(Ordering::Relaxed) as f64 / 1e3;
+                                    let enc_us_now = host_enc_us.load(Ordering::Relaxed) as u32;
+                                    let net_ms = clock_sync.estimate_net_ms(
+                                        frame.capture_ts_us,
+                                        now_us,
+                                        enc_us_now,
+                                        rtt_ms_now,
+                                    );
+                                    net_us.store((net_ms * 1000.0) as u64, Ordering::Relaxed);
                                     let is_kf = frame.flags.keyframe();
                                     if is_kf {
                                         need_kf = false;
@@ -2036,6 +2107,11 @@ struct App {
     vulkan: Option<VulkanPresenter>,
     presentation_mode: PresentationMode,
     overlay_enabled: bool,
+    crisp_text: bool,
+    codec_pref: CodecPref,
+    codec_supported: [bool; 3],
+    stream_codec: Option<Codec>,
+    present_ms_ema: f64,
     quick_menu_open: bool,
     quick_menu_layout: QuickMenuLayout,
     quick_menu_hovered: Option<QuickMenuAction>,
@@ -2340,11 +2416,17 @@ impl App {
                 }
                 self.egui_ctx.request_repaint();
             }
-            HostMsg::StreamStart { width, height, refresh_mhz, .. } => {
-                if width > 0 && height > 0 && self.stream_declared_dims != (width, height) {
-                    self.stream_declared_dims = (width, height);
-                    // Force external NV12 ring re-check on A -> B -> A resolution bounces.
+            HostMsg::StreamStart { codec, width, height, refresh_mhz, .. } => {
+                let codec_changed = self.stream_codec != Some(codec);
+                let dims_changed = width > 0 && height > 0 && self.stream_declared_dims != (width, height);
+                if codec_changed || dims_changed {
+                    self.stream_codec = Some(codec);
+                    if width > 0 && height > 0 {
+                        self.stream_declared_dims = (width, height);
+                    }
+                    // Force external NV12 ring re-check on codec switch or A -> B -> A resize bounce.
                     self.last_ext_ring_dims = None;
+                    self.ext_ring_failed = false;
                 }
                 self.stream_refresh_hz = (refresh_mhz / 1000).clamp(30, 144);
                 self.overlay_dirty = true;
@@ -2677,6 +2759,13 @@ impl App {
             fps: self.latest_stats.fps,
             dec_p50_ms: self.latest_stats.dec_p50_ms,
             dec_p99_ms: self.latest_stats.dec_p99_ms,
+            cap_ms: self.latest_stats.cap_ms,
+            enc_ms: self.latest_stats.enc_ms,
+            net_ms: self.latest_stats.net_ms,
+            present_ms: self.present_ms_ema,
+            bitrate_mbps: self.latest_stats.bitrate_mbps,
+            target_bitrate_mbps: self.latest_stats.target_bitrate_mbps,
+            crisp_text: self.crisp_text,
             rtt_ms: self.latest_stats.rtt_ms,
             fec_recovered: self.latest_stats.fec_recovered,
             fec_lost: self.latest_stats.fec_lost,
@@ -2801,6 +2890,58 @@ impl App {
                     hdr_p010_supported: true,
                     hdr_enabled: self.hdr_enabled,
                 });
+                self.overlay_dirty = true;
+                self.draw_live(qh);
+            }
+            QuickMenuAction::SetVideoCodec(code) => {
+                let next = match code {
+                    1 => CodecPref::Av1,
+                    2 => CodecPref::Hevc,
+                    3 => CodecPref::H264,
+                    _ => CodecPref::Auto,
+                };
+                self.codec_pref = next;
+                self.send_ctrl(ClientMsg::SetVideoCodec {
+                    codec: next.forced(),
+                });
+                if self.is_live && !self.host_endpoint_id.is_empty() {
+                    if let Ok(mut store) = SavedHostStore::load(crate::identity::saved_hosts_path()) {
+                        if let Some(h) = store.get(&self.host_endpoint_id) {
+                            let mut s = h.settings.clone();
+                            s.codec = next;
+                            let _ = store.update_settings(&self.host_endpoint_id, s);
+                            if let Ok(mut g) = self.shared.lock() {
+                                g.saved_hosts = store.hosts().to_vec();
+                            }
+                        }
+                    }
+                }
+                self.show_toast(
+                    "Video Codec",
+                    &format!("Switching live to {}", next.label()),
+                    [96, 165, 250, 255],
+                );
+                self.overlay_dirty = true;
+                self.draw_live(qh);
+            }
+            QuickMenuAction::ToggleCrispText => {
+                self.crisp_text = !self.crisp_text;
+                if let Some(vk) = self.vulkan.as_mut() {
+                    vk.set_crisp_text(self.crisp_text);
+                }
+                if let Ok(mut g) = self.shared.lock() {
+                    g.ui_prefs.crisp_text_sharpening = self.crisp_text;
+                    g.ui_prefs.save(&crate::identity::ui_prefs_path());
+                }
+                self.show_toast(
+                    "Crisp Text",
+                    if self.crisp_text {
+                        "GPU CAS sharpening: ON"
+                    } else {
+                        "GPU CAS sharpening: OFF"
+                    },
+                    [56, 152, 236, 255],
+                );
                 self.overlay_dirty = true;
                 self.draw_live(qh);
             }
@@ -2992,6 +3133,14 @@ impl App {
             target_fps: self.target_fps_override,
             stream_fps: self.latest_stats.fps as u32,
             low_latency_mode: self.presentation_mode == PresentationMode::LowestLatency,
+            crisp_text: self.crisp_text,
+            codec_pref: match self.codec_pref {
+                CodecPref::Auto => 0,
+                CodecPref::Av1 => 1,
+                CodecPref::Hevc => 2,
+                CodecPref::H264 => 3,
+            },
+            codec_supported: self.codec_supported,
             live_resize: self.live_resize,
             audio_muted: self.audio_muted.load(Ordering::Relaxed),
             mic_supported: true,
@@ -3223,6 +3372,7 @@ impl App {
                 || self
                     .last_size_change
                     .is_none_or(|t| t.elapsed() >= Duration::from_millis(55));
+            let t_prs0 = Instant::now();
             let present_res = self.vulkan.as_mut().expect("vk").present_frame(
                 frame,
                 self.stream_declared_dims,
@@ -3234,7 +3384,15 @@ impl App {
                 ov_dirty,
             );
             match present_res {
-                Ok(()) => return,
+                Ok(()) => {
+                    let ms = t_prs0.elapsed().as_secs_f64() * 1e3;
+                    self.present_ms_ema = if self.present_ms_ema <= 0.0 {
+                        ms
+                    } else {
+                        0.2 * ms + 0.8 * self.present_ms_ema
+                    };
+                    return;
+                }
                 Err(e) => {
                     tracing::error!("Vulkan present failed, dropping to wl_shm fallback: {e:#}");
                     self.vulkan = None;

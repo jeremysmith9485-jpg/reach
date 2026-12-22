@@ -993,8 +993,58 @@ pub struct SoloGuard {
     restore_internal_on_drop: bool,
 }
 
+/// Pre-register cached virtual display tile dimensions (and the preferred initial size last so
+/// it stays preferred) via `SETMODE` while physical displays are still attached, preventing
+/// solo-mode `3440x1440` flashes on subsequent Hyprland tile swaps.
+pub fn preseed_modes(cached: &[(u32, u32)], preferred: Option<(u32, u32)>, hz: u32) {
+    let vdd_hz = hz.clamp(60, 240);
+    let pref = preferred.map(|(w, h)| ((w & !1).clamp(640, 7680), (h & !1).clamp(480, 4320)));
+    let active_dev = find_virtual_display().map(|vd| vd.entry.device_name);
+
+    let mut seeded = 0u32;
+    for &(w, h) in cached.iter().rev() {
+        let ew = w & !1;
+        let eh = h & !1;
+        if !(640..=7680).contains(&ew) || !(480..=4320).contains(&eh) {
+            continue;
+        }
+        if pref == Some((ew, eh)) {
+            continue;
+        }
+        if active_dev
+            .as_deref()
+            .is_some_and(|dev| mode_listed(dev, ew, eh, vdd_hz).1)
+        {
+            continue;
+        }
+        if let Ok(reply) = pipe_command(&format!("SETMODE {ew} {eh} {vdd_hz}")) {
+            if reply.starts_with("OK") {
+                seeded += 1;
+            }
+        }
+    }
+    if let Some((pw, ph)) = pref {
+        if let Ok(reply) = pipe_command(&format!("SETMODE {pw} {ph} {vdd_hz}")) {
+            if reply.starts_with("OK") {
+                seeded += 1;
+            }
+        }
+    }
+    if seeded > 0 {
+        tracing::info!("pre-seeded {seeded} ReachVDD mode(s) @ {vdd_hz}Hz before entering solo mode");
+    }
+}
+
 impl SoloGuard {
     pub fn enter_virtual_only() -> Result<Self> {
+        Self::enter_virtual_only_with_modes(&[], None, 60)
+    }
+
+    pub fn enter_virtual_only_with_modes(
+        cached_modes: &[(u32, u32)],
+        preferred: Option<(u32, u32)>,
+        hz: u32,
+    ) -> Result<Self> {
         if !is_vdd_device_present() {
             bail!("Reach Virtual Display driver is not installed.");
         }
@@ -1073,10 +1123,13 @@ impl SoloGuard {
         };
 
         if let Some(vd) = find_virtual_display() {
+            if !cached_modes.is_empty() || preferred.is_some() {
+                preseed_modes(cached_modes, preferred, hz);
+            }
             switch_active_to_solo(&saved, &vd.entry.device_name)?;
         } else {
-            // Always use the reliable 2-step Extend -> settle -> Solo transition so IddCx
-            // finishes initializing its swapchain before physical displays are detached.
+            // Always use the reliable 2-step Extend -> preseed -> settle -> Solo transition so
+            // IddCx registers cached tile sizes while physical displays are still attached.
             let vd = match ensure_virtual_display_active() {
                 Ok(m) => m,
                 Err(e) => {
@@ -1084,6 +1137,9 @@ impl SoloGuard {
                     return Err(e);
                 }
             };
+            if !cached_modes.is_empty() || preferred.is_some() {
+                preseed_modes(cached_modes, preferred, hz);
+            }
             std::thread::sleep(Duration::from_millis(80));
             let after_extend = match query_active_topology() {
                 Ok(t) => t,
@@ -1119,8 +1175,20 @@ impl SoloGuard {
         })
     }
 
+    #[allow(dead_code)]
     pub fn enter_virtual_extended() -> Result<Self> {
+        Self::enter_virtual_extended_with_modes(&[], None, 60)
+    }
+
+    pub fn enter_virtual_extended_with_modes(
+        cached_modes: &[(u32, u32)],
+        preferred: Option<(u32, u32)>,
+        hz: u32,
+    ) -> Result<Self> {
         if find_virtual_display().is_some() {
+            if !cached_modes.is_empty() || preferred.is_some() {
+                preseed_modes(cached_modes, preferred, hz);
+            }
             return Ok(Self {
                 saved: None,
                 restore_internal_on_drop: false,
@@ -1128,6 +1196,9 @@ impl SoloGuard {
         }
         let saved = query_active_topology()?;
         ensure_virtual_display_active()?;
+        if !cached_modes.is_empty() || preferred.is_some() {
+            preseed_modes(cached_modes, preferred, hz);
+        }
         Ok(Self {
             saved: Some(saved),
             restore_internal_on_drop: false,

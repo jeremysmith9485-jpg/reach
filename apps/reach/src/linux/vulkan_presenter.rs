@@ -119,6 +119,7 @@ pub struct VulkanPresenter {
     ext_generation: u64,
     stream_transfer: ColorTransfer,
     stream_max_nits: f32,
+    sharpness: f32,
     is_p010_tex: bool,
 }
 
@@ -317,6 +318,7 @@ impl VulkanPresenter {
             ext_generation: 0,
             stream_transfer: ColorTransfer::SdrBt709,
             stream_max_nits: 1000.0,
+            sharpness: 0.35,
             is_p010_tex: false,
         };
 
@@ -356,6 +358,14 @@ impl VulkanPresenter {
     pub fn set_stream_color(&mut self, transfer: ColorTransfer, max_nits: f32) {
         self.stream_transfer = transfer;
         self.stream_max_nits = max_nits.max(200.0);
+    }
+
+    pub fn set_crisp_text(&mut self, enabled: bool) {
+        self.sharpness = if enabled { 0.35 } else { 0.0 };
+    }
+
+    pub fn crisp_text(&self) -> bool {
+        self.sharpness > 0.001
     }
 
     /// Allocate a 2-slot `DEVICE_LOCAL` NV12 export ring (`OPAQUE_FD`) so CUDA/NVDEC
@@ -617,7 +627,8 @@ impl VulkanPresenter {
             color_space: 0,
             max_nits: self.stream_max_nits.max(200.0),
             uv_scale: [1.0, 1.0],
-            _pad: [0.0, 0.0],
+            sharpness: 0.0,
+            _pad: 0.0,
         };
         unsafe {
             std::ptr::copy_nonoverlapping(
@@ -902,7 +913,8 @@ impl VulkanPresenter {
             color_space: if hdr_tonemap { 1 } else { 0 },
             max_nits: self.stream_max_nits.max(200.0),
             uv_scale,
-            _pad: [0.0, 0.0],
+            sharpness: self.sharpness,
+            _pad: 0.0,
         };
         unsafe {
             std::ptr::copy_nonoverlapping(

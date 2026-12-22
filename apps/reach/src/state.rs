@@ -122,6 +122,8 @@ pub struct AudioRenderDeviceEntry {
     pub is_virtual_cable: bool,
 }
 
+pub const MAX_RECENT_VDD_MODES: usize = 16;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HostSettings {
@@ -146,6 +148,8 @@ pub struct HostSettings {
     pub enable_gamepads: bool,
     pub allow_client_mic: bool,
     pub virtual_mic_device_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_vdd_modes: Vec<(u32, u32)>,
 }
 
 impl HostSettings {
@@ -170,6 +174,37 @@ impl HostSettings {
             self.target_fps = 0;
         }
         self.net_sim = NetSimPreset::Off;
+        let mut deduped = Vec::with_capacity(self.recent_vdd_modes.len().min(MAX_RECENT_VDD_MODES));
+        for &(w, h) in &self.recent_vdd_modes {
+            let ew = w & !1;
+            let eh = h & !1;
+            if (640..=7680).contains(&ew)
+                && (480..=4320).contains(&eh)
+                && !deduped.contains(&(ew, eh))
+            {
+                deduped.push((ew, eh));
+                if deduped.len() >= MAX_RECENT_VDD_MODES {
+                    break;
+                }
+            }
+        }
+        self.recent_vdd_modes = deduped;
+    }
+
+    /// Record a virtual-display tile resolution in MRU order. Returns `true` if the cache changed.
+    pub fn record_recent_vdd_mode(&mut self, w: u32, h: u32) -> bool {
+        let ew = w & !1;
+        let eh = h & !1;
+        if !(640..=7680).contains(&ew) || !(480..=4320).contains(&eh) {
+            return false;
+        }
+        if self.recent_vdd_modes.first().copied() == Some((ew, eh)) {
+            return false;
+        }
+        self.recent_vdd_modes.retain(|m| m != &(ew, eh));
+        self.recent_vdd_modes.insert(0, (ew, eh));
+        self.recent_vdd_modes.truncate(MAX_RECENT_VDD_MODES);
+        true
     }
 
     pub fn save(&self, path: &Path) {
@@ -213,6 +248,7 @@ impl Default for HostSettings {
             enable_gamepads: true,
             allow_client_mic: true,
             virtual_mic_device_id: String::new(),
+            recent_vdd_modes: Vec::new(),
         }
     }
 }
@@ -450,6 +486,7 @@ mod tests {
             enable_gamepads: false,
             allow_client_mic: false,
             virtual_mic_device_id: "vb-cable-123".to_string(),
+            recent_vdd_modes: vec![(1718, 1398), (1280, 720)],
         };
         custom.save(&path);
 
@@ -491,5 +528,26 @@ mod tests {
         assert!(!should_auto_lock_on_disconnect(true, false, true, false));
         assert!(!should_auto_lock_on_disconnect(true, false, false, true));
         assert!(!should_auto_lock_on_disconnect(true, true, true, true));
+    }
+
+    #[test]
+    fn recent_vdd_modes_mru_dedup_and_bounds() {
+        let mut s = HostSettings::default();
+        assert!(!s.record_recent_vdd_mode(100, 100)); // too small
+        assert!(s.record_recent_vdd_mode(1719, 1399)); // even-aligned -> 1718x1398
+        assert_eq!(s.recent_vdd_modes, vec![(1718, 1398)]);
+        assert!(!s.record_recent_vdd_mode(1718, 1398)); // already MRU head
+        assert!(s.record_recent_vdd_mode(2222, 2104));
+        assert!(s.record_recent_vdd_mode(1718, 1398)); // moves back to front
+        assert_eq!(s.recent_vdd_modes, vec![(1718, 1398), (2222, 2104)]);
+        for i in 0..24u32 {
+            s.record_recent_vdd_mode(1000 + i * 2, 800);
+        }
+        assert_eq!(s.recent_vdd_modes.len(), MAX_RECENT_VDD_MODES);
+        s.recent_vdd_modes.push((100, 100));
+        s.recent_vdd_modes.push((1000, 800));
+        s.sanitize();
+        assert!(s.recent_vdd_modes.len() <= MAX_RECENT_VDD_MODES);
+        assert!(!s.recent_vdd_modes.contains(&(100, 100)));
     }
 }

@@ -221,6 +221,8 @@ pub enum ClientMsg {
     ListPinnedApps,
     /// Ask the host to launch a pinned app or game launcher by its public `app_id`.
     LaunchApp { app_id: String },
+    /// Live-switch the active video codec without reconnecting (`None` = Auto best mutually supported, `Some(c)` = prefer `c`).
+    SetVideoCodec { codec: Option<Codec> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,6 +291,14 @@ pub enum HostMsg {
         app_id: String,
         launched: bool,
         message: String,
+    },
+    /// Periodic (1 Hz) host capture/encode timing and bitrate telemetry for the client Stats HUD.
+    HostPipelineStats {
+        capture_p50_us: u32,
+        encode_p50_us: u32,
+        encode_p99_us: u32,
+        target_kbps: u32,
+        sent_kbps: u32,
     },
 }
 
@@ -753,5 +763,39 @@ mod tests {
             hout.push(m);
         }
         assert_eq!(hout, hmsgs);
+    }
+
+    #[test]
+    fn live_codec_and_pipeline_stats_roundtrip() {
+        let cmsgs = vec![
+            ClientMsg::SetVideoCodec { codec: None },
+            ClientMsg::SetVideoCodec { codec: Some(Codec::Av1) },
+            ClientMsg::SetVideoCodec { codec: Some(Codec::Hevc) },
+            ClientMsg::SetVideoCodec { codec: Some(Codec::H264) },
+        ];
+        let mut wire = Vec::new();
+        for m in &cmsgs {
+            encode_frame(m, &mut wire).unwrap();
+        }
+        let mut dec = FrameDecoder::new();
+        dec.push(&wire);
+        let mut cout = Vec::new();
+        while let Some(m) = dec.next::<ClientMsg>().unwrap() {
+            cout.push(m);
+        }
+        assert_eq!(cout, cmsgs);
+
+        let hmsg = HostMsg::HostPipelineStats {
+            capture_p50_us: 1200,
+            encode_p50_us: 4500,
+            encode_p99_us: 7800,
+            target_kbps: 30_000,
+            sent_kbps: 24_500,
+        };
+        wire.clear();
+        encode_frame(&hmsg, &mut wire).unwrap();
+        let mut hdec = FrameDecoder::new();
+        hdec.push(&wire);
+        assert_eq!(hdec.next::<HostMsg>().unwrap(), Some(hmsg));
     }
 }

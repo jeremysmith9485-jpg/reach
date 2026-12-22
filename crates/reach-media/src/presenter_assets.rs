@@ -22,7 +22,8 @@ struct PresenterParams {
     color_space: u32,
     max_nits: f32,
     uv_scale: vec2<f32>,
-    _pad: vec2<f32>,
+    sharpness: f32,
+    _pad: f32,
 };
 
 @group(0) @binding(0) var samp: sampler;
@@ -65,6 +66,82 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
     return out;
 }
 
+fn sample_video_rgb(s_uv: vec2<f32>) -> vec3<f32> {
+    if (params.mode == 0u) {
+        let y_raw = textureSampleLevel(y_tex, samp, s_uv, 0.0).r;
+        let uv_raw = textureSampleLevel(uv_tex, samp, s_uv, 0.0).rg;
+        let y_val = clamp((y_raw - (16.0 / 255.0)) * (255.0 / 219.0), 0.0, 1.0);
+        let cb = uv_raw.x - (128.0 / 255.0);
+        let cr = uv_raw.y - (128.0 / 255.0);
+        let r = clamp(y_val + 1.792741 * cr, 0.0, 1.0);
+        let g = clamp(y_val - 0.213249 * cb - 0.532909 * cr, 0.0, 1.0);
+        let b = clamp(y_val + 2.112402 * cb, 0.0, 1.0);
+        return vec3<f32>(r, g, b);
+    } else if (params.mode == 3u) {
+        let y_raw = textureSampleLevel(y_tex, samp, s_uv, 0.0).r;
+        let uv_raw = textureSampleLevel(uv_tex, samp, s_uv, 0.0).rg;
+        let y_val = clamp((y_raw - (64.0 / 1023.0)) * (1023.0 / 876.0), 0.0, 1.0);
+        let cb = (uv_raw.x - (512.0 / 1023.0)) * (1023.0 / 896.0);
+        let cr = (uv_raw.y - (512.0 / 1023.0)) * (1023.0 / 896.0);
+        if (params.color_space == 0u) {
+            let r = clamp(y_val + 1.5748 * cr, 0.0, 1.0);
+            let g = clamp(y_val - 0.1873 * cb - 0.4681 * cr, 0.0, 1.0);
+            let b = clamp(y_val + 1.8556 * cb, 0.0, 1.0);
+            return vec3<f32>(r, g, b);
+        } else {
+            let r_pq = clamp(y_val + 1.4746 * cr, 0.0, 1.0);
+            let g_pq = clamp(y_val - 0.16455 * cb - 0.57135 * cr, 0.0, 1.0);
+            let b_pq = clamp(y_val + 1.8814 * cb, 0.0, 1.0);
+            if (params.color_space == 2u) {
+                return vec3<f32>(r_pq, g_pq, b_pq);
+            } else {
+                let lin2020 = pq_eotf(vec3<f32>(r_pq, g_pq, b_pq)) / max(params.max_nits, 200.0) * 1.4;
+                let r709 = max(1.6605 * lin2020.r - 0.5876 * lin2020.g - 0.0728 * lin2020.b, 0.0);
+                let g709 = max(-0.1246 * lin2020.r + 1.1329 * lin2020.g - 0.0083 * lin2020.b, 0.0);
+                let b709 = max(-0.0182 * lin2020.r - 0.1006 * lin2020.g + 1.1187 * lin2020.b, 0.0);
+                let mapped = vec3<f32>(r709, g709, b709) / (vec3<f32>(1.0) + vec3<f32>(r709, g709, b709));
+                return pow(clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+            }
+        }
+    } else {
+        return textureSampleLevel(bgra_tex, samp, s_uv, 0.0).rgb;
+    }
+}
+
+fn cas_sharpen_luma(center: vec3<f32>, s_uv: vec2<f32>, strength: f32) -> vec3<f32> {
+    if (params.mode == 0u || params.mode == 3u) {
+        let dims = vec2<f32>(textureDimensions(y_tex));
+        let texel = 1.0 / max(dims, vec2<f32>(1.0, 1.0));
+        let uv_max = max(params.uv_scale - texel * 0.5, vec2<f32>(0.0, 0.0));
+        let n = textureSampleLevel(y_tex, samp, clamp(s_uv + vec2<f32>(0.0, -texel.y), vec2<f32>(0.0), uv_max), 0.0).r;
+        let s = textureSampleLevel(y_tex, samp, clamp(s_uv + vec2<f32>(0.0,  texel.y), vec2<f32>(0.0), uv_max), 0.0).r;
+        let w = textureSampleLevel(y_tex, samp, clamp(s_uv + vec2<f32>(-texel.x, 0.0), vec2<f32>(0.0), uv_max), 0.0).r;
+        let e = textureSampleLevel(y_tex, samp, clamp(s_uv + vec2<f32>( texel.x, 0.0), vec2<f32>(0.0), uv_max), 0.0).r;
+        let c = textureSampleLevel(y_tex, samp, clamp(s_uv, vec2<f32>(0.0), uv_max), 0.0).r;
+        let mn = min(c, min(min(n, s), min(w, e)));
+        let mx = max(c, max(max(n, s), max(w, e)));
+        let amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, 1e-4), 0.0, 1.0));
+        let weight = amp * mix(-0.125, -0.2, clamp(strength, 0.0, 1.0));
+        let sharpened = (c + weight * (n + s + w + e)) / (1.0 + 4.0 * weight);
+        let delta = clamp(sharpened - c, -0.15, 0.15);
+        return clamp(center + vec3<f32>(delta * strength * 2.0), vec3<f32>(0.0), vec3<f32>(1.0));
+    } else {
+        let dims = vec2<f32>(textureDimensions(bgra_tex));
+        let texel = 1.0 / max(dims, vec2<f32>(1.0, 1.0));
+        let uv_max = max(params.uv_scale - texel * 0.5, vec2<f32>(0.0, 0.0));
+        let n = textureSampleLevel(bgra_tex, samp, clamp(s_uv + vec2<f32>(0.0, -texel.y), vec2<f32>(0.0), uv_max), 0.0).rgb;
+        let s = textureSampleLevel(bgra_tex, samp, clamp(s_uv + vec2<f32>(0.0,  texel.y), vec2<f32>(0.0), uv_max), 0.0).rgb;
+        let w = textureSampleLevel(bgra_tex, samp, clamp(s_uv + vec2<f32>(-texel.x, 0.0), vec2<f32>(0.0), uv_max), 0.0).rgb;
+        let e = textureSampleLevel(bgra_tex, samp, clamp(s_uv + vec2<f32>( texel.x, 0.0), vec2<f32>(0.0), uv_max), 0.0).rgb;
+        let mn = min(center, min(min(n, s), min(w, e)));
+        let mx = max(center, max(max(n, s), max(w, e)));
+        let amp = sqrt(clamp(min(mn, vec3<f32>(1.0) - mx) / max(mx, vec3<f32>(1e-4)), vec3<f32>(0.0), vec3<f32>(1.0)));
+        let k = amp * mix(-0.125, -0.2, clamp(strength, 0.0, 1.0));
+        let out_c = (center + k * (n + s + w + e)) / (vec3<f32>(1.0) + 4.0 * k);
+        return clamp(mix(center, out_c, clamp(strength, 0.0, 1.0)), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let v_span = max(params.video_rect.zw - params.video_rect.xy, vec2<f32>(1e-5, 1e-5));
@@ -73,44 +150,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var color = vec3<f32>(0.04, 0.04, 0.05);
     if (params.mode != 2u && v_uv.x >= 0.0 && v_uv.x <= 1.0 && v_uv.y >= 0.0 && v_uv.y <= 1.0) {
         let s_uv = v_uv * params.uv_scale;
-        if (params.mode == 0u) {
-            let y_raw = textureSampleLevel(y_tex, samp, s_uv, 0.0).r;
-            let uv_raw = textureSampleLevel(uv_tex, samp, s_uv, 0.0).rg;
-            let y_val = clamp((y_raw - (16.0 / 255.0)) * (255.0 / 219.0), 0.0, 1.0);
-            let cb = uv_raw.x - (128.0 / 255.0);
-            let cr = uv_raw.y - (128.0 / 255.0);
-            let r = clamp(y_val + 1.792741 * cr, 0.0, 1.0);
-            let g = clamp(y_val - 0.213249 * cb - 0.532909 * cr, 0.0, 1.0);
-            let b = clamp(y_val + 2.112402 * cb, 0.0, 1.0);
-            color = vec3<f32>(r, g, b);
-        } else if (params.mode == 3u) {
-            let y_raw = textureSampleLevel(y_tex, samp, s_uv, 0.0).r;
-            let uv_raw = textureSampleLevel(uv_tex, samp, s_uv, 0.0).rg;
-            let y_val = clamp((y_raw - (64.0 / 1023.0)) * (1023.0 / 876.0), 0.0, 1.0);
-            let cb = (uv_raw.x - (512.0 / 1023.0)) * (1023.0 / 896.0);
-            let cr = (uv_raw.y - (512.0 / 1023.0)) * (1023.0 / 896.0);
-            if (params.color_space == 0u) {
-                let r = clamp(y_val + 1.5748 * cr, 0.0, 1.0);
-                let g = clamp(y_val - 0.1873 * cb - 0.4681 * cr, 0.0, 1.0);
-                let b = clamp(y_val + 1.8556 * cb, 0.0, 1.0);
-                color = vec3<f32>(r, g, b);
-            } else {
-                let r_pq = clamp(y_val + 1.4746 * cr, 0.0, 1.0);
-                let g_pq = clamp(y_val - 0.16455 * cb - 0.57135 * cr, 0.0, 1.0);
-                let b_pq = clamp(y_val + 1.8814 * cb, 0.0, 1.0);
-                if (params.color_space == 2u) {
-                    color = vec3<f32>(r_pq, g_pq, b_pq);
-                } else {
-                    let lin2020 = pq_eotf(vec3<f32>(r_pq, g_pq, b_pq)) / max(params.max_nits, 200.0) * 1.4;
-                    let r709 = max(1.6605 * lin2020.r - 0.5876 * lin2020.g - 0.0728 * lin2020.b, 0.0);
-                    let g709 = max(-0.1246 * lin2020.r + 1.1329 * lin2020.g - 0.0083 * lin2020.b, 0.0);
-                    let b709 = max(-0.0182 * lin2020.r - 0.1006 * lin2020.g + 1.1187 * lin2020.b, 0.0);
-                    let mapped = vec3<f32>(r709, g709, b709) / (vec3<f32>(1.0) + vec3<f32>(r709, g709, b709));
-                    color = pow(clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
-                }
-            }
-        } else {
-            color = textureSampleLevel(bgra_tex, samp, s_uv, 0.0).rgb;
+        color = sample_video_rgb(s_uv);
+        if (params.sharpness > 0.001 && params.color_space != 2u) {
+            color = cas_sharpen_luma(color, s_uv, params.sharpness);
         }
     }
 
@@ -138,7 +180,8 @@ pub struct PresenterParamsGpu {
     pub color_space: u32,
     pub max_nits: f32,
     pub uv_scale: [f32; 2],
-    pub _pad: [f32; 2],
+    pub sharpness: f32,
+    pub _pad: f32,
 }
 
 impl PresenterParamsGpu {
@@ -288,6 +331,13 @@ pub struct StatsOverlayData {
     pub fps: u32,
     pub dec_p50_ms: f64,
     pub dec_p99_ms: f64,
+    pub cap_ms: f64,
+    pub enc_ms: f64,
+    pub net_ms: f64,
+    pub present_ms: f64,
+    pub bitrate_mbps: f64,
+    pub target_bitrate_mbps: f64,
+    pub crisp_text: bool,
     pub rtt_ms: f64,
     pub fec_recovered: u64,
     pub fec_lost: u64,
@@ -312,6 +362,13 @@ impl Default for StatsOverlayData {
             fps: 0,
             dec_p50_ms: 0.0,
             dec_p99_ms: 0.0,
+            cap_ms: 0.0,
+            enc_ms: 0.0,
+            net_ms: 0.0,
+            present_ms: 0.0,
+            bitrate_mbps: 0.0,
+            target_bitrate_mbps: 0.0,
+            crisp_text: false,
             rtt_ms: 0.0,
             fec_recovered: 0,
             fec_lost: 0,
@@ -337,7 +394,9 @@ pub enum OverlayPlacement {
 pub enum QuickMenuAction {
     Close,
     SetTargetFps(u32),   // 0 = Auto, 30, 60, 120
+    SetVideoCodec(u8),   // 0 = Auto, 1 = AV1, 2 = HEVC, 3 = H.264
     SetLowLatency(bool), // true = Low-Latency, false = Smooth VSync
+    ToggleCrispText,
     ToggleAudio,
     ToggleMic,
     ToggleHud,
@@ -391,6 +450,9 @@ pub struct QuickMenuOverlayData {
     pub target_fps: u32,
     pub stream_fps: u32,
     pub low_latency_mode: bool,
+    pub crisp_text: bool,
+    pub codec_pref: u8,             // 0 = Auto, 1 = AV1, 2 = HEVC, 3 = H.264
+    pub codec_supported: [bool; 3], // [AV1, HEVC, H.264]
     pub live_resize: bool,
     pub audio_muted: bool,
     pub mic_supported: bool,
@@ -846,14 +908,14 @@ pub fn render_clickable_quick_menu(d: &QuickMenuOverlayData) -> (OverlaySurface,
     let width = 600u32;
     let pad = 18u32;
     let label_x = pad;
-    let ctrl_x = 140u32;
-    let ctrl_w = width - pad - ctrl_x; // 442
+    let ctrl_x = 126u32;
+    let ctrl_w = width - pad - ctrl_x; // 456
     let gap = 8u32;
     let inner_w = width - pad * 2; // 564
     let has_windows = !d.windows.is_empty();
 
     let win_extra = if has_windows { 34u32 } else { 0u32 };
-    let mon_div_y = 288u32 + win_extra;
+    let mon_div_y = 326u32 + win_extra;
     let bar_y = mon_div_y + 12;
     let footer_y = bar_y + 44;
     let height = footer_y + 22;
@@ -964,18 +1026,16 @@ pub fn render_clickable_quick_menu(d: &QuickMenuOverlayData) -> (OverlaySurface,
         );
     }
 
-    // Row 2: Stream & Display
+    // Row 2: Video Codec (Live Switch)
     let r2 = 98u32;
-    draw_text(&mut rgba, width, height, label_x, r2 + 11, "STREAM", label_fg);
-    let hud_lbl = if d.stats_enabled { "HUD: ON" } else { "HUD: OFF" };
-    let fit_lbl = if d.live_resize { "Fit: ON" } else { "Fit: OFF" };
-    let r2_items = [
-        ("Low-Lat", d.low_latency_mode, QuickMenuAction::SetLowLatency(true)),
-        ("Smooth", !d.low_latency_mode, QuickMenuAction::SetLowLatency(false)),
-        (hud_lbl, d.stats_enabled, QuickMenuAction::ToggleHud),
-        (fit_lbl, d.live_resize, QuickMenuAction::ToggleLiveResize),
+    draw_text(&mut rgba, width, height, label_x, r2 + 11, "CODEC", label_fg);
+    let codec_items = [
+        (0u8, "Auto", false),
+        (1u8, "AV1", !d.codec_supported[0]),
+        (2u8, "HEVC", !d.codec_supported[1]),
+        (3u8, "H.264", !d.codec_supported[2]),
     ];
-    for (i, (lbl, act, action)) in r2_items.iter().enumerate() {
+    for (i, (code, lbl, unsupported)) in codec_items.iter().enumerate() {
         let bx = ctrl_x + i as u32 * (w4 + gap);
         let bw = if i == 3 { width - pad - bx } else { w4 };
         draw_button(
@@ -988,34 +1048,32 @@ pub fn render_clickable_quick_menu(d: &QuickMenuOverlayData) -> (OverlaySurface,
             bw,
             30,
             lbl,
-            *act,
-            false,
+            d.codec_pref == *code,
+            d.is_local_loopback || *unsupported,
             false,
             d.hovered,
-            *action,
+            QuickMenuAction::SetVideoCodec(*code),
         );
     }
 
-    // Row 3: Audio & Keys
+    // Row 3: Stream & Display (5 buttons)
     let r3 = 136u32;
-    draw_text(&mut rgba, width, height, label_x, r3 + 11, "AUDIO/KEYS", label_fg);
-    let aud_lbl = if d.audio_muted { "Audio: MUTE" } else { "Audio: ON" };
-    let mic_lbl = if !d.mic_supported {
-        "Mic: N/A"
-    } else if d.mic_enabled {
-        "Mic: ON"
-    } else {
-        "Mic: OFF"
-    };
-    let key_lbl = if d.forward_keys { "Super: Host" } else { "Super: Local" };
+    draw_text(&mut rgba, width, height, label_x, r3 + 11, "STREAM", label_fg);
+    let gap5 = 6u32;
+    let w5 = (ctrl_w - gap5 * 4) / 5;
+    let crisp_lbl = if d.crisp_text { "Crisp: ON" } else { "Crisp:OFF" };
+    let hud_lbl = if d.stats_enabled { "HUD: ON" } else { "HUD:OFF" };
+    let fit_lbl = if d.live_resize { "Fit: ON" } else { "Fit:OFF" };
     let r3_items = [
-        (aud_lbl, !d.audio_muted, false, QuickMenuAction::ToggleAudio),
-        (mic_lbl, d.mic_enabled && d.mic_supported, !d.mic_supported, QuickMenuAction::ToggleMic),
-        (key_lbl, d.forward_keys, d.is_local_loopback || d.view_only, QuickMenuAction::ToggleForwardKeys),
+        ("Low-Lat", d.low_latency_mode, QuickMenuAction::SetLowLatency(true)),
+        ("Smooth", !d.low_latency_mode, QuickMenuAction::SetLowLatency(false)),
+        (crisp_lbl, d.crisp_text, QuickMenuAction::ToggleCrispText),
+        (hud_lbl, d.stats_enabled, QuickMenuAction::ToggleHud),
+        (fit_lbl, d.live_resize, QuickMenuAction::ToggleLiveResize),
     ];
-    for (i, (lbl, act, dis, action)) in r3_items.iter().enumerate() {
-        let bx = ctrl_x + i as u32 * (w3 + gap);
-        let bw = if i == 2 { width - pad - bx } else { w3 };
+    for (i, (lbl, act, action)) in r3_items.iter().enumerate() {
+        let bx = ctrl_x + i as u32 * (w5 + gap5);
+        let bw = if i == 4 { width - pad - bx } else { w5 };
         draw_button(
             &mut rgba,
             width,
@@ -1027,25 +1085,33 @@ pub fn render_clickable_quick_menu(d: &QuickMenuOverlayData) -> (OverlaySurface,
             30,
             lbl,
             *act,
-            *dis,
+            false,
             false,
             d.hovered,
             *action,
         );
     }
 
-    // Row 4: Mouse Mode
+    // Row 4: Audio & Keys
     let r4 = 174u32;
-    draw_text(&mut rgba, width, height, label_x, r4 + 11, "MOUSE MODE", label_fg);
+    draw_text(&mut rgba, width, height, label_x, r4 + 11, "AUDIO/KEYS", label_fg);
+    let aud_lbl = if d.audio_muted { "Audio: MUTE" } else { "Audio: ON" };
+    let mic_lbl = if !d.mic_supported {
+        "Mic: N/A"
+    } else if d.mic_enabled {
+        "Mic: ON"
+    } else {
+        "Mic: OFF"
+    };
+    let key_lbl = if d.forward_keys { "Super: Host" } else { "Super: Local" };
     let r4_items = [
-        ("Auto", d.mouse_policy == 0, d.is_local_loopback || d.view_only, QuickMenuAction::SetMousePolicy(0)),
-        ("Absolute", d.mouse_policy == 1, d.is_local_loopback || d.view_only, QuickMenuAction::SetMousePolicy(1)),
-        ("Relative", d.mouse_policy == 2, d.is_local_loopback || d.view_only, QuickMenuAction::SetMousePolicy(2)),
-        ("Unlock", d.mouse_locked, d.view_only, QuickMenuAction::UnlockMouse),
+        (aud_lbl, !d.audio_muted, false, QuickMenuAction::ToggleAudio),
+        (mic_lbl, d.mic_enabled && d.mic_supported, !d.mic_supported, QuickMenuAction::ToggleMic),
+        (key_lbl, d.forward_keys, d.is_local_loopback || d.view_only, QuickMenuAction::ToggleForwardKeys),
     ];
     for (i, (lbl, act, dis, action)) in r4_items.iter().enumerate() {
-        let bx = ctrl_x + i as u32 * (w4 + gap);
-        let bw = if i == 3 { width - pad - bx } else { w4 };
+        let bx = ctrl_x + i as u32 * (w3 + gap);
+        let bw = if i == 2 { width - pad - bx } else { w3 };
         draw_button(
             &mut rgba,
             width,
@@ -1064,17 +1130,47 @@ pub fn render_clickable_quick_menu(d: &QuickMenuOverlayData) -> (OverlaySurface,
         );
     }
 
-    draw_hline(&mut rgba, width, height, pad, 214, inner_w, [44, 58, 82, 220]);
+    // Row 5: Mouse Mode
+    let r5 = 212u32;
+    draw_text(&mut rgba, width, height, label_x, r5 + 11, "MOUSE MODE", label_fg);
+    let r5_items = [
+        ("Auto", d.mouse_policy == 0, d.is_local_loopback || d.view_only, QuickMenuAction::SetMousePolicy(0)),
+        ("Absolute", d.mouse_policy == 1, d.is_local_loopback || d.view_only, QuickMenuAction::SetMousePolicy(1)),
+        ("Relative", d.mouse_policy == 2, d.is_local_loopback || d.view_only, QuickMenuAction::SetMousePolicy(2)),
+        ("Unlock", d.mouse_locked, d.view_only, QuickMenuAction::UnlockMouse),
+    ];
+    for (i, (lbl, act, dis, action)) in r5_items.iter().enumerate() {
+        let bx = ctrl_x + i as u32 * (w4 + gap);
+        let bw = if i == 3 { width - pad - bx } else { w4 };
+        draw_button(
+            &mut rgba,
+            width,
+            height,
+            &mut buttons,
+            bx,
+            r5,
+            bw,
+            30,
+            lbl,
+            *act,
+            *dis,
+            false,
+            d.hovered,
+            *action,
+        );
+    }
 
-    // Row 5: Monitors & Windows
-    draw_text(&mut rgba, width, height, label_x, 228, "MONITORS & WINDOWS", label_fg);
+    draw_hline(&mut rgba, width, height, pad, 252, inner_w, [44, 58, 82, 220]);
+
+    // Row 6: Monitors & Windows
+    draw_text(&mut rgba, width, height, label_x, 266, "MONITORS & WINDOWS", label_fg);
     draw_button(
         &mut rgba,
         width,
         height,
         &mut buttons,
         width - pad - 82,
-        220,
+        258,
         82,
         24,
         "Refresh",
@@ -1092,7 +1188,7 @@ pub fn render_clickable_quick_menu(d: &QuickMenuOverlayData) -> (OverlaySurface,
             &d.active_target_label
         };
         let text = truncate_ascii(fallback, 66);
-        draw_text(&mut rgba, width, height, label_x, 258, &text, [175, 190, 210, 255]);
+        draw_text(&mut rgba, width, height, label_x, 296, &text, [175, 190, 210, 255]);
     } else {
         let shown = d.monitors.len().min(4);
         let cw = (inner_w - gap * (shown.saturating_sub(1) as u32)) / shown as u32;
@@ -1105,7 +1201,7 @@ pub fn render_clickable_quick_menu(d: &QuickMenuOverlayData) -> (OverlaySurface,
                 height,
                 &mut buttons,
                 bx,
-                250,
+                288,
                 bw,
                 28,
                 name,
@@ -1130,7 +1226,7 @@ pub fn render_clickable_quick_menu(d: &QuickMenuOverlayData) -> (OverlaySurface,
                 height,
                 &mut buttons,
                 bx,
-                284,
+                322,
                 bw,
                 28,
                 name,
@@ -1310,13 +1406,24 @@ pub fn render_toast_overlay(title: &str, detail: &str, accent: [u8; 4]) -> Overl
 /// Rasterize a crisp translucent HUD overlay image (`RGBA8`) for the active stream.
 pub fn render_stats_overlay(d: &StatsOverlayData) -> OverlaySurface {
     let latency_tag = if d.low_latency_mode { "Low-Lat" } else { "Smooth" };
+    let cas_tag = if d.crisp_text { " [CAS]" } else { "" };
     let line1 = format!(
-        "REACH | {} | {} {} [{}] | {}",
-        d.path_label, d.presenter_label, latency_tag, d.present_mode_label, d.color_path_label
+        "REACH | {} | {} {} [{}] | {}{}",
+        d.path_label, d.presenter_label, latency_tag, d.present_mode_label, d.color_path_label, cas_tag
     );
+    let br_part = if d.bitrate_mbps > 0.01 || d.target_bitrate_mbps > 0.01 {
+        format!(" | {:.1}/{:.0} Mbps", d.bitrate_mbps, d.target_bitrate_mbps)
+    } else {
+        String::new()
+    };
     let line2 = format!(
-        "{} {} {}x{} | {} fps | dec {:.2}/{:.2}ms",
+        "{} {} {}x{} | {} fps{br_part} | dec {:.2}/{:.2}ms",
         d.decoder_name, d.codec_label, d.width, d.height, d.fps, d.dec_p50_ms, d.dec_p99_ms
+    );
+    let total_ms = d.cap_ms + d.enc_ms + d.net_ms + d.dec_p50_ms + d.present_ms;
+    let line_pipe = format!(
+        "Pipeline: cap {:.1} -> enc {:.1} -> net {:.1} -> dec {:.1} -> prs {:.1}ms (tot {:.1}ms)",
+        d.cap_ms, d.enc_ms, d.net_ms, d.dec_p50_ms, d.present_ms, total_ms
     );
     let frozen_tag = if d.resize_frozen { " [ASPECT-HOLD]" } else { "" };
     let line3 = format!(
@@ -1329,6 +1436,7 @@ pub fn render_stats_overlay(d: &StatsOverlayData) -> OverlaySurface {
     let lines = [
         (line1.as_str(), [145u8, 240, 175, 255]),
         (line2.as_str(), [242u8, 246, 252, 255]),
+        (line_pipe.as_str(), [196u8, 181, 253, 255]),
         (line3.as_str(), [150u8, 215, 255, 255]),
         (line4.as_str(), [215u8, 232, 180, 255]),
         (line5.as_str(), [175u8, 185, 200, 235]),
@@ -1341,7 +1449,7 @@ pub fn render_stats_overlay(d: &StatsOverlayData) -> OverlaySurface {
     } else {
         [100u8, 165, 245, 245]
     };
-    render_card_lines(&lines, accent, 48, OverlayPlacement::TopLeft)
+    render_card_lines(&lines, accent, 54, OverlayPlacement::TopLeft)
 }
 
 fn draw_text(
@@ -1516,6 +1624,13 @@ mod tests {
             fps: 60,
             dec_p50_ms: 0.42,
             dec_p99_ms: 0.91,
+            cap_ms: 1.2,
+            enc_ms: 2.4,
+            net_ms: 0.7,
+            present_ms: 0.5,
+            bitrate_mbps: 24.5,
+            target_bitrate_mbps: 30.0,
+            crisp_text: true,
             rtt_ms: 1.4,
             fec_recovered: 3,
             fec_lost: 0,
@@ -1540,6 +1655,9 @@ mod tests {
             target_fps: 30,
             stream_fps: 30,
             low_latency_mode: true,
+            crisp_text: true,
+            codec_pref: 0,
+            codec_supported: [true, true, true],
             live_resize: true,
             audio_muted: false,
             mic_supported: true,
@@ -1641,6 +1759,9 @@ mod tests {
             target_fps: 60,
             stream_fps: 60,
             low_latency_mode: true,
+            crisp_text: true,
+            codec_pref: 2,
+            codec_supported: [true, true, true],
             live_resize: true,
             audio_muted: false,
             mic_supported: true,
@@ -1662,7 +1783,15 @@ mod tests {
         });
         assert_eq!(layout.width, surf.width);
         assert_eq!(layout.height, surf.height);
-        assert!(layout.buttons.len() >= 18);
+        assert!(layout.buttons.len() >= 22);
+        assert!(
+            layout.buttons.iter().any(|b| b.action == QuickMenuAction::ToggleCrispText),
+            "quick menu should expose Crisp Text toggle"
+        );
+        assert!(
+            layout.buttons.iter().any(|b| b.action == QuickMenuAction::SetVideoCodec(1)),
+            "quick menu should expose live codec buttons"
+        );
 
         for (i, a) in layout.buttons.iter().enumerate() {
             assert!(a.x + a.w <= layout.width);

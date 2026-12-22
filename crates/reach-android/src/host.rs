@@ -1308,6 +1308,30 @@ async fn handle_incoming_conn(
                         message: "Direct app launching is not supported on Android hosts.".into(),
                     });
                 }
+                ClientMsg::SetVideoCodec { codec } => {
+                    let next = match codec {
+                        Some(req) if host_codecs.contains(&req) => req,
+                        Some(_) => continue,
+                        None => choose_android_host_codec(&host_codecs, &caps.codecs),
+                    };
+                    let mut st = stream.lock().unwrap();
+                    if st.codec != next {
+                        st.codec = next;
+                        st.stream_gen = st.stream_gen.wrapping_add(1);
+                        st.force_keyframe = true;
+                        st.abr.on_stream_reset();
+                        let _ = msg_tx.send(HostMsg::StreamStart {
+                            stream_gen: st.stream_gen,
+                            codec: st.codec,
+                            width: st.width,
+                            height: st.height,
+                            refresh_mhz: st.refresh_mhz,
+                        });
+                        if let Ok(mut s) = snapshot.lock() {
+                            s.stream_codec = codec_to_str(st.codec).into();
+                        }
+                    }
+                }
                 ClientMsg::Goodbye => {
                     sess_stop.store(true, Ordering::Relaxed);
                     break;

@@ -47,7 +47,8 @@ cbuffer PresenterParams : register(b0) {
     uint   color_space;
     float  max_nits;
     float2 uv_scale;
-    float2 _pad;
+    float  sharpness;
+    float  _pad;
 };
 
 SamplerState samp : register(s0);
@@ -88,6 +89,84 @@ VsOut vs_main(uint vid : SV_VertexID) {
     return o;
 }
 
+float3 sample_video_rgb(float2 s_uv) {
+    if (mode == 0u) {
+        float  y_raw  = y_tex.SampleLevel(samp, s_uv, 0.0);
+        float2 uv_raw = uv_tex.SampleLevel(samp, s_uv, 0.0);
+        float y_val = saturate((y_raw - (16.0 / 255.0)) * (255.0 / 219.0));
+        float cb = uv_raw.x - (128.0 / 255.0);
+        float cr = uv_raw.y - (128.0 / 255.0);
+        float r = saturate(y_val + 1.792741 * cr);
+        float g = saturate(y_val - 0.213249 * cb - 0.532909 * cr);
+        float b = saturate(y_val + 2.112402 * cb);
+        return float3(r, g, b);
+    } else if (mode == 3u) {
+        float  y_raw  = y_tex.SampleLevel(samp, s_uv, 0.0);
+        float2 uv_raw = uv_tex.SampleLevel(samp, s_uv, 0.0);
+        float y_val = saturate((y_raw - (64.0 / 1023.0)) * (1023.0 / 876.0));
+        float cb = (uv_raw.x - (512.0 / 1023.0)) * (1023.0 / 896.0);
+        float cr = (uv_raw.y - (512.0 / 1023.0)) * (1023.0 / 896.0);
+        if (color_space == 0u) {
+            float r = saturate(y_val + 1.5748 * cr);
+            float g = saturate(y_val - 0.1873 * cb - 0.4681 * cr);
+            float b = saturate(y_val + 1.8556 * cb);
+            return float3(r, g, b);
+        } else {
+            float r_pq = saturate(y_val + 1.4746 * cr);
+            float g_pq = saturate(y_val - 0.16455 * cb - 0.57135 * cr);
+            float b_pq = saturate(y_val + 1.8814 * cb);
+            if (color_space == 2u) {
+                return float3(r_pq, g_pq, b_pq);
+            } else {
+                float3 lin2020 = pq_eotf(float3(r_pq, g_pq, b_pq)) / max(max_nits, 200.0) * 1.4;
+                float r709 = max(1.6605 * lin2020.r - 0.5876 * lin2020.g - 0.0728 * lin2020.b, 0.0);
+                float g709 = max(-0.1246 * lin2020.r + 1.1329 * lin2020.g - 0.0083 * lin2020.b, 0.0);
+                float b709 = max(-0.0182 * lin2020.r - 0.1006 * lin2020.g + 1.1187 * lin2020.b, 0.0);
+                float3 mapped = float3(r709, g709, b709) / (1.0 + float3(r709, g709, b709));
+                return pow(saturate(mapped), 1.0 / 2.2);
+            }
+        }
+    } else {
+        return bgra_tex.SampleLevel(samp, s_uv, 0.0).rgb;
+    }
+}
+
+float3 cas_sharpen_luma(float3 center, float2 s_uv, float strength) {
+    uint tw = 1u;
+    uint th = 1u;
+    if (mode == 0u || mode == 3u) {
+        y_tex.GetDimensions(tw, th);
+        float2 texel = 1.0 / max(float2(tw, th), float2(1.0, 1.0));
+        float2 uv_max = max(uv_scale - texel * 0.5, float2(0.0, 0.0));
+        float n = y_tex.SampleLevel(samp, clamp(s_uv + float2(0.0, -texel.y), 0.0, uv_max), 0.0);
+        float s = y_tex.SampleLevel(samp, clamp(s_uv + float2(0.0,  texel.y), 0.0, uv_max), 0.0);
+        float w = y_tex.SampleLevel(samp, clamp(s_uv + float2(-texel.x, 0.0), 0.0, uv_max), 0.0);
+        float e = y_tex.SampleLevel(samp, clamp(s_uv + float2( texel.x, 0.0), 0.0, uv_max), 0.0);
+        float c = y_tex.SampleLevel(samp, clamp(s_uv, 0.0, uv_max), 0.0);
+        float mn = min(c, min(min(n, s), min(w, e)));
+        float mx = max(c, max(max(n, s), max(w, e)));
+        float amp = sqrt(saturate(min(mn, 1.0 - mx) / max(mx, 1e-4)));
+        float weight = amp * lerp(-0.125, -0.2, saturate(strength));
+        float sharpened = (c + weight * (n + s + w + e)) / (1.0 + 4.0 * weight);
+        float delta = clamp(sharpened - c, -0.15, 0.15);
+        return saturate(center + delta * strength * 2.0);
+    } else {
+        bgra_tex.GetDimensions(tw, th);
+        float2 texel = 1.0 / max(float2(tw, th), float2(1.0, 1.0));
+        float2 uv_max = max(uv_scale - texel * 0.5, float2(0.0, 0.0));
+        float3 n = bgra_tex.SampleLevel(samp, clamp(s_uv + float2(0.0, -texel.y), 0.0, uv_max), 0.0).rgb;
+        float3 s = bgra_tex.SampleLevel(samp, clamp(s_uv + float2(0.0,  texel.y), 0.0, uv_max), 0.0).rgb;
+        float3 w = bgra_tex.SampleLevel(samp, clamp(s_uv + float2(-texel.x, 0.0), 0.0, uv_max), 0.0).rgb;
+        float3 e = bgra_tex.SampleLevel(samp, clamp(s_uv + float2( texel.x, 0.0), 0.0, uv_max), 0.0).rgb;
+        float3 mn = min(center, min(min(n, s), min(w, e)));
+        float3 mx = max(center, max(max(n, s), max(w, e)));
+        float3 amp = sqrt(saturate(min(mn, 1.0 - mx) / max(mx, 1e-4)));
+        float3 k = amp * lerp(-0.125, -0.2, saturate(strength));
+        float3 out_c = (center + k * (n + s + w + e)) / (1.0 + 4.0 * k);
+        return saturate(lerp(center, out_c, saturate(strength)));
+    }
+}
+
 float4 ps_main(VsOut inp) : SV_TARGET {
     float2 v_span = max(video_rect.zw - video_rect.xy, float2(1e-5, 1e-5));
     float2 v_uv = (inp.uv - video_rect.xy) / v_span;
@@ -95,44 +174,9 @@ float4 ps_main(VsOut inp) : SV_TARGET {
     float3 color = float3(0.04, 0.04, 0.05);
     if (mode != 2u && v_uv.x >= 0.0 && v_uv.x <= 1.0 && v_uv.y >= 0.0 && v_uv.y <= 1.0) {
         float2 s_uv = v_uv * uv_scale;
-        if (mode == 0u) {
-            float  y_raw  = y_tex.SampleLevel(samp, s_uv, 0.0);
-            float2 uv_raw = uv_tex.SampleLevel(samp, s_uv, 0.0);
-            float y_val = saturate((y_raw - (16.0 / 255.0)) * (255.0 / 219.0));
-            float cb = uv_raw.x - (128.0 / 255.0);
-            float cr = uv_raw.y - (128.0 / 255.0);
-            float r = saturate(y_val + 1.792741 * cr);
-            float g = saturate(y_val - 0.213249 * cb - 0.532909 * cr);
-            float b = saturate(y_val + 2.112402 * cb);
-            color = float3(r, g, b);
-        } else if (mode == 3u) {
-            float  y_raw  = y_tex.SampleLevel(samp, s_uv, 0.0);
-            float2 uv_raw = uv_tex.SampleLevel(samp, s_uv, 0.0);
-            float y_val = saturate((y_raw - (64.0 / 1023.0)) * (1023.0 / 876.0));
-            float cb = (uv_raw.x - (512.0 / 1023.0)) * (1023.0 / 896.0);
-            float cr = (uv_raw.y - (512.0 / 1023.0)) * (1023.0 / 896.0);
-            if (color_space == 0u) {
-                float r = saturate(y_val + 1.5748 * cr);
-                float g = saturate(y_val - 0.1873 * cb - 0.4681 * cr);
-                float b = saturate(y_val + 1.8556 * cb);
-                color = float3(r, g, b);
-            } else {
-                float r_pq = saturate(y_val + 1.4746 * cr);
-                float g_pq = saturate(y_val - 0.16455 * cb - 0.57135 * cr);
-                float b_pq = saturate(y_val + 1.8814 * cb);
-                if (color_space == 2u) {
-                    color = float3(r_pq, g_pq, b_pq);
-                } else {
-                    float3 lin2020 = pq_eotf(float3(r_pq, g_pq, b_pq)) / max(max_nits, 200.0) * 1.4;
-                    float r709 = max(1.6605 * lin2020.r - 0.5876 * lin2020.g - 0.0728 * lin2020.b, 0.0);
-                    float g709 = max(-0.1246 * lin2020.r + 1.1329 * lin2020.g - 0.0083 * lin2020.b, 0.0);
-                    float b709 = max(-0.0182 * lin2020.r - 0.1006 * lin2020.g + 1.1187 * lin2020.b, 0.0);
-                    float3 mapped = float3(r709, g709, b709) / (1.0 + float3(r709, g709, b709));
-                    color = pow(saturate(mapped), 1.0 / 2.2);
-                }
-            }
-        } else {
-            color = bgra_tex.SampleLevel(samp, s_uv, 0.0).rgb;
+        color = sample_video_rgb(s_uv);
+        if (sharpness > 0.001 && color_space != 2u) {
+            color = cas_sharpen_luma(color, s_uv, sharpness);
         }
     }
 
@@ -493,6 +537,7 @@ pub struct D3D11Presenter {
     stream_is_hdr_pq: bool,
     swapchain_hdr_passthrough: bool,
     hdr_max_nits: f32,
+    sharpness: f32,
     video_size: (u32, u32),
     content_size: (u32, u32),
     color_path_label: &'static str,
@@ -652,12 +697,21 @@ impl D3D11Presenter {
             stream_is_hdr_pq: false,
             swapchain_hdr_passthrough: false,
             hdr_max_nits: 1000.0,
+            sharpness: 0.35,
             video_size: (0, 0),
             content_size: (0, 0),
             color_path_label: "Init",
         };
         p.create_backbuffer_rtv()?;
         Ok(p)
+    }
+
+    pub fn set_crisp_text(&mut self, enabled: bool) {
+        self.sharpness = if enabled { 0.35 } else { 0.0 };
+    }
+
+    pub fn crisp_text(&self) -> bool {
+        self.sharpness > 0.001
     }
 
     pub fn device(&self) -> ID3D11Device {
@@ -1155,7 +1209,8 @@ impl D3D11Presenter {
             color_space: color_space_id,
             max_nits: self.hdr_max_nits,
             uv_scale,
-            _pad: [0.0; 2],
+            sharpness: self.sharpness,
+            _pad: 0.0,
         };
 
         let (y_srv, uv_srv) = match self.active_source {

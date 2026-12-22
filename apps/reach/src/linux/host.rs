@@ -37,7 +37,7 @@ use super::hyprland::{monitors_to_entries, HyprlandIpc, HyprlandVirtualDisplay};
 use super::uinput::{create_linux_gamepad_backend, LinuxInputInjector};
 use crate::hyprland_proto::HyprResizePlanner;
 use crate::identity;
-use crate::state::{ActivePairingUi, HostSettings, SharedHandle};
+use crate::state::{ActivePairingUi, HostSettings, NetSimPreset, SharedHandle};
 
 pub struct LinuxHostAuth {
     pub store: TrustedPeerStore,
@@ -932,6 +932,7 @@ async fn handle_session(
     let client_hdr_supported = Arc::new(AtomicBool::new(false));
     let client_hdr_enabled = Arc::new(AtomicBool::new(false));
     let requested_target: Arc<Mutex<Option<CaptureTarget>>> = Arc::new(Mutex::new(None));
+    let requested_codec_pref: Arc<Mutex<Option<Option<Codec>>>> = Arc::new(Mutex::new(None));
     let list_sources_now = Arc::new(AtomicBool::new(false));
     let capture_cursor = Arc::new(AtomicBool::new(!caps.cursor_forwarding));
 
@@ -1034,6 +1035,7 @@ async fn handle_session(
         let client_hdr_supported = client_hdr_supported.clone();
         let client_hdr_enabled = client_hdr_enabled.clone();
         let requested_target_ctrl = requested_target.clone();
+        let requested_codec_ctrl = requested_codec_pref.clone();
         let list_sources_ctrl = list_sources_now.clone();
         let capture_cursor_ctrl = capture_cursor.clone();
         let active_perms_ctrl = active_perms.clone();
@@ -1066,6 +1068,9 @@ async fn handle_session(
                             }
                             client_hdr_supported.store(hdr_p010_supported, Ordering::Relaxed);
                             client_hdr_enabled.store(hdr_enabled, Ordering::Relaxed);
+                        }
+                        ClientMsg::SetVideoCodec { codec } => {
+                            *requested_codec_ctrl.lock().unwrap() = Some(codec);
                         }
                         ClientMsg::ListCaptureSources => {
                             list_sources_ctrl.store(true, Ordering::Relaxed);
@@ -1271,6 +1276,7 @@ async fn handle_session(
         let mouse_policy = mouse_policy.clone();
         let target_mon_rect = target_mon_rect.clone();
         let capture_cursor = capture_cursor.clone();
+        let client_codecs = caps.codecs.clone();
         std::thread::Builder::new()
             .name("reach-linux-host-enc".into())
             .spawn(move || {
@@ -1280,6 +1286,9 @@ async fn handle_session(
                     settings,
                     initial_display,
                     requested_codec,
+                    host_codecs,
+                    client_codecs,
+                    requested_codec_pref,
                     epoch,
                     sess_stop.clone(),
                     master_stop,
@@ -1457,7 +1466,10 @@ fn capture_encode_loop(
     shared: SharedHandle,
     settings: HostSettings,
     initial_display: DisplayRequest,
-    requested_codec: Codec,
+    mut requested_codec: Codec,
+    host_codecs: Vec<Codec>,
+    client_codecs: Vec<Codec>,
+    requested_codec_pref: Arc<Mutex<Option<Option<Codec>>>>,
     epoch: Instant,
     sess_stop: Arc<AtomicBool>,
     master_stop: Arc<AtomicBool>,
@@ -1643,6 +1655,7 @@ fn capture_encode_loop(
     let mut last_bp_kf_at = Instant::now() - Duration::from_secs(1);
     let mut bits = Vec::with_capacity(512 * 1024);
     let mut dgram_buf = Vec::with_capacity(1500);
+    let mut h_cap = Histogram::<u64>::new_with_bounds(1, 10_000_000, 3)?;
     let mut h_enc = Histogram::<u64>::new_with_bounds(1, 10_000_000, 3)?;
     let mut sent_frames = 0u64;
     let mut dropped_bp = 0u64;
@@ -1712,6 +1725,7 @@ fn capture_encode_loop(
                                         stream_gen = stream_gen.wrapping_add(1);
                                         gen_frames = 0;
                                         pending_bp_kf = false;
+                                        abr.on_stream_reset();
                                         force_keyframe.store(true, Ordering::Relaxed);
                                         let _ = msg_tx.send(HostMsg::StreamStart {
                                             stream_gen,
@@ -1816,10 +1830,67 @@ fn capture_encode_loop(
             }
         }
 
+        if let Some(codec_pref) = requested_codec_pref.lock().unwrap().take() {
+            let next_codec = match codec_pref {
+                Some(c) if host_codecs.contains(&c) => c,
+                Some(c) => {
+                    tracing::warn!("Linux host does not support requested codec {c:?}; keeping {actual_codec:?}");
+                    requested_codec
+                }
+                None => choose_linux_codec(&settings, &client_codecs, &host_codecs),
+            };
+            if next_codec != requested_codec {
+                let next_hdr = settings.hdr_p010
+                    && client_hdr_supported.load(Ordering::Relaxed)
+                    && client_hdr_enabled.load(Ordering::Relaxed)
+                    && next_codec != Codec::H264
+                    && !hdr_init_failed;
+                match build_linux_enc(
+                    next_codec,
+                    cur_w,
+                    cur_h,
+                    cur_fps,
+                    abr.current_bps(),
+                    next_hdr,
+                ) {
+                    Ok((new_enc, hdr_ok)) => {
+                        let prev = actual_codec;
+                        enc = new_enc;
+                        requested_codec = next_codec;
+                        active_hdr_p010 = hdr_ok;
+                        actual_codec = enc.codec();
+                        stream_gen = stream_gen.wrapping_add(1);
+                        gen_frames = 0;
+                        pending_bp_kf = false;
+                        abr.on_stream_reset();
+                        force_keyframe.store(true, Ordering::Relaxed);
+                        tracing::info!("live switched Linux host codec {prev:?} -> {actual_codec:?}");
+                        let _ = msg_tx.send(HostMsg::StreamStart {
+                            stream_gen,
+                            codec: actual_codec,
+                            width: cur_w,
+                            height: cur_h,
+                            refresh_mhz: cur_fps * 1000,
+                        });
+                        send_color_info(&msg_tx, stream_gen, active_hdr_p010);
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "live Linux codec switch {actual_codec:?} -> {next_codec:?} failed ({e:#}); keeping {actual_codec:?}"
+                        );
+                    }
+                }
+            }
+        }
+
         if last_abr_tick.elapsed() >= Duration::from_millis(120) {
             last_abr_tick = Instant::now();
             if settings.adaptive_bitrate {
                 let path = crate::net_cfg::describe_connection_path(&conn);
+                abr.set_direct_path(
+                    settings.net_sim == NetSimPreset::Off
+                        && path.kind == crate::net_cfg::PathKind::Direct,
+                );
                 if path.rtt_ms > 0.0 {
                     abr.on_rtt_ms(path.rtt_ms);
                 }
@@ -1836,7 +1907,10 @@ fn capture_encode_loop(
         let frame = if let Some(f) = pending_first.take() {
             f
         } else {
-            capturer.capture_frame()?
+            let t_cap0 = Instant::now();
+            let f = capturer.capture_frame()?;
+            let _ = h_cap.record(t_cap0.elapsed().as_micros().max(1) as u64);
+            f
         };
 
         let fw = (frame.width & !1).max(64);
@@ -1872,6 +1946,7 @@ fn capture_encode_loop(
             stream_gen = stream_gen.wrapping_add(1);
             gen_frames = 0;
             pending_bp_kf = false;
+            abr.on_stream_reset();
             force_keyframe.store(true, Ordering::Relaxed);
             let _ = msg_tx.send(HostMsg::StreamStart {
                 stream_gen,
@@ -1911,8 +1986,7 @@ fn capture_encode_loop(
 
         let cap_ts = epoch.elapsed().as_micros() as u64;
         let t_enc0 = Instant::now();
-        let req_kf =
-            force_keyframe.swap(false, Ordering::Relaxed) || gen_frames == 4 || promote_bp_kf;
+        let req_kf = force_keyframe.swap(false, Ordering::Relaxed) || promote_bp_kf;
         let is_kf = enc.encode_frame(&frame, req_kf, &mut bits)?;
         let _ = h_enc.record(t_enc0.elapsed().as_micros().max(1) as u64);
 
@@ -1987,17 +2061,28 @@ fn capture_encode_loop(
         if last_report.elapsed() >= Duration::from_secs(1) {
             let secs = last_report.elapsed().as_secs_f64();
             let mbps = sent_bytes as f64 * 8.0 / 1e6 / secs;
-            let p50 = h_enc.value_at_quantile(0.5) as f64 / 1e3;
-            let p99 = h_enc.value_at_quantile(0.99) as f64 / 1e3;
+            let cap_p50_us = h_cap.value_at_quantile(0.5).min(u32::MAX as u64) as u32;
+            let enc_p50_us = h_enc.value_at_quantile(0.5).min(u32::MAX as u64) as u32;
+            let enc_p99_us = h_enc.value_at_quantile(0.99).min(u32::MAX as u64) as u32;
+            let p50 = enc_p50_us as f64 / 1e3;
+            let p99 = enc_p99_us as f64 / 1e3;
+            let _ = msg_tx.send(HostMsg::HostPipelineStats {
+                capture_p50_us: cap_p50_us,
+                encode_p50_us: enc_p50_us,
+                encode_p99_us: enc_p99_us,
+                target_kbps: (abr.current_bps() / 1000).min(u32::MAX as u64) as u32,
+                sent_kbps: (mbps * 1000.0).max(0.0).min(u32::MAX as f64) as u32,
+            });
             let path = crate::net_cfg::describe_connection_path(&conn);
             let line = format!(
-                "[{}] {:?} {cur_w}x{cur_h}@{cur_fps}Hz ({} -> {}) | {sent_frames} fps {mbps:.1} Mbps (target {:.1}M fec {:.0}%) | enc p50 {p50:.2}ms p99 {p99:.2}ms | bp-drops {dropped_bp}",
+                "[{}] {:?} {cur_w}x{cur_h}@{cur_fps}Hz ({} -> {}) | {sent_frames} fps {mbps:.1} Mbps (target {:.1}M fec {:.0}%) | cap p50 {:.2}ms enc p50 {p50:.2}ms p99 {p99:.2}ms | bp-drops {dropped_bp}",
                 path.short_badge,
                 actual_codec,
                 frame.capture_path,
                 enc.backend_name(),
                 abr.current_bps() as f64 / 1e6,
                 parity_permille as f64 / 10.0,
+                cap_p50_us as f64 / 1e3,
             );
             reach_log::set_section("Live Linux Host Stream", &line);
             if let Ok(mut g) = shared.lock() {
@@ -2008,6 +2093,7 @@ fn capture_encode_loop(
             sent_frames = 0;
             sent_bytes = 0;
             dropped_bp = 0;
+            h_cap.reset();
             h_enc.reset();
             last_report = Instant::now();
         }

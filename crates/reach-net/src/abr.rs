@@ -28,6 +28,8 @@ impl Default for AbrConfig {
 const MIN_RTT_WINDOW: Duration = Duration::from_secs(20);
 const MIN_RTT_WINDOW_CAP: usize = 256;
 const CONGESTION_CEILING_TTL: Duration = Duration::from_secs(25);
+const LAN_CONGESTION_CEILING_TTL: Duration = Duration::from_secs(6);
+const STREAM_RESET_GRACE: Duration = Duration::from_millis(300);
 
 pub struct AbrController {
     cfg: AbrConfig,
@@ -36,6 +38,8 @@ pub struct AbrController {
     rtt_window: VecDeque<(Instant, f64)>,
     min_rtt_ms: Option<f64>,
     smoothed_rtt_ms: Option<f64>,
+    direct_path: bool,
+    resize_grace_until: Option<Instant>,
     bp_drops_window: u64,
     kf_reqs_window: u64,
     consecutive_delay_ticks: u32,
@@ -58,6 +62,8 @@ impl AbrController {
             rtt_window: VecDeque::with_capacity(64),
             min_rtt_ms: None,
             smoothed_rtt_ms: None,
+            direct_path: false,
+            resize_grace_until: None,
             bp_drops_window: 0,
             kf_reqs_window: 0,
             consecutive_delay_ticks: 0,
@@ -68,6 +74,41 @@ impl AbrController {
             last_fec_decay: now,
             state_label: "steady",
         }
+    }
+
+    pub fn set_direct_path(&mut self, direct: bool) {
+        self.direct_path = direct;
+    }
+
+    pub fn is_direct_lan(&self) -> bool {
+        self.direct_path && self.min_rtt_ms.is_some_and(|m| m < 8.0)
+    }
+
+    fn effective_min_bps(&self) -> u64 {
+        if self.is_direct_lan() {
+            (self.cfg.max_bps * 40 / 100)
+                .clamp(self.cfg.min_bps, 12_000_000.min(self.cfg.max_bps))
+        } else {
+            self.cfg.min_bps
+        }
+    }
+
+    /// Notify ABR that a new encoder generation / resize / codec switch just occurred.
+    /// Absorbs transient IDR keyframe bursts for 300 ms and restores headroom on Direct LAN.
+    pub fn notify_stream_reset(&mut self, now: Instant) {
+        self.resize_grace_until = Some(now + STREAM_RESET_GRACE);
+        self.bp_drops_window = 0;
+        self.kf_reqs_window = 0;
+        self.consecutive_delay_ticks = 0;
+        if self.is_direct_lan() {
+            self.congestion_bps = None;
+            let floor = (self.cfg.max_bps / 2).max(self.effective_min_bps());
+            self.current_bps = self.current_bps.max(floor).min(self.cfg.max_bps);
+        }
+    }
+
+    pub fn on_stream_reset(&mut self) {
+        self.notify_stream_reset(Instant::now());
     }
 
     pub fn current_bps(&self) -> u64 {
@@ -131,17 +172,36 @@ impl AbrController {
         });
     }
 
-    pub fn on_backpressure_drop(&mut self) {
+    pub fn on_backpressure_drop_at(&mut self, now: Instant) {
+        if self.resize_grace_until.is_some_and(|u| now < u) {
+            return;
+        }
         self.bp_drops_window += 1;
     }
 
-    pub fn on_keyframe_request(&mut self) {
+    pub fn on_backpressure_drop(&mut self) {
+        self.on_backpressure_drop_at(Instant::now());
+    }
+
+    pub fn on_keyframe_request_at(&mut self, now: Instant) {
+        if self.resize_grace_until.is_some_and(|u| now < u) {
+            return;
+        }
         self.kf_reqs_window += 1;
+    }
+
+    pub fn on_keyframe_request(&mut self) {
+        self.on_keyframe_request_at(Instant::now());
     }
 
     /// Evaluate once per control tick; returns `Some(new_bps)` when the encoder bitrate should update.
     pub fn tick(&mut self, now: Instant) -> Option<u64> {
         self.prune_rtt_window(now);
+        let in_grace = self.resize_grace_until.is_some_and(|u| now < u);
+        if in_grace {
+            self.bp_drops_window = 0;
+            self.kf_reqs_window = 0;
+        }
         let qdelay = self.queue_delay_ms();
         if qdelay > 35.0 {
             self.consecutive_delay_ticks = self.consecutive_delay_ticks.saturating_add(1);
@@ -149,6 +209,8 @@ impl AbrController {
             self.consecutive_delay_ticks = 0;
         }
 
+        let is_lan = self.is_direct_lan();
+        let eff_min = self.effective_min_bps();
         let bp_signal = self.bp_drops_window > 0;
         let kf_signal = self.kf_reqs_window > 0;
         let loss_signal = bp_signal || kf_signal;
@@ -162,18 +224,26 @@ impl AbrController {
             };
             if now.saturating_duration_since(self.last_decrease) >= cooldown {
                 let prev = self.current_bps;
-                let factor = if bp_signal {
+                let factor = if is_lan {
+                    if bp_signal {
+                        85
+                    } else if kf_signal {
+                        92
+                    } else {
+                        88
+                    }
+                } else if bp_signal {
                     75
                 } else if kf_signal {
                     88
                 } else {
                     85
                 };
-                self.current_bps = (self.current_bps * factor / 100).max(self.cfg.min_bps);
+                self.current_bps = (self.current_bps * factor / 100).max(eff_min);
                 if loss_signal {
                     self.congestion_bps = Some(
                         self.congestion_bps
-                            .map_or(prev, |c| c.min(prev).max(self.cfg.min_bps)),
+                            .map_or(prev, |c| c.min(prev).max(eff_min)),
                     );
                     self.last_congestion_at = now;
                     self.fec_parity_permille = (self.fec_parity_permille + 25).min(200);
@@ -194,9 +264,17 @@ impl AbrController {
 
         // Healthy path: hold briefly after backoff, decay FEC gently, and probe upward carefully
         // near the last known congestion ceiling so we don't oscillate straight into a cliff.
-        if now.saturating_duration_since(self.last_decrease) >= Duration::from_secs(2)
-            && qdelay < 20.0
-        {
+        let hold_after_dec = if is_lan {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_secs(2)
+        };
+        let ceiling_ttl = if is_lan {
+            LAN_CONGESTION_CEILING_TTL
+        } else {
+            CONGESTION_CEILING_TTL
+        };
+        if now.saturating_duration_since(self.last_decrease) >= hold_after_dec && qdelay < 20.0 {
             if now.saturating_duration_since(self.last_fec_decay) >= Duration::from_secs(2)
                 && self.fec_parity_permille > 100
             {
@@ -204,14 +282,14 @@ impl AbrController {
                 self.last_fec_decay = now;
             }
             if self.congestion_bps.is_some()
-                && now.saturating_duration_since(self.last_congestion_at) >= CONGESTION_CEILING_TTL
+                && now.saturating_duration_since(self.last_congestion_at) >= ceiling_ttl
             {
                 self.congestion_bps = None;
             }
             let near_ceiling = self
                 .congestion_bps
                 .is_some_and(|c| self.current_bps >= c * 85 / 100);
-            let probe_interval = if near_ceiling {
+            let probe_interval = if near_ceiling && !is_lan {
                 Duration::from_secs(3)
             } else {
                 Duration::from_secs(1)
@@ -219,7 +297,13 @@ impl AbrController {
             if now.saturating_duration_since(self.last_increase) >= probe_interval {
                 self.last_increase = now;
                 if self.current_bps < self.cfg.max_bps {
-                    let step = if near_ceiling {
+                    let step = if is_lan {
+                        if near_ceiling {
+                            1_500_000
+                        } else {
+                            (self.current_bps / 4).max(3_000_000)
+                        }
+                    } else if near_ceiling {
                         500_000
                     } else {
                         (self.current_bps / 8).max(1_500_000)
@@ -242,6 +326,73 @@ impl AbrController {
             }
         }
         None
+    }
+}
+
+/// Rolling minimum-RTT clock offset estimator converting `Ping`/`Pong` exchanges into
+/// approximate one-way network transit latency for the Stats HUD pipeline breakdown.
+#[derive(Debug, Default)]
+pub struct ClockSyncEstimator {
+    samples: VecDeque<(Instant, u64, i64)>,
+}
+
+impl ClockSyncEstimator {
+    const WINDOW: Duration = Duration::from_secs(20);
+    const CAP: usize = 32;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record a `Pong` sample (`client_sent_us`, `host_ts_us`, `client_now_us`) and return RTT in ms.
+    pub fn on_pong(
+        &mut self,
+        client_sent_us: u64,
+        host_ts_us: u64,
+        client_now_us: u64,
+        now: Instant,
+    ) -> f64 {
+        let rtt_us = client_now_us.saturating_sub(client_sent_us);
+        let mid_client_us = client_sent_us.saturating_add(rtt_us / 2);
+        let offset_us = (mid_client_us as i64).wrapping_sub(host_ts_us as i64);
+        while let Some(&(ts, _, _)) = self.samples.front() {
+            if now.saturating_duration_since(ts) > Self::WINDOW {
+                self.samples.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.samples.len() >= Self::CAP {
+            self.samples.pop_front();
+        }
+        self.samples.push_back((now, rtt_us, offset_us));
+        rtt_us as f64 / 1e3
+    }
+
+    /// Estimate one-way network transit latency in milliseconds.
+    pub fn estimate_net_ms(
+        &self,
+        capture_ts_us: u64,
+        client_arrival_us: u64,
+        host_encode_us: u32,
+        fallback_rtt_ms: f64,
+    ) -> f64 {
+        let fallback = (fallback_rtt_ms * 0.5).max(0.1);
+        let Some(&(_, _, best_offset_us)) = self.samples.iter().min_by_key(|&&(_, rtt, _)| rtt)
+        else {
+            return fallback;
+        };
+        let one_way_plus_enc_us =
+            (client_arrival_us as i64).saturating_sub((capture_ts_us as i64).wrapping_add(best_offset_us));
+        let net_us = one_way_plus_enc_us.saturating_sub(host_encode_us as i64);
+        if net_us < 0 {
+            return (fallback_rtt_ms * 0.4).max(0.05);
+        }
+        let ms = net_us as f64 / 1e3;
+        if !ms.is_finite() || ms > 500.0 {
+            return fallback;
+        }
+        ms.max((fallback_rtt_ms * 0.4).max(0.05))
     }
 }
 
@@ -447,5 +598,95 @@ mod tests {
             let _ = capped.should_drop(1200, t0);
         }
         assert!(capped.dropped_cap > 400);
+    }
+
+    #[test]
+    fn direct_lan_keeps_higher_floor_and_recovers_fast() {
+        let mut abr = AbrController::new(AbrConfig {
+            min_bps: 4_000_000,
+            max_bps: 30_000_000,
+            initial_bps: 30_000_000,
+        });
+        let t0 = Instant::now();
+        abr.set_direct_path(true);
+        abr.on_rtt_ms_at(1.8, t0);
+        assert!(abr.is_direct_lan());
+
+        // Hammer backpressure repeatedly: floor stays at 12 Mbps (40% of 30 Mbps).
+        for i in 0..20 {
+            let now = t0 + Duration::from_secs(i);
+            abr.on_rtt_ms_at(1.8, now);
+            abr.on_backpressure_drop_at(now);
+            let _ = abr.tick(now);
+        }
+        assert!(
+            abr.current_bps() >= 12_000_000,
+            "Direct LAN floor should stay >= 12 Mbps, got {}",
+            abr.current_bps()
+        );
+
+        // Recovery starts after 1s hold, climbs carefully near the 6s congestion ceiling,
+        // then ramps quickly back to 30 Mbps once the ceiling expires.
+        let t_rec = t0 + Duration::from_secs(21);
+        for s in 0..=8 {
+            let now = t_rec + Duration::from_secs(s);
+            abr.on_rtt_ms_at(1.8, now);
+            let _ = abr.tick(now);
+            if s == 2 {
+                assert!(
+                    abr.current_bps() > 12_000_000,
+                    "Direct LAN should begin recovering promptly, got {}",
+                    abr.current_bps()
+                );
+            }
+        }
+        assert_eq!(abr.current_bps(), 30_000_000);
+    }
+
+    #[test]
+    fn stream_reset_grace_window_ignores_resize_burst() {
+        let mut abr = AbrController::new(AbrConfig {
+            min_bps: 4_000_000,
+            max_bps: 30_000_000,
+            initial_bps: 30_000_000,
+        });
+        let t0 = Instant::now();
+        abr.set_direct_path(true);
+        abr.on_rtt_ms_at(2.0, t0);
+        abr.notify_stream_reset(t0);
+
+        // Backpressure and keyframe requests inside the 300 ms grace window are absorbed.
+        let inside = t0 + Duration::from_millis(120);
+        abr.on_backpressure_drop_at(inside);
+        abr.on_keyframe_request_at(inside);
+        assert!(abr.tick(inside).is_none());
+        assert_eq!(abr.current_bps(), 30_000_000);
+
+        // After grace window expires, real loss triggers backoff normally.
+        let after = t0 + Duration::from_millis(350);
+        abr.on_backpressure_drop_at(after);
+        let next = abr.tick(after).expect("should react after grace window");
+        assert!(next < 30_000_000);
+        assert!(next >= 12_000_000);
+    }
+
+    #[test]
+    fn clock_sync_estimator_removes_arbitrary_clock_offset() {
+        let mut est = ClockSyncEstimator::new();
+        let t0 = Instant::now();
+        // Host clock is 500s behind client clock; RTT is 2.0ms (1.0ms each way).
+        let host_offset = 500_000_000u64;
+        let rtt = est.on_pong(host_offset + 10_000, 11_000, host_offset + 12_000, t0);
+        assert!((rtt - 2.0).abs() < 0.01);
+
+        // Frame captured at host_ts=20_000, encoded in 5_000us, arrives 1_500us later over network.
+        let capture_ts_us = 20_000;
+        let host_enc_us = 5_000;
+        let client_arrival_us = host_offset + 20_000 + host_enc_us as u64 + 1_500;
+        let net_ms = est.estimate_net_ms(capture_ts_us, client_arrival_us, host_enc_us, rtt);
+        assert!(
+            (net_ms - 1.5).abs() < 0.2,
+            "expected ~1.5ms one-way net latency, got {net_ms}"
+        );
     }
 }

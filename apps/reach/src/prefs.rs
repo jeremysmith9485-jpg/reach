@@ -23,6 +23,8 @@ pub struct UiPrefs {
     pub auto_host_on_launch: bool,
     #[serde(default)]
     pub show_viewer_corner_pill: bool,
+    #[serde(default = "default_true")]
+    pub crisp_text_sharpening: bool,
 }
 
 impl Default for UiPrefs {
@@ -36,6 +38,7 @@ impl Default for UiPrefs {
             start_on_login: false,
             auto_host_on_launch: false,
             show_viewer_corner_pill: false,
+            crisp_text_sharpening: true,
         }
     }
 }
@@ -104,6 +107,7 @@ mod tests {
         assert!(!def.start_on_login);
         assert!(!def.auto_host_on_launch);
         assert!(!def.show_viewer_corner_pill);
+        assert!(def.crisp_text_sharpening);
 
         let mut custom = def;
         custom.set_theme_mode_enum(ThemeMode::HighContrast);
@@ -113,6 +117,7 @@ mod tests {
         custom.start_on_login = true;
         custom.auto_host_on_launch = true;
         custom.show_viewer_corner_pill = true;
+        custom.crisp_text_sharpening = false;
         custom.custom_inbox_dir = Some(dir.join("CustomInbox").to_string_lossy().into_owned());
         custom.save(&path);
 
@@ -132,6 +137,7 @@ mod tests {
         assert!(!legacy.start_on_login);
         assert!(!legacy.auto_host_on_launch);
         assert!(!legacy.show_viewer_corner_pill);
+        assert!(legacy.crisp_text_sharpening);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

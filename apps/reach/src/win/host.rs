@@ -26,7 +26,7 @@ use reach_proto::datagram::{
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 
 use crate::identity;
-use crate::state::{ActivePairingUi, HostSettings, SharedHandle};
+use crate::state::{ActivePairingUi, HostSettings, NetSimPreset, SharedHandle};
 use crate::win::amf::EncoderConfig;
 use crate::win::encoder::{WinEncoderRuntime, WinVideoEncoder};
 use crate::win::capture::{
@@ -376,6 +376,30 @@ fn transport_config() -> QuicTransportConfig {
         .datagram_send_buffer_size(2 << 20)
         .keep_alive_interval(Duration::from_secs(5))
         .build()
+}
+
+fn persist_recent_vdd_mode(shared: &SharedHandle, is_service: bool, w: u32, h: u32) {
+    let to_save = shared.lock().ok().and_then(|mut g| {
+        if g.host_settings.record_recent_vdd_mode(w, h) {
+            Some(g.host_settings.clone())
+        } else {
+            None
+        }
+    });
+    if let Some(updated) = to_save {
+        updated.save(&identity::host_settings_path(is_service));
+    }
+}
+
+fn should_defer_wgc_resize_for_inflight_vdd(
+    frame_dims: (u32, u32),
+    cur_dims: (u32, u32),
+    inflight_target: Option<(u32, u32)>,
+) -> bool {
+    let Some(target) = inflight_target else {
+        return false;
+    };
+    frame_dims != cur_dims && frame_dims != target
 }
 
 fn choose_codec(settings: &HostSettings, client_codecs: &[Codec]) -> Codec {
@@ -1000,13 +1024,17 @@ async fn handle_session(
         && vdd::is_vdd_device_present();
 
     let (target_device, is_virtual, mut solo_guard, mut dpi_guard) = if wants_virtual {
-        if settings.live_resize_virtual {
-            let rw = (initial_display.width & !1).clamp(640, 7680);
-            let rh = (initial_display.height & !1).clamp(480, 4320);
-            let _ = vdd::pipe_command(&format!("SETMODE {rw} {rh} {init_hz}"));
-        }
+        let cached_modes: Vec<(u32, u32)> = shared
+            .lock()
+            .ok()
+            .map(|g| g.host_settings.recent_vdd_modes.clone())
+            .unwrap_or_else(|| settings.recent_vdd_modes.clone());
+        let init_rw = (initial_display.width & !1).clamp(640, 7680);
+        let init_rh = (initial_display.height & !1).clamp(480, 4320);
+        let pref_mode = settings.live_resize_virtual.then_some((init_rw, init_rh));
+        let preseed_hz = init_hz.max(60);
         let guard = if settings.solo_virtual_display && !is_loopback {
-            match SoloGuard::enter_virtual_only() {
+            match SoloGuard::enter_virtual_only_with_modes(&cached_modes, pref_mode, preseed_hz) {
                 Ok(g) => Some(g),
                 Err(e) => {
                     tracing::warn!("could not switch to solo virtual display: {e:#}");
@@ -1014,7 +1042,7 @@ async fn handle_session(
                 }
             }
         } else {
-            match SoloGuard::enter_virtual_extended() {
+            match SoloGuard::enter_virtual_extended_with_modes(&cached_modes, pref_mode, preseed_hz) {
                 Ok(g) => Some(g),
                 Err(e) => {
                     tracing::warn!("could not enable virtual display: {e:#}");
@@ -1027,9 +1055,9 @@ async fn handle_session(
         let mut init_dpi_guard = None;
         if let Some(vd) = vdd::find_virtual_display() {
             if settings.live_resize_virtual {
-                let target_w = (initial_display.width & !1).clamp(640, 7680);
-                let target_h = (initial_display.height & !1).clamp(480, 4320);
-                let vdd_hz = init_hz.max(60);
+                let target_w = init_rw;
+                let target_h = init_rh;
+                let vdd_hz = preseed_hz;
                 if (vd.entry.width, vd.entry.height, vd.entry.refresh_hz)
                     != (target_w, target_h, vdd_hz)
                 {
@@ -1040,7 +1068,11 @@ async fn handle_session(
                                 g.vdd_needs_update = true;
                             }
                         }
+                    } else {
+                        persist_recent_vdd_mode(&shared, is_service, target_w, target_h);
                     }
+                } else {
+                    persist_recent_vdd_mode(&shared, is_service, target_w, target_h);
                 }
             }
             if guard.as_ref().is_some() {
@@ -1183,6 +1215,7 @@ async fn handle_session(
     let client_hdr_enabled = Arc::new(AtomicBool::new(false));
     let active_input_rect = Arc::new(Mutex::new(monitor_rect_for_device(&target_device)));
     let requested_target: Arc<Mutex<Option<CaptureTarget>>> = Arc::new(Mutex::new(None));
+    let requested_codec_pref: Arc<Mutex<Option<Option<Codec>>>> = Arc::new(Mutex::new(None));
     let list_sources_now = Arc::new(AtomicBool::new(false));
     let capture_cursor = Arc::new(AtomicBool::new(!caps.cursor_forwarding));
     let session_file_mgr = shared.lock().ok().and_then(|g| g.file_mgr.clone());
@@ -1340,6 +1373,7 @@ async fn handle_session(
         let host_live_resize = settings.live_resize_virtual;
         let active_input_rect_ctrl = active_input_rect.clone();
         let requested_target_ctrl = requested_target.clone();
+        let requested_codec_ctrl = requested_codec_pref.clone();
         let list_sources_ctrl = list_sources_now.clone();
         let capture_cursor_ctrl = capture_cursor.clone();
         let active_perms_ctrl = active_perms.clone();
@@ -1372,6 +1406,9 @@ async fn handle_session(
                             target_refresh_hz.store(hz, Ordering::Relaxed);
                             client_hdr_supported.store(hdr_p010_supported, Ordering::Relaxed);
                             client_hdr_enabled.store(hdr_enabled, Ordering::Relaxed);
+                        }
+                        ClientMsg::SetVideoCodec { codec } => {
+                            *requested_codec_ctrl.lock().unwrap() = Some(codec);
                         }
                         ClientMsg::ListCaptureSources => {
                             list_sources_ctrl.store(true, Ordering::Relaxed);
@@ -1755,6 +1792,8 @@ async fn handle_session(
         let client_hdr_enabled = client_hdr_enabled.clone();
         let active_input_rect = active_input_rect.clone();
         let requested_target = requested_target.clone();
+        let requested_codec_pref = requested_codec_pref.clone();
+        let client_codecs = caps.codecs.clone();
         let list_sources_now = list_sources_now.clone();
         let initial_scale_permille = initial_display.scale_permille;
         std::thread::Builder::new()
@@ -1767,6 +1806,8 @@ async fn handle_session(
                     target_dev,
                     is_virtual,
                     codec,
+                    client_codecs,
+                    requested_codec_pref,
                     epoch,
                     sess_stop.clone(),
                     master_stop,
@@ -2022,7 +2063,9 @@ fn capture_encode_loop(
     settings: HostSettings,
     target_device: String,
     is_virtual: bool,
-    codec: Codec,
+    mut codec: Codec,
+    client_codecs: Vec<Codec>,
+    requested_codec_pref: Arc<Mutex<Option<Option<Codec>>>>,
     epoch: Instant,
     sess_stop: Arc<AtomicBool>,
     master_stop: Arc<AtomicBool>,
@@ -2177,10 +2220,12 @@ fn capture_encode_loop(
     let mut last_cursor_poll = Instant::now();
     let mut last_sent_policy = MouseModePolicy::Auto;
 
+    let mut h_cap = Histogram::<u64>::new_with_bounds(1, 10_000_000, 3)?;
     let mut h_enc = Histogram::<u64>::new_with_bounds(1, 10_000_000, 3)?;
     let mut sent_frames = 0u64;
     let mut dropped_bp = 0u64;
     let mut sent_bytes = 0u64;
+    let mut static_refine_count: u8 = 0;
     let mut last_report = Instant::now();
     let mut last_rect = target_rect_for(&active_target, &active_device);
     *active_input_rect.lock().unwrap() = last_rect;
@@ -2204,6 +2249,7 @@ fn capture_encode_loop(
         slot: std::sync::Arc<(Mutex<Option<VddResizeJob>>, std::sync::Condvar)>,
         rect_dirty: std::sync::Arc<AtomicBool>,
         settled_mode: std::sync::Arc<Mutex<Option<(u32, u32)>>>,
+        in_flight_target: std::sync::Arc<Mutex<Option<(u32, u32)>>>,
         stop: std::sync::Arc<AtomicBool>,
         thread: Option<std::thread::JoinHandle<()>>,
     }
@@ -2213,15 +2259,18 @@ fn capture_encode_loop(
             active_input_rect: Arc<Mutex<RECT>>,
             sess_stop: Arc<AtomicBool>,
             master_stop: Arc<AtomicBool>,
+            is_service: bool,
         ) -> Self {
             let slot: Arc<(Mutex<Option<VddResizeJob>>, std::sync::Condvar)> =
                 Arc::new((Mutex::new(None), std::sync::Condvar::new()));
             let rect_dirty = Arc::new(AtomicBool::new(false));
             let settled_mode: Arc<Mutex<Option<(u32, u32)>>> = Arc::new(Mutex::new(None));
+            let in_flight_target: Arc<Mutex<Option<(u32, u32)>>> = Arc::new(Mutex::new(None));
             let stop = Arc::new(AtomicBool::new(false));
             let slot_t = slot.clone();
             let dirty_t = rect_dirty.clone();
             let settled_t = settled_mode.clone();
+            let inflight_t = in_flight_target.clone();
             let stop_t = stop.clone();
             let thread = std::thread::Builder::new()
                 .name("reach-host-vdd-resize".into())
@@ -2235,11 +2284,17 @@ fn capture_encode_loop(
                                     || sess_stop.load(Ordering::Relaxed)
                                     || master_stop.load(Ordering::Relaxed)
                                 {
+                                    *inflight_t.lock().unwrap() = None;
                                     return;
                                 }
                                 if let Some(j) = g.take() {
+                                    if j.change_mode {
+                                        *inflight_t.lock().unwrap() =
+                                            Some((j.target_w & !1, j.target_h & !1));
+                                    }
                                     break j;
                                 }
+                                *inflight_t.lock().unwrap() = None;
                                 let (ng, _) = cv.wait_timeout(g, Duration::from_millis(100)).unwrap();
                                 g = ng;
                             }
@@ -2258,6 +2313,7 @@ fn capture_encode_loop(
                                     let settled = vdd::current_mode(&job.device)
                                         .map(|m| (m.0 & !1, m.1 & !1))
                                         .unwrap_or((job.target_w & !1, job.target_h & !1));
+                                    persist_recent_vdd_mode(&shared, is_service, settled.0, settled.1);
                                     *settled_t.lock().unwrap() = Some(settled);
                                     changed = true;
                                 }
@@ -2288,17 +2344,30 @@ fn capture_encode_loop(
                             *active_input_rect.lock().unwrap() = r;
                             dirty_t.store(true, Ordering::Release);
                         }
+                        let next_target = slot_t.0.lock().ok().and_then(|g| {
+                            g.as_ref()
+                                .filter(|j| j.change_mode)
+                                .map(|j| (j.target_w & !1, j.target_h & !1))
+                        });
+                        *inflight_t.lock().unwrap() = next_target;
                     }
                 })
                 .ok();
-            Self { slot, rect_dirty, settled_mode, stop, thread }
+            Self { slot, rect_dirty, settled_mode, in_flight_target, stop, thread }
         }
         fn submit(&self, job: VddResizeJob) {
+            if job.change_mode {
+                *self.in_flight_target.lock().unwrap() =
+                    Some((job.target_w & !1, job.target_h & !1));
+            }
             let (lock, cv) = &*self.slot;
             if let Ok(mut g) = lock.lock() {
                 *g = Some(job);
                 cv.notify_one();
             }
+        }
+        fn in_flight_target(&self) -> Option<(u32, u32)> {
+            *self.in_flight_target.lock().unwrap()
         }
         fn take_settled_mode(&self) -> Option<(u32, u32)> {
             self.settled_mode.lock().ok().and_then(|mut g| g.take())
@@ -2318,6 +2387,7 @@ fn capture_encode_loop(
         active_input_rect.clone(),
         sess_stop.clone(),
         master_stop.clone(),
+        is_service,
     );
     let mut last_requested_vdd_mode: (u32, u32) = (cur_w & !1, cur_h & !1);
     let mut last_captured_at: Option<Instant> = None;
@@ -2390,6 +2460,7 @@ fn capture_encode_loop(
                         gen_frames = 0;
                         last_encoded_at = None;
                         pending_bp_kf = false;
+                        abr.on_stream_reset();
                         reopen_win_encoder(
                             &mut enc,
                             &rt,
@@ -2567,6 +2638,77 @@ fn capture_encode_loop(
             }
         }
 
+        // Live codec switch requested via Quick Menu (SetVideoCodec).
+        if let Some(codec_pref) = requested_codec_pref.lock().unwrap().take() {
+            let desired_codec = codec_pref.unwrap_or_else(|| choose_codec(&settings, &client_codecs));
+            if desired_codec != codec {
+                let prev_codec = codec;
+                let prev_hdr = want_hdr;
+                let next_hdr = (settings.hdr_p010 || client_hdr_enabled.load(Ordering::Relaxed))
+                    && client_hdr_supported.load(Ordering::Relaxed)
+                    && desired_codec != Codec::H264;
+                match reopen_win_encoder(
+                    &mut enc,
+                    &rt,
+                    &cap,
+                    &EncoderConfig {
+                        codec: desired_codec,
+                        width: cur_w & !1,
+                        height: cur_h & !1,
+                        fps: cur_hz,
+                        bitrate: abr.current_bps(),
+                        hdr_p010: next_hdr,
+                    },
+                    cap.dxgi_format(),
+                ) {
+                    Ok(()) => {
+                        codec = desired_codec;
+                        want_hdr = next_hdr;
+                        stream_gen = stream_gen.wrapping_add(1);
+                        gen_frames = 0;
+                        last_encoded_at = None;
+                        pending_bp_kf = false;
+                        abr.on_stream_reset();
+                        force_keyframe.store(true, Ordering::Relaxed);
+                        tracing::info!("live switched Windows host codec {prev_codec:?} -> {codec:?}");
+                        let _ = msg_tx.send(HostMsg::StreamStart {
+                            stream_gen,
+                            codec,
+                            width: cur_w & !1,
+                            height: cur_h & !1,
+                            refresh_mhz: cur_hz * 1000,
+                        });
+                        emit_stream_color_info(
+                            &msg_tx,
+                            &active_device,
+                            stream_gen,
+                            enc.as_ref().unwrap().is_10bit(),
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "live codec switch {prev_codec:?} -> {desired_codec:?} failed ({e:#}); restoring {prev_codec:?}"
+                        );
+                        reopen_win_encoder(
+                            &mut enc,
+                            &rt,
+                            &cap,
+                            &EncoderConfig {
+                                codec: prev_codec,
+                                width: cur_w & !1,
+                                height: cur_h & !1,
+                                fps: cur_hz,
+                                bitrate: abr.current_bps(),
+                                hdr_p010: prev_hdr,
+                            },
+                            cap.dxgi_format(),
+                        )?;
+                        force_keyframe.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+
         // Dynamic refresh-rate or HDR P010 transition requested via SetVideoColorPrefs / Resize.
         let desired_hz = target_refresh_hz.load(Ordering::Relaxed).clamp(30, 144);
         let desired_hdr = (settings.hdr_p010 || client_hdr_enabled.load(Ordering::Relaxed))
@@ -2586,6 +2728,7 @@ fn capture_encode_loop(
             gen_frames = 0;
             last_encoded_at = None;
             pending_bp_kf = false;
+            abr.on_stream_reset();
             reopen_win_encoder(
                 &mut enc,
                 &rt,
@@ -2652,12 +2795,17 @@ fn capture_encode_loop(
         // Periodic ABR evaluation (queueing delay + keyframe loss requests + bufferbloat drops).
         if settings.adaptive_bitrate && last_abr_tick.elapsed() >= Duration::from_millis(250) {
             last_abr_tick = Instant::now();
+            let path = crate::net_cfg::describe_connection_path(&conn);
+            abr.set_direct_path(
+                settings.net_sim == NetSimPreset::Off
+                    && path.kind == crate::net_cfg::PathKind::Direct,
+            );
             let kfs = abr_kf_reqs.swap(0, Ordering::Relaxed);
             for _ in 0..kfs {
                 abr.on_keyframe_request();
             }
-            if let Some(rtt) = conn.paths().iter().find(|p| p.is_selected()).map(|p| p.rtt()) {
-                abr.on_rtt_ms(rtt.as_secs_f64() * 1e3);
+            if path.rtt_ms > 0.0 {
+                abr.on_rtt_ms(path.rtt_ms);
             }
             if let Some(new_bps) = abr.tick(Instant::now()) {
                 enc.as_mut().unwrap().set_bitrate(new_bps);
@@ -2709,6 +2857,7 @@ fn capture_encode_loop(
         let frame = match cap.acquire(acq_timeout) {
             Ok(Some(f)) => {
                 last_captured_at = Some(Instant::now());
+                static_refine_count = 0;
                 if let Some(((sw, sh), _, _)) = post_vdd_resize {
                     if (f.width & !1, f.height & !1) == (sw, sh) {
                         post_vdd_resize = None;
@@ -2721,9 +2870,21 @@ fn capture_encode_loop(
                     || (pending_bp_kf
                         && conn.datagram_send_buffer_space() >= 384 * 1024
                         && last_bp_kf_at.elapsed() >= Duration::from_millis(350));
-                if want_static_kf && post_vdd_resize.is_none() {
+                let refine_delay = if static_refine_count == 0 {
+                    Duration::from_millis(180)
+                } else {
+                    Duration::from_millis(360)
+                };
+                let want_static_refine = static_refine_count < 2
+                    && last_captured_at.is_some_and(|t| t.elapsed() >= refine_delay)
+                    && vdd_resize_worker.in_flight_target().is_none()
+                    && conn.datagram_send_buffer_space() >= 384 * 1024;
+                if (want_static_kf || want_static_refine) && post_vdd_resize.is_none() {
                     if let Some(cached) = cap.last_frame() {
                         if (cached.width & !1, cached.height & !1) == (cur_w & !1, cur_h & !1) {
+                            if !want_static_kf && want_static_refine {
+                                static_refine_count += 1;
+                            }
                             cached
                         } else {
                             continue;
@@ -2756,6 +2917,7 @@ fn capture_encode_loop(
                     gen_frames = 0;
                     last_encoded_at = None;
                     pending_bp_kf = false;
+                    abr.on_stream_reset();
                     reopen_win_encoder(
                         &mut enc,
                         &rt,
@@ -2791,8 +2953,22 @@ fn capture_encode_loop(
             }
         };
 
+        let cap_ts = epoch.elapsed().as_micros() as u64;
+        if frame.capture_us > 0 {
+            let _ = h_cap.record(frame.capture_us.max(1) as u64);
+        }
+
         let fw = frame.width & !1;
         let fh = frame.height & !1;
+        if active_is_virtual
+            && should_defer_wgc_resize_for_inflight_vdd(
+                (fw, fh),
+                (cur_w & !1, cur_h & !1),
+                vdd_resize_worker.in_flight_target(),
+            )
+        {
+            continue;
+        }
         if ((fw, fh) != (cur_w & !1, cur_h & !1) && fw >= 64 && fh >= 64)
             || frame.dxgi_format != enc.as_ref().unwrap().capture_format()
         {
@@ -2803,6 +2979,7 @@ fn capture_encode_loop(
             gen_frames = 0;
             last_encoded_at = None;
             pending_bp_kf = false;
+            abr.on_stream_reset();
             reopen_win_encoder(
                 &mut enc,
                 &rt,
@@ -2835,8 +3012,7 @@ fn capture_encode_loop(
             *active_input_rect.lock().unwrap() = last_rect;
         }
 
-        let force_now =
-            force_keyframe.load(Ordering::Relaxed) || gen_frames == 0 || gen_frames == 4;
+        let force_now = force_keyframe.load(Ordering::Relaxed) || gen_frames == 0;
         let now_gate = Instant::now();
         if !should_encode_frame(last_encoded_at, now_gate, cur_hz, force_now) {
             continue;
@@ -2869,10 +3045,9 @@ fn capture_encode_loop(
             last_bp_kf_at = Instant::now();
         }
 
-        let cap_ts = epoch.elapsed().as_micros() as u64;
         let t_enc0 = Instant::now();
-        // Force IDR on frame 0, frame 4, or when recovering from backpressure with headroom.
-        let req_kf = force_keyframe.swap(false, Ordering::Relaxed) || gen_frames == 4 || promote_bp_kf;
+        // Force IDR on frame 0 or when recovering from backpressure with headroom.
+        let req_kf = force_keyframe.swap(false, Ordering::Relaxed) || promote_bp_kf;
         let is_kf = enc.as_mut().unwrap().encode_texture(&frame.texture, req_kf, &mut bits)?;
         if bits.is_empty() {
             if req_kf {
@@ -2956,8 +3131,18 @@ fn capture_encode_loop(
         if last_report.elapsed() >= Duration::from_secs(1) {
             let secs = last_report.elapsed().as_secs_f64();
             let mbps = sent_bytes as f64 * 8.0 / 1e6 / secs;
-            let p50 = h_enc.value_at_quantile(0.5) as f64 / 1e3;
-            let p99 = h_enc.value_at_quantile(0.99) as f64 / 1e3;
+            let cap_p50_us = h_cap.value_at_quantile(0.5).min(u32::MAX as u64) as u32;
+            let enc_p50_us = h_enc.value_at_quantile(0.5).min(u32::MAX as u64) as u32;
+            let enc_p99_us = h_enc.value_at_quantile(0.99).min(u32::MAX as u64) as u32;
+            let p50 = enc_p50_us as f64 / 1e3;
+            let p99 = enc_p99_us as f64 / 1e3;
+            let _ = msg_tx.send(HostMsg::HostPipelineStats {
+                capture_p50_us: cap_p50_us,
+                encode_p50_us: enc_p50_us,
+                encode_p99_us: enc_p99_us,
+                target_kbps: (abr.current_bps() / 1000).min(u32::MAX as u64) as u32,
+                sent_kbps: (mbps * 1000.0).max(0.0).min(u32::MAX as f64) as u32,
+            });
             let path = crate::net_cfg::describe_connection_path(&conn);
             let sim_tag = net_sim
                 .as_ref()
@@ -2966,9 +3151,10 @@ fn capture_encode_loop(
             let fmt_tag = enc.as_ref().unwrap().format_tag();
             let enc_backend = enc.as_ref().unwrap().backend_short_label();
             let line = format!(
-                "[{path_badge}] {codec:?}/{enc_backend} {cur_w}x{cur_h}@{cur_hz}Hz ({fmt_tag}) | {sent_frames} fps {mbps:.1} Mbps (target {:.1}M fec {:.0}%) | enc p50 {p50:.2}ms p99 {p99:.2}ms | bp-drops {dropped_bp}{sim_tag}",
+                "[{path_badge}] {codec:?}/{enc_backend} {cur_w}x{cur_h}@{cur_hz}Hz ({fmt_tag}) | {sent_frames} fps {mbps:.1} Mbps (target {:.1}M fec {:.0}%) | cap p50 {:.2}ms enc p50 {p50:.2}ms p99 {p99:.2}ms | bp-drops {dropped_bp}{sim_tag}",
                 abr.current_bps() as f64 / 1e6,
                 parity_permille as f64 / 10.0,
+                cap_p50_us as f64 / 1e3,
                 path_badge = path.label,
             );
             reach_log::set_section("Live Host Stream", &line);
@@ -2980,6 +3166,7 @@ fn capture_encode_loop(
             sent_frames = 0;
             dropped_bp = 0;
             sent_bytes = 0;
+            h_cap.reset();
             h_enc.reset();
             last_report = Instant::now();
         }
@@ -2990,6 +3177,30 @@ fn capture_encode_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn defers_transient_wgc_dimensions_while_vdd_switch_in_flight() {
+        assert!(!should_defer_wgc_resize_for_inflight_vdd(
+            (1920, 1080),
+            (1280, 720),
+            None
+        ));
+        assert!(!should_defer_wgc_resize_for_inflight_vdd(
+            (1280, 720),
+            (1280, 720),
+            Some((1718, 1398))
+        ));
+        assert!(!should_defer_wgc_resize_for_inflight_vdd(
+            (1718, 1398),
+            (1280, 720),
+            Some((1718, 1398))
+        ));
+        assert!(should_defer_wgc_resize_for_inflight_vdd(
+            (1024, 768),
+            (1280, 720),
+            Some((1718, 1398))
+        ));
+    }
 
     #[test]
     fn frame_pacer_halves_60hz_cleanly_at_30fps_target() {
