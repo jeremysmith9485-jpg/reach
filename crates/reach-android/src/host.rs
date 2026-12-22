@@ -1301,7 +1301,7 @@ async fn handle_incoming_conn(
                 ClientMsg::ListPinnedApps => {
                     let _ = msg_tx.send(HostMsg::PinnedApps { apps: Vec::new() });
                 }
-                ClientMsg::LaunchApp { app_id } => {
+                ClientMsg::LaunchApp { app_id } | ClientMsg::LaunchAppSeamless { app_id } => {
                     let _ = msg_tx.send(HostMsg::AppLaunchResult {
                         app_id,
                         launched: false,

@@ -157,6 +157,41 @@ pub struct SavedHost {
     pub pinned_apps: Vec<reach_proto::control::PinnedAppInfo>,
 }
 
+impl SavedHost {
+    /// Resolve a pinned app by exact ID, exact name, or unique substring (case-insensitive).
+    pub fn resolve_pinned_app(&self, query: &str) -> Option<&reach_proto::control::PinnedAppInfo> {
+        let needle = query.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        if let Some(a) = self
+            .pinned_apps
+            .iter()
+            .find(|a| a.id.eq_ignore_ascii_case(needle))
+        {
+            return Some(a);
+        }
+        if let Some(a) = self
+            .pinned_apps
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case(needle))
+        {
+            return Some(a);
+        }
+        let lower = needle.to_ascii_lowercase();
+        let mut matches = self.pinned_apps.iter().filter(|a| {
+            a.name.to_ascii_lowercase().contains(&lower)
+                || a.id.to_ascii_lowercase().contains(&lower)
+        });
+        let first = matches.next()?;
+        if matches.next().is_some() {
+            None
+        } else {
+            Some(first)
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct SavedHostFile {
     version: u32,
@@ -343,6 +378,57 @@ impl SavedHostStore {
             if let Err(e) = self.save() {
                 tracing::warn!("failed saving last_connected: {e:#}");
             }
+        }
+    }
+
+    /// Resolve a CLI `--connect` query (`""`/`"default"`, exact endpoint ID, exact name,
+    /// unique endpoint ID prefix >= 6 chars, or unique case-insensitive name substring).
+    pub fn resolve_connect_target(&self, query: &str) -> Option<&SavedHost> {
+        let needle = query.trim();
+        if needle.is_empty() || needle.eq_ignore_ascii_case("default") {
+            return self
+                .hosts
+                .iter()
+                .filter(|h| h.paired)
+                .max_by_key(|h| h.last_connected_unix)
+                .or_else(|| self.hosts.iter().max_by_key(|h| h.last_connected_unix))
+                .or_else(|| self.hosts.first());
+        }
+        if let Some(h) = self
+            .hosts
+            .iter()
+            .find(|h| h.endpoint_id.eq_ignore_ascii_case(needle))
+        {
+            return Some(h);
+        }
+        if let Some(h) = self
+            .hosts
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case(needle))
+        {
+            return Some(h);
+        }
+        let lower = needle.to_ascii_lowercase();
+        if lower.len() >= 6 {
+            let mut prefix_hits = self
+                .hosts
+                .iter()
+                .filter(|h| h.endpoint_id.to_ascii_lowercase().starts_with(&lower));
+            if let Some(first) = prefix_hits.next() {
+                if prefix_hits.next().is_none() {
+                    return Some(first);
+                }
+            }
+        }
+        let mut sub_hits = self
+            .hosts
+            .iter()
+            .filter(|h| h.name.to_ascii_lowercase().contains(&lower));
+        let first = sub_hits.next()?;
+        if sub_hits.next().is_some() {
+            None
+        } else {
+            Some(first)
         }
     }
 
@@ -608,5 +694,82 @@ mod tests {
         assert!(!reloaded.get("legacy_host").unwrap().settings.live_resize);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn resolve_connect_target_handles_default_name_and_id_prefix() {
+        let path = temp_hosts_path("resolve-target");
+        let _ = std::fs::remove_file(&path);
+        let mut store = SavedHostStore::load(&path).unwrap();
+        store
+            .upsert_from_ticket(sample_ticket("abcdef1234567890", "Office PC"), true)
+            .unwrap();
+        store
+            .upsert_from_ticket(sample_ticket("9999990000111122", "Gaming Rig"), true)
+            .unwrap();
+        store
+            .upsert_from_ticket(sample_ticket("bbbbbb2222333344", "Unpaired Box"), false)
+            .unwrap();
+        store.hosts[0].last_connected_unix = 100;
+        store.hosts[1].last_connected_unix = 200;
+        store.hosts[2].last_connected_unix = 999;
+
+        assert_eq!(
+            store.resolve_connect_target("default").unwrap().endpoint_id,
+            "9999990000111122"
+        );
+        assert_eq!(
+            store.resolve_connect_target("").unwrap().endpoint_id,
+            "9999990000111122"
+        );
+        assert_eq!(
+            store.resolve_connect_target("office pc").unwrap().endpoint_id,
+            "abcdef1234567890"
+        );
+        assert_eq!(
+            store.resolve_connect_target("abcdef12").unwrap().endpoint_id,
+            "abcdef1234567890"
+        );
+        assert_eq!(
+            store.resolve_connect_target("gaming").unwrap().endpoint_id,
+            "9999990000111122"
+        );
+        assert!(store.resolve_connect_target("missing").is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn resolve_pinned_app_matches_id_and_name() {
+        let host = SavedHost {
+            endpoint_id: "h1".into(),
+            name: "Gaming".into(),
+            last_ticket: sample_ticket("h1", "Gaming"),
+            paired: true,
+            last_connected_unix: 1,
+            settings: PerHostSettings::default(),
+            wol_macs: Vec::new(),
+            pinned_apps: vec![
+                reach_proto::control::PinnedAppInfo {
+                    id: "steam-big-picture".into(),
+                    name: "Steam Big Picture".into(),
+                    category: "game".into(),
+                },
+                reach_proto::control::PinnedAppInfo {
+                    id: "notepad".into(),
+                    name: "Notepad".into(),
+                    category: "app".into(),
+                },
+            ],
+        };
+        assert_eq!(
+            host.resolve_pinned_app("steam-big-picture").unwrap().id,
+            "steam-big-picture"
+        );
+        assert_eq!(host.resolve_pinned_app("NOTEPAD").unwrap().id, "notepad");
+        assert_eq!(
+            host.resolve_pinned_app("big pic").unwrap().id,
+            "steam-big-picture"
+        );
+        assert!(host.resolve_pinned_app("unknown").is_none());
     }
 }

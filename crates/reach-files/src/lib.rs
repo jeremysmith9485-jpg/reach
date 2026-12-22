@@ -23,5 +23,8 @@ pub use protocol::{
     FILE_STREAM_PRIORITY, MAX_FILE_SIZE, PARALLEL_CHUNK_STREAMS, STREAM_MAGIC_CLIP_FILE,
     STREAM_MAGIC_FILE_CHUNK, STREAM_MAGIC_FILE_CTRL,
 };
-pub use sandbox::{default_inbox_dir, open_folder, sanitize_filename, unique_destination_path};
+pub use sandbox::{
+    default_inbox_dir, extract_handoff_url, open_file, open_folder, open_url_in_browser,
+    reveal_in_folder, sanitize_filename, unique_destination_path,
+};
 pub use uri_list::{format_gnome_copied_files, format_uri_list, parse_uri_list};

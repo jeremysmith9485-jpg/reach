@@ -320,6 +320,7 @@ pub struct ClipboardSyncManager {
     remote_file_offer: Mutex<Option<RemoteFileOffer>>,
     fetched_cache: Mutex<HashMap<(u64, u64), PathBuf>>,
     lazy_pulls_completed: AtomicU64,
+    last_remote_url: Mutex<Option<(u64, String)>>,
 }
 
 impl Default for ClipboardSyncManager {
@@ -344,6 +345,7 @@ impl ClipboardSyncManager {
             remote_file_offer: Mutex::new(None),
             fetched_cache: Mutex::new(HashMap::new()),
             lazy_pulls_completed: AtomicU64::new(0),
+            last_remote_url: Mutex::new(None),
         }
     }
 
@@ -356,6 +358,7 @@ impl ClipboardSyncManager {
         if !enabled {
             *self.pending_incoming.lock().unwrap() = None;
             *self.remote_file_offer.lock().unwrap() = None;
+            *self.last_remote_url.lock().unwrap() = None;
         }
     }
 
@@ -381,6 +384,11 @@ impl ClipboardSyncManager {
 
     pub fn remote_file_offer(&self) -> Option<RemoteFileOffer> {
         self.remote_file_offer.lock().unwrap().clone()
+    }
+
+    /// Return the most recent `http(s)://` URL received over remote clipboard sync `(seq, url)`.
+    pub fn latest_remote_url(&self) -> Option<(u64, String)> {
+        self.last_remote_url.lock().unwrap().clone()
     }
 
     /// Update the active remote lazy file offer (used by drag-out offers and UI status).
@@ -584,6 +592,9 @@ impl ClipboardSyncManager {
                     bail!("clipboard text exceeds MAX_CLIPBOARD_BYTES");
                 }
                 *self.remote_file_offer.lock().unwrap() = None;
+                if let Some(url) = crate::sandbox::extract_handoff_url(s) {
+                    *self.last_remote_url.lock().unwrap() = Some((msg.seq, url));
+                }
                 None
             }
             ClipboardPayload::ImagePng { width, height, png } => {

@@ -223,6 +223,8 @@ pub enum ClientMsg {
     LaunchApp { app_id: String },
     /// Live-switch the active video codec without reconnecting (`None` = Auto best mutually supported, `Some(c)` = prefer `c`).
     SetVideoCodec { codec: Option<Codec> },
+    /// Launch a pinned app (or attach to its existing window) in a dedicated seamless 1:1 window.
+    LaunchAppSeamless { app_id: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -772,6 +774,7 @@ mod tests {
             ClientMsg::SetVideoCodec { codec: Some(Codec::Av1) },
             ClientMsg::SetVideoCodec { codec: Some(Codec::Hevc) },
             ClientMsg::SetVideoCodec { codec: Some(Codec::H264) },
+            ClientMsg::LaunchAppSeamless { app_id: "steam-big-picture".into() },
         ];
         let mut wire = Vec::new();
         for m in &cmsgs {

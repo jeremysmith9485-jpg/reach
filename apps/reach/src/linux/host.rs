@@ -1093,7 +1093,8 @@ async fn handle_session(
                             .unwrap_or_default();
                             let _ = msg_tx.send(HostMsg::PinnedApps { apps });
                         }
-                        ClientMsg::LaunchApp { app_id } => {
+                        ClientMsg::LaunchApp { app_id }
+                        | ClientMsg::LaunchAppSeamless { app_id } => {
                             if !perms.allow_input {
                                 let _ = msg_tx.send(HostMsg::AppLaunchResult {
                                     app_id,

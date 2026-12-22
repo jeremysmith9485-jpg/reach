@@ -60,6 +60,7 @@ pub struct ReachApp {
     default_show_hud: bool,
     show_viewer_corner_pill: bool,
     crisp_text_sharpening: bool,
+    auto_prompt_link_handoff: bool,
     minimize_to_tray: bool,
     start_on_login: bool,
     auto_host_on_launch: bool,
@@ -106,6 +107,7 @@ impl ReachApp {
             default_show_hud,
             show_viewer_corner_pill,
             crisp_text_sharpening,
+            auto_prompt_link_handoff,
             minimize_to_tray,
             auto_host_on_launch,
             initial_status,
@@ -128,6 +130,7 @@ impl ReachApp {
                 g.ui_prefs.default_show_hud,
                 g.ui_prefs.show_viewer_corner_pill,
                 g.ui_prefs.crisp_text_sharpening,
+                g.ui_prefs.auto_prompt_link_handoff,
                 g.ui_prefs.minimize_to_tray,
                 g.ui_prefs.auto_host_on_launch,
                 st,
@@ -170,6 +173,7 @@ impl ReachApp {
             default_show_hud,
             show_viewer_corner_pill,
             crisp_text_sharpening,
+            auto_prompt_link_handoff,
             minimize_to_tray,
             start_on_login: actual_autostart,
             auto_host_on_launch,
@@ -256,7 +260,7 @@ impl ReachApp {
         ticket: ConnectionTicket,
         prefs_override: Option<PerHostSettings>,
         is_local_loopback: bool,
-        initial_launch_app: Option<String>,
+        initial_launch_app: Option<crate::state::InitialAppLaunch>,
         ctx: &egui::Context,
     ) {
         let mut effective_prefs = prefs_override.clone().unwrap_or_default();
@@ -415,6 +419,7 @@ impl ReachApp {
             g.ui_prefs.default_show_hud = self.default_show_hud;
             g.ui_prefs.show_viewer_corner_pill = self.show_viewer_corner_pill;
             g.ui_prefs.crisp_text_sharpening = self.crisp_text_sharpening;
+            g.ui_prefs.auto_prompt_link_handoff = self.auto_prompt_link_handoff;
             g.ui_prefs.minimize_to_tray = self.minimize_to_tray;
             g.ui_prefs.start_on_login = self.start_on_login;
             g.ui_prefs.auto_host_on_launch = self.auto_host_on_launch;
@@ -3042,6 +3047,31 @@ impl ReachApp {
                                     }
                                 }
 
+                                if ui
+                                    .button("Create Shortcut")
+                                    .on_hover_text("Create a one-click desktop/launcher shortcut for this PC")
+                                    .clicked()
+                                {
+                                    match crate::shortcuts::create_launcher_shortcut(
+                                        &saved.name,
+                                        &saved.endpoint_id,
+                                        None,
+                                        false,
+                                    ) {
+                                        Ok(sc) => {
+                                            ctx.copy_text(sc.hyprland_hint.clone());
+                                            self.clipboard_note = Some(format!(
+                                                "Shortcut saved: {} (Hyprland bind copied to clipboard: {})",
+                                                sc.primary_path.display(),
+                                                sc.hyprland_hint
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            self.clipboard_note = Some(format!("Could not create shortcut: {e:#}"));
+                                        }
+                                    }
+                                }
+
                                 let is_open =
                                     self.expanded_host_settings.as_deref() == Some(&saved.endpoint_id);
                                 if ui
@@ -3110,9 +3140,53 @@ impl ReachApp {
                                                 ticket.clone(),
                                                 Some(saved.settings.clone()),
                                                 false,
-                                                Some(app.id.clone()),
+                                                Some(crate::state::InitialAppLaunch::DesktopApp {
+                                                    app_id: app.id.clone(),
+                                                }),
                                                 ctx,
                                             );
+                                        }
+                                        let seam_btn = ui
+                                            .add_enabled(
+                                                !snap.streaming_client,
+                                                egui::Button::new("⧉").small(),
+                                            )
+                                            .on_hover_text(format!(
+                                                "Open {} in a dedicated 1:1 resizable app window (right-click to create app shortcut)",
+                                                app.name
+                                            ));
+                                        if seam_btn.clicked() {
+                                            self.connect_with_ticket(
+                                                ticket.clone(),
+                                                Some(saved.settings.clone()),
+                                                false,
+                                                Some(crate::state::InitialAppLaunch::SeamlessApp {
+                                                    app_id: app.id.clone(),
+                                                    app_name: app.name.clone(),
+                                                }),
+                                                ctx,
+                                            );
+                                        }
+                                        if seam_btn.secondary_clicked() {
+                                            match crate::shortcuts::create_launcher_shortcut(
+                                                &saved.name,
+                                                &saved.endpoint_id,
+                                                Some((&app.id, &app.name)),
+                                                true,
+                                            ) {
+                                                Ok(sc) => {
+                                                    ctx.copy_text(sc.hyprland_hint.clone());
+                                                    self.clipboard_note = Some(format!(
+                                                        "Seamless app shortcut saved: {} (Hyprland bind copied)",
+                                                        sc.primary_path.display()
+                                                    ));
+                                                }
+                                                Err(e) => {
+                                                    self.clipboard_note = Some(format!(
+                                                        "Could not create app shortcut: {e:#}"
+                                                    ));
+                                                }
+                                            }
                                         }
                                     }
                                 });
@@ -3613,6 +3687,15 @@ impl ReachApp {
                     .checkbox(
                         &mut self.crisp_text_sharpening,
                         "Crisp Text sharpening (subtle GPU CAS filter — toggle anytime in Ctrl+Alt+H)",
+                    )
+                    .changed()
+                {
+                    self.save_ui_prefs();
+                }
+                if ui
+                    .checkbox(
+                        &mut self.auto_prompt_link_handoff,
+                        "Prompt to open copied http(s):// links in your local browser",
                     )
                     .changed()
                 {

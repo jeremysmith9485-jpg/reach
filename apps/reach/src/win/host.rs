@@ -1206,6 +1206,7 @@ async fn handle_session(
     let force_resize_now = Arc::new(AtomicBool::new(false));
     let mouse_policy = Arc::new(Mutex::new(MouseModePolicy::Auto));
     let pending_resize: Arc<Mutex<Option<(DisplayRequest, Instant)>>> = Arc::new(Mutex::new(None));
+    let last_client_display = Arc::new(Mutex::new(initial_display));
     let client_max_bps = Arc::new(AtomicU64::new(
         (settings.bitrate_mbps as u64 * 1_000_000).max(3_000_000),
     ));
@@ -1358,6 +1359,7 @@ async fn handle_session(
         let force_resize_now = force_resize_now.clone();
         let mouse_policy = mouse_policy.clone();
         let pending_resize = pending_resize.clone();
+        let last_client_display = last_client_display.clone();
         let msg_tx = msg_tx.clone();
         let sess_stop = sess_stop.clone();
         let master_stop = master_stop.clone();
@@ -1459,7 +1461,106 @@ async fn handle_session(
                                 message,
                             });
                         }
+                        ClientMsg::LaunchAppSeamless { app_id } => {
+                            if !perms.allow_input {
+                                let _ = msg_tx.send(HostMsg::AppLaunchResult {
+                                    app_id,
+                                    launched: false,
+                                    message: "Cannot launch apps while in View-Only mode.".into(),
+                                });
+                                continue;
+                            }
+                            let store = reach_net::apps::PinnedAppStore::load_or_detect(
+                                identity::pinned_apps_path(is_service),
+                            );
+                            let Some(app) = store.ok().and_then(|s| s.find(&app_id).cloned()) else {
+                                let _ = msg_tx.send(HostMsg::AppLaunchResult {
+                                    app_id,
+                                    launched: false,
+                                    message: "Pinned app not found on host.".into(),
+                                });
+                                continue;
+                            };
+                            let exe_base = reach_net::apps::executable_basename(&app);
+                            let existing = crate::win::capture::find_capturable_window_for_launch(
+                                None, &exe_base,
+                            );
+                            let spawned_pid = if existing.is_some() {
+                                None
+                            } else {
+                                match reach_net::apps::launch_pinned_app_with_pid(&app) {
+                                    Ok(pid) => Some(pid),
+                                    Err(e) => {
+                                        tracing::warn!("failed seamless launch '{}': {e:#}", app.name);
+                                        let _ = msg_tx.send(HostMsg::AppLaunchResult {
+                                            app_id,
+                                            launched: false,
+                                            message: format!("Failed to launch {}: {e}", app.name),
+                                        });
+                                        continue;
+                                    }
+                                }
+                            };
+                            let req_t = requested_target_ctrl.clone();
+                            let last_disp = last_client_display.clone();
+                            let live_r = client_live_resize.clone();
+                            let stop_s = sess_stop.clone();
+                            let tx_s = msg_tx.clone();
+                            let app_name = app.name.clone();
+                            tokio::spawn(async move {
+                                if let Some((hwnd, title)) = existing {
+                                    focus_host_window(hwnd);
+                                    if live_r.load(Ordering::Relaxed) {
+                                        let req = *last_disp.lock().unwrap();
+                                        let _ = resize_host_window(hwnd, req.width & !1, req.height & !1);
+                                    }
+                                    *req_t.lock().unwrap() = Some(CaptureTarget::Window(hwnd));
+                                    let _ = tx_s.send(HostMsg::AppLaunchResult {
+                                        app_id,
+                                        launched: true,
+                                        message: format!("Seamless window: {title}"),
+                                    });
+                                    return;
+                                }
+                                let deadline = Instant::now() + Duration::from_secs(8);
+                                while Instant::now() < deadline && !stop_s.load(Ordering::Relaxed) {
+                                    tokio::time::sleep(Duration::from_millis(120)).await;
+                                    let pid = spawned_pid;
+                                    let eb = exe_base.clone();
+                                    let found = tokio::task::spawn_blocking(move || {
+                                        crate::win::capture::find_capturable_window_for_launch(pid, &eb)
+                                    })
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                    if let Some((hwnd, title)) = found {
+                                        focus_host_window(hwnd);
+                                        if live_r.load(Ordering::Relaxed) {
+                                            let req = *last_disp.lock().unwrap();
+                                            let _ = resize_host_window(
+                                                hwnd,
+                                                req.width & !1,
+                                                req.height & !1,
+                                            );
+                                        }
+                                        *req_t.lock().unwrap() = Some(CaptureTarget::Window(hwnd));
+                                        let _ = tx_s.send(HostMsg::AppLaunchResult {
+                                            app_id,
+                                            launched: true,
+                                            message: format!("Seamless window: {title}"),
+                                        });
+                                        return;
+                                    }
+                                }
+                                let _ = tx_s.send(HostMsg::AppLaunchResult {
+                                    app_id,
+                                    launched: true,
+                                    message: format!("Launched {app_name} (waiting for window)"),
+                                });
+                            });
+                        }
                         ClientMsg::Resize(req) => {
+                            *last_client_display.lock().unwrap() = req;
                             if req.refresh_mhz > 0 {
                                 target_refresh_hz.store(
                                     resolve_target_hz(req.refresh_mhz, host_target_fps),
@@ -1793,6 +1894,7 @@ async fn handle_session(
         let active_input_rect = active_input_rect.clone();
         let requested_target = requested_target.clone();
         let requested_codec_pref = requested_codec_pref.clone();
+        let last_client_display = last_client_display.clone();
         let client_codecs = caps.codecs.clone();
         let list_sources_now = list_sources_now.clone();
         let initial_scale_permille = initial_display.scale_permille;
@@ -1817,6 +1919,7 @@ async fn handle_session(
                     force_resize_now,
                     mouse_policy,
                     pending_resize,
+                    last_client_display,
                     client_max_bps,
                     client_live_resize,
                     target_refresh_hz,
@@ -2075,6 +2178,7 @@ fn capture_encode_loop(
     force_resize_now: Arc<AtomicBool>,
     mouse_policy: Arc<Mutex<MouseModePolicy>>,
     pending_resize: Arc<Mutex<Option<(DisplayRequest, Instant)>>>,
+    last_client_display: Arc<Mutex<DisplayRequest>>,
     client_max_bps: Arc<AtomicU64>,
     client_live_resize: Arc<AtomicBool>,
     target_refresh_hz: Arc<AtomicU32>,
@@ -2422,6 +2526,10 @@ fn capture_encode_loop(
                     ),
                     CaptureTarget::Window(hwnd) => {
                         focus_host_window(*hwnd);
+                        if client_live_resize.load(Ordering::Relaxed) {
+                            let req = *last_client_display.lock().unwrap();
+                            let _ = resize_host_window(*hwnd, req.width & !1, req.height & !1);
+                        }
                         Capturer::open_window_with_hdr(*hwnd, cur_capture_cursor, settings.hdr_p010)
                     }
                 };
@@ -2615,7 +2723,7 @@ fn capture_encode_loop(
                 let due = {
                     let mut g = pending_resize.lock().unwrap();
                     if let Some((req, at)) = *g {
-                        if at.elapsed() >= Duration::from_millis(100) || forced {
+                        if at.elapsed() >= Duration::from_millis(35) || forced {
                             *g = None;
                             Some(req)
                         } else {

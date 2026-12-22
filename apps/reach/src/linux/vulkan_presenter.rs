@@ -120,6 +120,7 @@ pub struct VulkanPresenter {
     stream_transfer: ColorTransfer,
     stream_max_nits: f32,
     sharpness: f32,
+    drop_zone_flags: u32,
     is_p010_tex: bool,
 }
 
@@ -319,6 +320,7 @@ impl VulkanPresenter {
             stream_transfer: ColorTransfer::SdrBt709,
             stream_max_nits: 1000.0,
             sharpness: 0.35,
+            drop_zone_flags: 0,
             is_p010_tex: false,
         };
 
@@ -366,6 +368,14 @@ impl VulkanPresenter {
 
     pub fn crisp_text(&self) -> bool {
         self.sharpness > 0.001
+    }
+
+    pub fn set_drop_zone_highlight(&mut self, state: Option<bool>) {
+        self.drop_zone_flags = match state {
+            Some(true) => 2,
+            Some(false) => 4,
+            None => 0,
+        };
     }
 
     /// Allocate a 2-slot `DEVICE_LOCAL` NV12 export ring (`OPAQUE_FD`) so CUDA/NVDEC
@@ -623,7 +633,7 @@ impl VulkanPresenter {
             video_rect: [0.0, 0.0, 1.0, 1.0],
             overlay_rect,
             mode: 2,
-            overlay_enabled: u32::from(overlay.is_some()),
+            overlay_enabled: u32::from(overlay.is_some()) | self.drop_zone_flags,
             color_space: 0,
             max_nits: self.stream_max_nits.max(200.0),
             uv_scale: [1.0, 1.0],
@@ -909,7 +919,7 @@ impl VulkanPresenter {
             } else {
                 1
             },
-            overlay_enabled: u32::from(overlay.is_some()),
+            overlay_enabled: u32::from(overlay.is_some()) | self.drop_zone_flags,
             color_space: if hdr_tonemap { 1 } else { 0 },
             max_nits: self.stream_max_nits.max(200.0),
             uv_scale,

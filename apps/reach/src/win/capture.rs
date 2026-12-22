@@ -166,11 +166,27 @@ fn is_hdr_dxgi_format(fmt: DXGI_FORMAT) -> bool {
 #[derive(Debug, Clone)]
 pub struct HostWindowEntry {
     pub hwnd: u64,
+    pub pid: u32,
     pub title: String,
     pub app_name: String,
     pub width: u32,
     pub height: u32,
     pub rect: RECT,
+}
+
+/// Pure helper: compute outer `SetWindowPos` `(width, height)` so the visible DWM frame
+/// (`DWMWA_EXTENDED_FRAME_BOUNDS`) matches `(target_w, target_h)` pixel-for-pixel.
+pub fn compute_dwm_compensated_outer_size(
+    target_w: u32,
+    target_h: u32,
+    outer_rect: (i32, i32, i32, i32),
+    vis_rect: (i32, i32, i32, i32),
+) -> (i32, i32) {
+    let w = target_w.clamp(320, 7680) as i32;
+    let ht = target_h.clamp(240, 4320) as i32;
+    let pad_w = ((outer_rect.2 - outer_rect.0) - (vis_rect.2 - vis_rect.0)).clamp(0, 64);
+    let pad_h = ((outer_rect.3 - outer_rect.1) - (vis_rect.3 - vis_rect.1)).clamp(0, 64);
+    (w + pad_w, ht + pad_h)
 }
 
 pub fn is_window_alive(hwnd: u64) -> bool {
@@ -228,12 +244,30 @@ pub fn resize_host_window(hwnd: u64, width: u32, height: u32) -> bool {
         return false;
     }
     let h = HWND(hwnd as *mut c_void);
-    let w = width.clamp(320, 7680) as i32;
-    let ht = height.clamp(240, 4320) as i32;
+    let mut outer = RECT::default();
+    let mut vis = RECT::default();
     unsafe {
         if IsZoomed(h).as_bool() {
             let _ = ShowWindow(h, SW_RESTORE);
         }
+        let has_outer = GetWindowRect(h, &mut outer).is_ok();
+        let has_vis = DwmGetWindowAttribute(
+            h,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut vis as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_ok();
+        let (w, ht) = if has_outer && has_vis {
+            compute_dwm_compensated_outer_size(
+                width,
+                height,
+                (outer.left, outer.top, outer.right, outer.bottom),
+                (vis.left, vis.top, vis.right, vis.bottom),
+            )
+        } else {
+            (width.clamp(320, 7680) as i32, height.clamp(240, 4320) as i32)
+        };
         SetWindowPos(
             h,
             None,
@@ -336,6 +370,7 @@ unsafe extern "system" fn enum_window_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let app_name = process_basename_for_hwnd(hwnd);
         ctx.1.push(HostWindowEntry {
             hwnd: hwnd_u64,
+            pid,
             title,
             app_name,
             width: w,
@@ -353,6 +388,30 @@ pub fn list_capturable_windows() -> Vec<HostWindowEntry> {
         ctx.1.truncate(48);
         ctx.1
     }
+}
+
+/// Find the best visible top-level capturable window for a launched app, preferring an exact
+/// PID match first and then a case-insensitive executable basename match.
+pub fn find_capturable_window_for_launch(
+    pid: Option<u32>,
+    exe_basename: &str,
+) -> Option<(u64, String)> {
+    let wins = list_capturable_windows();
+    if let Some(target_pid) = pid.filter(|&p| p != 0) {
+        if let Some(w) = wins.iter().find(|w| w.pid == target_pid) {
+            return Some((w.hwnd, w.title.clone()));
+        }
+    }
+    let needle = exe_basename.trim().to_ascii_lowercase();
+    if !needle.is_empty() {
+        if let Some(w) = wins
+            .iter()
+            .find(|w| w.app_name.eq_ignore_ascii_case(&needle))
+        {
+            return Some((w.hwnd, w.title.clone()));
+        }
+    }
+    None
 }
 
 pub struct WgcCapturer {
@@ -1113,5 +1172,23 @@ mod tests {
             assert!(!w.title.is_empty());
             assert!(w.width >= 120 && w.height >= 80);
         }
+    }
+
+    #[test]
+    fn dwm_frame_compensation_adds_invisible_shadow_margins() {
+        // 1280x720 visible frame inside a 1294x727 outer window (14px horiz, 7px vert shadows).
+        assert_eq!(
+            compute_dwm_compensated_outer_size(1280, 720, (100, 100, 1394, 827), (107, 100, 1387, 820)),
+            (1294, 727)
+        );
+        // Clamps negative or absurd padding safely.
+        assert_eq!(
+            compute_dwm_compensated_outer_size(1000, 600, (0, 0, 900, 500), (0, 0, 1000, 600)),
+            (1000, 600)
+        );
+        assert_eq!(
+            compute_dwm_compensated_outer_size(1000, 600, (0, 0, 1200, 800), (0, 0, 1000, 600)),
+            (1064, 664)
+        );
     }
 }

@@ -9,6 +9,7 @@ mod linux;
 mod net_cfg;
 mod pairing;
 mod prefs;
+mod shortcuts;
 mod state;
 mod theme;
 mod tray;
@@ -50,6 +51,15 @@ struct Cli {
     /// Automatically start hosting on launch (unless background service is already running).
     #[arg(long)]
     auto_host: bool,
+    /// Connect directly to a saved host (name, ID/prefix, `default`, or `reach1:` code) in a single viewer window.
+    #[arg(long, value_name = "HOST_OR_DEFAULT")]
+    connect: Option<String>,
+    /// Optional pinned app ID or name to launch on connect (use with `--connect`).
+    #[arg(long, value_name = "APP_ID_OR_NAME")]
+    app: Option<String>,
+    /// Launch `--app` in a dedicated seamless 1:1 resizable app window.
+    #[arg(long)]
+    seamless: bool,
 }
 
 fn app_icon() -> egui::IconData {
@@ -115,7 +125,7 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    let _instance_guard = if !cli.self_check {
+    let _instance_guard = if !cli.self_check && cli.connect.is_none() {
         let Some(guard) = tray::acquire_single_instance_guard(cli.minimized) else {
             return Ok(());
         };
@@ -141,6 +151,83 @@ fn main() -> anyhow::Result<()> {
         }
         print!("{}", reach_log::build_full_report());
         return Ok(());
+    }
+
+    if let Some(raw_target) = cli.connect.as_deref() {
+        let trimmed = raw_target.trim();
+        let store = reach_net::hosts::SavedHostStore::load(identity::saved_hosts_path()).ok();
+        let resolved: Option<(
+            reach_net::ticket::ConnectionTicket,
+            reach_net::hosts::PerHostSettings,
+            Option<reach_net::hosts::SavedHost>,
+        )> = if let Ok(ticket) = reach_net::ticket::ConnectionTicket::decode(trimmed) {
+            let saved = store.as_ref().and_then(|s| s.get(&ticket.endpoint_id)).cloned();
+            let prefs = saved
+                .as_ref()
+                .map(|h| h.settings.clone())
+                .unwrap_or_default();
+            Some((ticket, prefs, saved))
+        } else {
+            store
+                .as_ref()
+                .and_then(|s| s.resolve_connect_target(trimmed))
+                .cloned()
+                .map(|h| (h.last_ticket.clone(), h.settings.clone(), Some(h)))
+        };
+
+        if let Some((ticket, prefs, saved_host)) = resolved {
+            let initial_launch = cli.app.as_deref().map(|q| {
+                let (app_id, app_name) = saved_host
+                    .as_ref()
+                    .and_then(|h| h.resolve_pinned_app(q))
+                    .map(|a| (a.id.clone(), a.name.clone()))
+                    .unwrap_or_else(|| (q.trim().to_string(), q.trim().to_string()));
+                if cli.seamless {
+                    state::InitialAppLaunch::SeamlessApp { app_id, app_name }
+                } else {
+                    state::InitialAppLaunch::DesktopApp { app_id }
+                }
+            });
+            if let Ok(mut st) = reach_net::hosts::SavedHostStore::load(identity::saved_hosts_path()) {
+                let _ = st.upsert_from_ticket(ticket.clone(), saved_host.is_some_and(|h| h.paired));
+                st.mark_connected(&ticket.endpoint_id);
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let _ = linux::wayland_window::run_direct_window(
+                    shared.clone(),
+                    linux::wayland_window::WindowMode::LiveStream {
+                        ticket,
+                        prefs,
+                        initial_launch_app: initial_launch,
+                    },
+                );
+            }
+            #[cfg(windows)]
+            {
+                let target_dev = shared.lock().unwrap().host_settings.target_device.clone();
+                let mut ctrl = win::viewer::WinViewerController::start(
+                    ticket,
+                    false,
+                    prefs,
+                    target_dev,
+                    initial_launch,
+                    shared.clone(),
+                    egui::Context::default(),
+                );
+                ctrl.wait_until_closed();
+            }
+            let needs_pairing = shared.lock().ok().is_some_and(|g| g.auth_prompt.is_some());
+            if !needs_pairing {
+                return Ok(());
+            }
+        } else {
+            if let Ok(mut g) = shared.lock() {
+                g.client_status_line = format!(
+                    "Could not find saved host '{trimmed}'. Open Reach to pair or connect once."
+                );
+            }
+        }
     }
 
     let start_minimized = cli.minimized;

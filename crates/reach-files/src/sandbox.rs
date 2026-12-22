@@ -109,6 +109,45 @@ pub fn unique_destination_path(inbox: &Path, clean_name: &str) -> PathBuf {
     inbox.join(format!("{clean_name}.dup"))
 }
 
+/// Validate and normalize a standalone `http://` or `https://` URL for one-click browser handoff.
+pub fn extract_handoff_url(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if !(10..=2048).contains(&trimmed.len()) {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '<' | '>'))
+    {
+        return None;
+    }
+    let (scheme, rest) = if let Some(r) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.get(..8).filter(|p| p.eq_ignore_ascii_case("https://")).and_then(|_| trimmed.get(8..)))
+    {
+        ("https://", r)
+    } else if let Some(r) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.get(..7).filter(|p| p.eq_ignore_ascii_case("http://")).and_then(|_| trimmed.get(7..)))
+    {
+        ("http://", r)
+    } else {
+        return None;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return None;
+    }
+    let host_looks_valid = authority.contains('.')
+        || authority.contains(':')
+        || authority.starts_with('[')
+        || authority.eq_ignore_ascii_case("localhost");
+    if !host_looks_valid {
+        return None;
+    }
+    Some(format!("{scheme}{rest}"))
+}
+
 /// Open `dir` in the platform file manager (creates the folder first if absent).
 pub fn open_folder(dir: &Path) {
     let _ = std::fs::create_dir_all(dir);
@@ -119,6 +158,54 @@ pub fn open_folder(dir: &Path) {
     #[cfg(not(windows))]
     {
         let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+    }
+}
+
+/// Open a regular file in the OS default handler application.
+pub fn open_file(path: &Path) {
+    if !path.is_file() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+}
+
+/// Highlight `path` inside its parent folder (or open the parent folder on non-Windows).
+pub fn reveal_in_folder(path: &Path) {
+    #[cfg(windows)]
+    if path.exists() {
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(format!("/select,{}", path.display()))
+            .spawn();
+        return;
+    }
+    open_folder(path.parent().unwrap_or(path));
+}
+
+/// Validate `url` strictly as `http(s)://` and open it in the local system browser.
+pub fn open_url_in_browser(url: &str) -> bool {
+    let Some(clean) = extract_handoff_url(url) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", &clean])
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&clean)
+            .spawn()
+            .is_ok()
     }
 }
 
@@ -165,5 +252,27 @@ mod tests {
         assert_eq!(p2.file_name().unwrap(), "notes (2).txt");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_handoff_url_validates_and_rejects_unsafe_inputs() {
+        assert_eq!(
+            extract_handoff_url("  https://github.com/jeremysmith9485-jpg/reach  "),
+            Some("https://github.com/jeremysmith9485-jpg/reach".into())
+        );
+        assert_eq!(
+            extract_handoff_url("HTTP://localhost:3000/Auth?Code=AbC"),
+            Some("http://localhost:3000/Auth?Code=AbC".into())
+        );
+        assert_eq!(
+            extract_handoff_url("http://[::1]:8080/status"),
+            Some("http://[::1]:8080/status".into())
+        );
+        assert!(extract_handoff_url("https://example.com\nhttps://evil.com").is_none());
+        assert!(extract_handoff_url("file:///etc/passwd").is_none());
+        assert!(extract_handoff_url("javascript:alert(1)").is_none());
+        assert!(extract_handoff_url("https://example.com \"bad\"").is_none());
+        assert!(extract_handoff_url("https://example.com/<script>").is_none());
+        assert!(extract_handoff_url("just some text").is_none());
     }
 }

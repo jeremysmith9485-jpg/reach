@@ -180,12 +180,24 @@ float4 ps_main(VsOut inp) : SV_TARGET {
         }
     }
 
-    if (overlay_enabled != 0u) {
+    if ((overlay_enabled & 1u) != 0u) {
         float2 o_span = max(overlay_rect.zw - overlay_rect.xy, float2(1e-5, 1e-5));
         float2 o_uv = (inp.uv - overlay_rect.xy) / o_span;
         if (o_uv.x >= 0.0 && o_uv.x <= 1.0 && o_uv.y >= 0.0 && o_uv.y <= 1.0) {
             float4 ov = overlay_tex.SampleLevel(samp, o_uv, 0.0);
             color = lerp(color, ov.rgb, ov.a);
+        }
+    }
+
+    uint drop_flags = overlay_enabled & 6u;
+    if (drop_flags != 0u) {
+        float edge_x = min(inp.uv.x, 1.0 - inp.uv.x);
+        float edge_y = min(inp.uv.y, 1.0 - inp.uv.y);
+        float edge = min(edge_x, edge_y);
+        if (edge < 0.018) {
+            float glow = pow(saturate(1.0 - edge / 0.018), 1.6);
+            float3 tint = ((drop_flags & 2u) != 0u) ? float3(0.22, 0.88, 0.62) : float3(0.98, 0.72, 0.18);
+            color = lerp(color, tint, glow * 0.82);
         }
     }
 
@@ -538,6 +550,7 @@ pub struct D3D11Presenter {
     swapchain_hdr_passthrough: bool,
     hdr_max_nits: f32,
     sharpness: f32,
+    drop_zone_flags: u32,
     video_size: (u32, u32),
     content_size: (u32, u32),
     color_path_label: &'static str,
@@ -698,6 +711,7 @@ impl D3D11Presenter {
             swapchain_hdr_passthrough: false,
             hdr_max_nits: 1000.0,
             sharpness: 0.35,
+            drop_zone_flags: 0,
             video_size: (0, 0),
             content_size: (0, 0),
             color_path_label: "Init",
@@ -712,6 +726,14 @@ impl D3D11Presenter {
 
     pub fn crisp_text(&self) -> bool {
         self.sharpness > 0.001
+    }
+
+    pub fn set_drop_zone_highlight(&mut self, state: Option<bool>) {
+        self.drop_zone_flags = match state {
+            Some(true) => 2,
+            Some(false) => 4,
+            None => 0,
+        };
     }
 
     pub fn device(&self) -> ID3D11Device {
@@ -1205,7 +1227,7 @@ impl D3D11Presenter {
             video_rect: vid_rect,
             overlay_rect: ov_rect,
             mode: mode_id,
-            overlay_enabled: u32::from(has_ov),
+            overlay_enabled: u32::from(has_ov) | self.drop_zone_flags,
             color_space: color_space_id,
             max_nits: self.hdr_max_nits,
             uv_scale,

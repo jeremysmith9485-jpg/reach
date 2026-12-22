@@ -17,12 +17,14 @@ use reach_files::{
 };
 use reach_input::{evdev_to_hid, HID_LEFT_META, HID_RIGHT_META};
 use reach_media::presenter_assets::{
-    blend_overlay_into_bgra, compute_content_crop_and_dims, map_window_point_to_overlay,
-    map_window_point_to_video_norm, render_clickable_quick_menu, render_connecting_overlay,
-    render_corner_pill_overlay, render_reconnecting_overlay, render_stats_overlay,
-    render_toast_overlay, render_view_only_badge_overlay, OverlayPlacement, OverlaySurface,
-    QuickMenuAction, QuickMenuLayout, QuickMenuOverlayData, StatsOverlayData, CORNER_PILL_HEIGHT,
-    CORNER_PILL_WIDTH,
+    blend_overlay_into_bgra, compute_content_crop_and_dims, draw_drop_zone_border_bgra,
+    map_window_point_to_overlay, map_window_point_to_video_norm, render_action_toast_overlay,
+    render_clickable_quick_menu, render_connecting_overlay, render_corner_pill_overlay,
+    render_drop_zone_overlay, render_reconnecting_overlay, render_stats_overlay,
+    render_toast_overlay, render_transfer_progress_overlay, render_view_only_badge_overlay,
+    ActionToastLayout, OverlayPlacement, OverlaySurface, QuickMenuAction, QuickMenuLayout,
+    QuickMenuOverlayData, StatsOverlayData, ToastAction, TransferProgressOverlayData,
+    CORNER_PILL_HEIGHT, CORNER_PILL_WIDTH,
 };
 use reach_media::{nvdec, DecodedFrame, ExternalNv12SlotDesc, VideoDecoder};
 use reach_net::abr::ClockSyncEstimator;
@@ -82,7 +84,7 @@ use wayland_protocols::wp::tearing_control::v1::client::{
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 
 use super::vulkan_presenter::{close_external_slot_fds, VulkanPresenter};
-use crate::state::SharedHandle;
+use crate::state::{InitialAppLaunch, SharedHandle};
 
 // Linux evdev keycodes (linux/input-event-codes.h)
 const KEY_ESC: u32 = 1;
@@ -122,8 +124,22 @@ pub enum WindowMode {
     LiveStream {
         ticket: ConnectionTicket,
         prefs: PerHostSettings,
-        initial_launch_app: Option<String>,
+        initial_launch_app: Option<InitialAppLaunch>,
     },
+}
+
+type ToastCallback = Box<dyn FnOnce() + Send>;
+
+struct ActiveActionToast {
+    title: String,
+    detail: String,
+    accent: [u8; 4],
+    primary_label: Option<&'static str>,
+    primary_cb: Option<ToastCallback>,
+    secondary_label: Option<&'static str>,
+    secondary_cb: Option<ToastCallback>,
+    created_at: Instant,
+    ttl: Duration,
 }
 
 #[derive(Clone, Default)]
@@ -240,6 +256,27 @@ pub fn spawn_window(shared: SharedHandle, ctx: egui::Context, mode: WindowMode) 
         .ok();
 }
 
+/// Run a Wayland viewer window directly on the current thread (used by `reach --connect`).
+pub fn run_direct_window(shared: SharedHandle, mode: WindowMode) -> Result<()> {
+    if let Ok(mut g) = shared.lock() {
+        g.streaming_client = true;
+        g.client_status_line = match &mode {
+            WindowMode::OfflineHyprlandTest => "Offline Hyprland input test window open".into(),
+            WindowMode::LiveStream { ticket, .. } => format!("Connecting to {}...", ticket.host_name),
+        };
+    }
+    let res = run_window(shared.clone(), egui::Context::default(), mode);
+    if let Ok(mut g) = shared.lock() {
+        g.streaming_client = false;
+        if let Err(e) = &res {
+            g.client_status_line = format!("Client error: {e}");
+        } else {
+            g.client_status_line = "Client window closed".into();
+        }
+    }
+    res
+}
+
 fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -> Result<()> {
     let conn = Connection::connect_to_env().context("connect to Wayland display")?;
     let (globals, mut queue) = registry_queue_init::<App>(&conn)?;
@@ -250,15 +287,39 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
     let xdg = XdgShell::bind(&globals, &qh).context("xdg_wm_base")?;
 
     let surface = compositor.create_surface(&qh);
-    let title = match &mode {
-        WindowMode::OfflineHyprlandTest => {
-            "Reach — Hyprland Input Test (G=lock Esc=unlock C=cursor Q=quit)".to_string()
-        }
-        WindowMode::LiveStream { ticket, .. } => format!("Reach — {}", ticket.host_name),
+    let (title, app_id, seamless_app_title) = match &mode {
+        WindowMode::OfflineHyprlandTest => (
+            "Reach — Hyprland Input Test (G=lock Esc=unlock C=cursor Q=quit)".to_string(),
+            "dev.reach.client".to_string(),
+            None,
+        ),
+        WindowMode::LiveStream { ticket, initial_launch_app, .. } => match initial_launch_app {
+            Some(InitialAppLaunch::SeamlessApp { app_id: aid, app_name }) => {
+                let slug = crate::shortcuts::shortcut_slug(aid);
+                (
+                    format!("{app_name} — {}", ticket.host_name),
+                    format!("dev.reach.app.{slug}"),
+                    Some(app_name.clone()),
+                )
+            }
+            Some(InitialAppLaunch::SeamlessWindow { title: wtitle, .. }) => {
+                let slug = crate::shortcuts::shortcut_slug(wtitle);
+                (
+                    format!("{wtitle} — {}", ticket.host_name),
+                    format!("dev.reach.app.{slug}"),
+                    Some(wtitle.clone()),
+                )
+            }
+            _ => (
+                format!("Reach — {}", ticket.host_name),
+                "dev.reach.client".to_string(),
+                None,
+            ),
+        },
     };
     let window = xdg.create_window(surface.clone(), WindowDecorations::ServerDefault, &qh);
     window.set_title(&title);
-    window.set_app_id("dev.reach.client");
+    window.set_app_id(&app_id);
     window.set_min_size(Some((320, 240)));
 
     let fractional_mgr = globals
@@ -392,6 +453,16 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         was_locked_before_menu: false,
         last_corner_pill_pref: default_corner_pill,
         toast: None,
+        action_toast: None,
+        action_toast_layout: ActionToastLayout::default(),
+        action_toast_hovered: None,
+        drag_hover_files: None,
+        last_drag_accepted_drawn: true,
+        active_transfer_pill: None,
+        last_transfer_poll: Instant::now() - Duration::from_secs(1),
+        last_remote_url_seq: 0,
+        latest_copied_url: None,
+        seamless_app_title,
         reconnecting: None,
         last_completed_transfer_id: 0,
         overlay_dirty: true,
@@ -740,7 +811,9 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
                     app.reconnecting = None;
                     app.show_toast("Connection", "Reconnected", [56, 200, 140, 255]);
                     if !app.base_host_name.is_empty() {
-                        if app.remote_active_label.is_empty() {
+                        if let Some(seam) = &app.seamless_app_title {
+                            app.window.set_title(&format!("{seam} — {}", app.base_host_name));
+                        } else if app.remote_active_label.is_empty() {
                             app.window.set_title(&format!("Reach — {}", app.base_host_name));
                         } else {
                             app.window.set_title(&format!(
@@ -778,6 +851,19 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         // Poll file-transfer completions and toast expiry without blocking the render loop.
         if app.is_live {
             let mut need_overlay_redraw = false;
+            if let Some(at) = &app.action_toast {
+                if at.created_at.elapsed() >= at.ttl {
+                    app.action_toast = None;
+                    app.action_toast_hovered = None;
+                    app.overlay_dirty = true;
+                    need_overlay_redraw = true;
+                }
+            }
+            if app.drag_hover_files.is_some() && app.drag_in_accepted != app.last_drag_accepted_drawn {
+                app.last_drag_accepted_drawn = app.drag_in_accepted;
+                app.overlay_dirty = true;
+                need_overlay_redraw = true;
+            }
             if let Some((_, _, _, created_at)) = &app.toast {
                 if created_at.elapsed() >= Duration::from_millis(3500) {
                     app.toast = None;
@@ -785,37 +871,118 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
                     need_overlay_redraw = true;
                 }
             }
-            if let Some(mgr) = shared.lock().ok().and_then(|g| g.file_mgr.clone()) {
-                let snaps = mgr.snapshots();
-                let inbox_name = mgr
-                    .inbox_dir()
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("Reach Inbox")
-                    .to_string();
-                let newest = snaps
-                    .into_iter()
-                    .filter(|s| {
-                        s.status == reach_files::TransferStatus::Completed
-                            && s.transfer_id > app.last_completed_transfer_id
-                    })
-                    .max_by_key(|s| s.transfer_id);
-                if let Some(s) = newest {
-                    app.last_completed_transfer_id = s.transfer_id;
-                    let (title, detail, accent) = match s.direction {
-                        reach_files::TransferDirection::Receive => (
-                            "File Received",
-                            format!("{} -> {}", s.file_name, inbox_name),
-                            [56, 200, 140, 255],
-                        ),
-                        reach_files::TransferDirection::Send => (
-                            "File Sent",
-                            s.file_name.clone(),
-                            [56, 152, 236, 255],
-                        ),
+            if app.last_transfer_poll.elapsed() >= Duration::from_millis(120) {
+                app.last_transfer_poll = Instant::now();
+                let (mgr_opt, auto_prompt_url) = shared
+                    .lock()
+                    .ok()
+                    .map(|g| (g.file_mgr.clone(), g.ui_prefs.auto_prompt_link_handoff))
+                    .unwrap_or((None, true));
+                if let Some(mgr) = mgr_opt {
+                    let snaps = mgr.snapshots();
+                    let active_list: Vec<_> = snaps
+                        .iter()
+                        .filter(|s| s.status == reach_files::TransferStatus::InProgress)
+                        .collect();
+                    let next_pill = active_list.first().map(|s| TransferProgressOverlayData {
+                        direction_receiving: s.direction == reach_files::TransferDirection::Receive,
+                        file_name: s.file_name.clone(),
+                        transferred_bytes: s.transferred_bytes,
+                        total_bytes: s.total_bytes,
+                        speed_bps: s.speed_bps,
+                        active_count: active_list.len(),
+                    });
+                    let pill_changed = match (&app.active_transfer_pill, &next_pill) {
+                        (None, None) => false,
+                        (Some(a), Some(b)) => {
+                            a.file_name != b.file_name
+                                || a.transferred_bytes != b.transferred_bytes
+                                || a.active_count != b.active_count
+                        }
+                        _ => true,
                     };
-                    app.show_toast(&title, &detail, accent);
-                    need_overlay_redraw = true;
+                    if pill_changed {
+                        app.active_transfer_pill = next_pill;
+                        app.overlay_dirty = true;
+                        need_overlay_redraw = true;
+                    }
+
+                    let inbox_dir = mgr.inbox_dir();
+                    let inbox_name = inbox_dir
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Reach Inbox")
+                        .to_string();
+                    let newest = snaps
+                        .into_iter()
+                        .filter(|s| {
+                            s.status == reach_files::TransferStatus::Completed
+                                && s.transfer_id > app.last_completed_transfer_id
+                        })
+                        .max_by_key(|s| s.transfer_id);
+                    if let Some(s) = newest {
+                        app.last_completed_transfer_id = s.transfer_id;
+                        match s.direction {
+                            reach_files::TransferDirection::Receive => {
+                                let saved_path = s.saved_path.clone();
+                                let inbox_for_cb = inbox_dir.clone();
+                                let saved_for_primary = saved_path.clone();
+                                let saved_for_secondary = saved_path.clone();
+                                let primary_cb: Option<ToastCallback> =
+                                    saved_for_primary.map(|p| {
+                                        Box::new(move || {
+                                            reach_files::open_file(&p);
+                                        }) as ToastCallback
+                                    });
+                                let secondary_cb: ToastCallback = Box::new(move || {
+                                    if let Some(p) = saved_for_secondary {
+                                        reach_files::reveal_in_folder(&p);
+                                    } else {
+                                        reach_files::open_folder(&inbox_for_cb);
+                                    }
+                                });
+                                app.show_action_toast(ActiveActionToast {
+                                    title: "File Received".into(),
+                                    detail: format!("{} -> {}", s.file_name, inbox_name),
+                                    accent: [56, 200, 140, 255],
+                                    primary_label: primary_cb.is_some().then_some("Open File"),
+                                    primary_cb,
+                                    secondary_label: Some("Show in Folder"),
+                                    secondary_cb: Some(secondary_cb),
+                                    created_at: Instant::now(),
+                                    ttl: Duration::from_secs(8),
+                                });
+                            }
+                            reach_files::TransferDirection::Send => {
+                                app.show_toast("File Sent", &s.file_name, [56, 152, 236, 255]);
+                            }
+                        }
+                        need_overlay_redraw = true;
+                    }
+
+                    if let Some((seq, url)) = mgr.clipboard().latest_remote_url() {
+                        if seq > app.last_remote_url_seq {
+                            app.last_remote_url_seq = seq;
+                            app.latest_copied_url = Some(url.clone());
+                            if auto_prompt_url {
+                                let url_for_cb = url.clone();
+                                app.show_action_toast(ActiveActionToast {
+                                    title: "Link Copied on Host".into(),
+                                    detail: url,
+                                    accent: [56, 152, 236, 255],
+                                    primary_label: Some("Open in Browser"),
+                                    primary_cb: Some(Box::new(move || {
+                                        let _ = reach_files::open_url_in_browser(&url_for_cb);
+                                    })),
+                                    secondary_label: None,
+                                    secondary_cb: None,
+                                    created_at: Instant::now(),
+                                    ttl: Duration::from_secs(9),
+                                });
+                                need_overlay_redraw = true;
+                            }
+                        }
+                    }
                 }
             }
             if need_overlay_redraw {
@@ -928,7 +1095,7 @@ struct WlAttemptOutcome {
 async fn run_net_client(
     mut ticket: ConnectionTicket,
     prefs: PerHostSettings,
-    mut pending_launch_app: Option<String>,
+    mut pending_launch_app: Option<InitialAppLaunch>,
     initial_display: DisplayRequest,
     latest_display_req: Arc<std::sync::Mutex<Option<DisplayRequest>>>,
     to_wl: mpsc::Sender<NetToWayland>,
@@ -1209,7 +1376,7 @@ async fn run_net_attempt(
     ticket: &ConnectionTicket,
     prefs: &PerHostSettings,
     codecs: &[Codec],
-    pending_launch_app: &mut Option<String>,
+    pending_launch_app: &mut Option<InitialAppLaunch>,
     initial_display: DisplayRequest,
     latest_display_req: &Arc<std::sync::Mutex<Option<DisplayRequest>>>,
     is_reconnect: bool,
@@ -1790,8 +1957,20 @@ async fn run_net_attempt(
                                         }
                                         audio_out = Some(opened);
                                     }
-                                    if let Some(app_id) = pending_launch_app.take() {
-                                        let _ = ctrl_tx.send(ClientMsg::LaunchApp { app_id });
+                                    if let Some(launch) = pending_launch_app.take() {
+                                        match launch {
+                                            InitialAppLaunch::DesktopApp { app_id } => {
+                                                let _ = ctrl_tx.send(ClientMsg::LaunchApp { app_id });
+                                            }
+                                            InitialAppLaunch::SeamlessApp { app_id, .. } => {
+                                                let _ = ctrl_tx.send(ClientMsg::LaunchAppSeamless { app_id });
+                                            }
+                                            InitialAppLaunch::SeamlessWindow { hwnd, .. } => {
+                                                let _ = ctrl_tx.send(ClientMsg::SelectCaptureTarget(
+                                                    CaptureTarget::Window(hwnd),
+                                                ));
+                                            }
+                                        }
                                     }
                                 }
                                 HostMsg::HostNetworkInfo { wol_macs } => {
@@ -2119,6 +2298,16 @@ struct App {
     was_locked_before_menu: bool,
     last_corner_pill_pref: bool,
     toast: Option<(String, String, [u8; 4], Instant)>,
+    action_toast: Option<ActiveActionToast>,
+    action_toast_layout: ActionToastLayout,
+    action_toast_hovered: Option<ToastAction>,
+    drag_hover_files: Option<usize>,
+    last_drag_accepted_drawn: bool,
+    active_transfer_pill: Option<TransferProgressOverlayData>,
+    last_transfer_poll: Instant,
+    last_remote_url_seq: u64,
+    latest_copied_url: Option<String>,
+    seamless_app_title: Option<String>,
     reconnecting: Option<(u32, u64, String)>,
     last_completed_transfer_id: u64,
     overlay_dirty: bool,
@@ -2345,7 +2534,9 @@ impl App {
             HostMsg::Welcome { host_name, .. } => {
                 self.session_ready = true;
                 self.base_host_name = host_name.clone();
-                if self.remote_active_label.is_empty() {
+                if let Some(seam) = &self.seamless_app_title {
+                    self.window.set_title(&format!("{seam} — {host_name}"));
+                } else if self.remote_active_label.is_empty() {
                     self.window.set_title(&format!("Reach — {host_name}"));
                 } else {
                     self.window
@@ -2549,6 +2740,13 @@ impl App {
             }
             HostMsg::DragInState { accepted } => {
                 self.drag_in_accepted = accepted;
+                if self.drag_hover_files.is_some() && accepted != self.last_drag_accepted_drawn {
+                    self.last_drag_accepted_drawn = accepted;
+                    self.overlay_dirty = true;
+                    if self.is_live {
+                        self.draw_live(qh);
+                    }
+                }
             }
             HostMsg::DragOutOffer { offer_id, files } => {
                 let entries: Vec<ClipboardFileEntry> = files
@@ -2812,6 +3010,50 @@ impl App {
         self.overlay_dirty = true;
     }
 
+    fn show_action_toast(&mut self, toast: ActiveActionToast) {
+        self.action_toast = Some(toast);
+        self.action_toast_hovered = None;
+        self.overlay_dirty = true;
+    }
+
+    fn handle_action_toast_click(&mut self, action: ToastAction, qh: &QueueHandle<Self>) {
+        let Some(mut at) = self.action_toast.take() else {
+            return;
+        };
+        self.action_toast_hovered = None;
+        self.overlay_dirty = true;
+        match action {
+            ToastAction::Primary => {
+                if let Some(cb) = at.primary_cb.take() {
+                    cb();
+                }
+            }
+            ToastAction::Secondary => {
+                if let Some(cb) = at.secondary_cb.take() {
+                    cb();
+                }
+            }
+            ToastAction::Dismiss => {}
+        }
+        if self.is_live {
+            self.draw_live(qh);
+        }
+    }
+
+    fn refresh_latest_copied_url(&mut self) {
+        let from_local = arboard::Clipboard::new()
+            .ok()
+            .and_then(|mut cb| cb.get_text().ok())
+            .and_then(|t| reach_files::extract_handoff_url(&t));
+        let from_remote = self
+            .shared
+            .lock()
+            .ok()
+            .and_then(|g| g.file_mgr.clone())
+            .and_then(|m| m.clipboard().latest_remote_url().map(|(_, u)| u));
+        self.latest_copied_url = from_local.or(from_remote);
+    }
+
     fn open_file_picker_and_send(&mut self) {
         let Some(tx) = self.to_net.clone() else {
             return;
@@ -2862,6 +3104,7 @@ impl App {
         self.quick_menu_open = open;
         self.quick_menu_hovered = None;
         if open {
+            self.refresh_latest_copied_url();
             self.was_locked_before_menu = self.pointer_lock_wanted;
             self.left_button_down = false;
             self.set_pointer_lock(false, qh);
@@ -3056,7 +3299,13 @@ impl App {
                     self.active_window_hwnd = Some(w.hwnd);
                     self.active_monitor_id.clear();
                     self.remote_active_label = format!("App: {}", w.title);
+                    if !self.base_host_name.is_empty() && !w.title.is_empty() {
+                        self.window.set_title(&format!("{} — {}", w.title, self.base_host_name));
+                    }
                     self.send_ctrl(ClientMsg::SelectCaptureTarget(CaptureTarget::Window(w.hwnd)));
+                    if self.live_resize {
+                        self.send_force_resize();
+                    }
                     self.overlay_dirty = true;
                     self.draw_live(qh);
                 }
@@ -3070,6 +3319,17 @@ impl App {
                 self.set_quick_menu_open(false, qh);
                 if let Some(mgr) = self.shared.lock().ok().and_then(|g| g.file_mgr.clone()) {
                     reach_files::open_folder(&mgr.inbox_dir());
+                }
+                self.draw_live(qh);
+            }
+            QuickMenuAction::OpenCopiedUrl => {
+                self.set_quick_menu_open(false, qh);
+                if let Some(url) = self.latest_copied_url.clone() {
+                    if !reach_files::open_url_in_browser(&url) {
+                        self.show_toast("Link Handoff", "Rejected or could not open URL", [251, 191, 36, 255]);
+                    } else {
+                        self.show_toast("Opened in Browser", &url, [56, 200, 140, 255]);
+                    }
                 }
                 self.draw_live(qh);
             }
@@ -3180,6 +3440,7 @@ impl App {
             active_target_label,
             inbox_label,
             active_transfers,
+            has_copied_url: self.latest_copied_url.is_some(),
             is_local_loopback: !self.is_live,
             view_only: !self.host_allow_input,
             hovered: self.quick_menu_hovered,
@@ -3317,7 +3578,10 @@ impl App {
             }
             let want_overlay = self.reconnecting.is_some()
                 || self.quick_menu_open
+                || self.drag_hover_files.is_some()
                 || self.overlay_enabled
+                || self.action_toast.is_some()
+                || self.active_transfer_pill.is_some()
                 || self.toast.is_some()
                 || !self.host_allow_input
                 || show_pill;
@@ -3335,9 +3599,30 @@ impl App {
                     let (surf, layout) = render_clickable_quick_menu(&qdata);
                     self.quick_menu_layout = layout;
                     surf
+                } else if let Some(count) = self.drag_hover_files {
+                    self.last_drag_accepted_drawn = self.drag_in_accepted;
+                    let host_lbl = if self.base_host_name.is_empty() {
+                        "Host"
+                    } else {
+                        &self.base_host_name
+                    };
+                    render_drop_zone_overlay(host_lbl, count, self.drag_in_accepted)
                 } else if self.overlay_enabled {
                     let data = self.build_overlay_data(color_path);
                     render_stats_overlay(&data)
+                } else if let Some(at) = &self.action_toast {
+                    let (surf, layout) = render_action_toast_overlay(
+                        &at.title,
+                        &at.detail,
+                        at.accent,
+                        at.primary_label,
+                        at.secondary_label,
+                        self.action_toast_hovered,
+                    );
+                    self.action_toast_layout = layout;
+                    surf
+                } else if let Some(tp) = &self.active_transfer_pill {
+                    render_transfer_progress_overlay(tp)
                 } else if let Some((title, detail, accent, _)) = &self.toast {
                     render_toast_overlay(title, detail, *accent)
                 } else if !self.host_allow_input {
@@ -3373,6 +3658,10 @@ impl App {
                     .last_size_change
                     .is_none_or(|t| t.elapsed() >= Duration::from_millis(55));
             let t_prs0 = Instant::now();
+            self.vulkan
+                .as_mut()
+                .expect("vk")
+                .set_drop_zone_highlight(self.drag_hover_files.map(|_| self.drag_in_accepted));
             let present_res = self.vulkan.as_mut().expect("vk").present_frame(
                 frame,
                 self.stream_declared_dims,
@@ -3446,7 +3735,10 @@ impl App {
         let show_pill = self.show_corner_pill_pref();
         let want_overlay = self.reconnecting.is_some()
             || self.quick_menu_open
+            || self.drag_hover_files.is_some()
             || self.overlay_enabled
+            || self.action_toast.is_some()
+            || self.active_transfer_pill.is_some()
             || self.toast.is_some()
             || !self.host_allow_input
             || show_pill;
@@ -3463,9 +3755,30 @@ impl App {
                 let (surf, layout) = render_clickable_quick_menu(&qdata);
                 self.quick_menu_layout = layout;
                 surf
+            } else if let Some(count) = self.drag_hover_files {
+                self.last_drag_accepted_drawn = self.drag_in_accepted;
+                let host_lbl = if self.base_host_name.is_empty() {
+                    "Host"
+                } else {
+                    &self.base_host_name
+                };
+                render_drop_zone_overlay(host_lbl, count, self.drag_in_accepted)
             } else if self.overlay_enabled {
                 let data = self.build_overlay_data("wl_shm");
                 render_stats_overlay(&data)
+            } else if let Some(at) = &self.action_toast {
+                let (surf, layout) = render_action_toast_overlay(
+                    &at.title,
+                    &at.detail,
+                    at.accent,
+                    at.primary_label,
+                    at.secondary_label,
+                    self.action_toast_hovered,
+                );
+                self.action_toast_layout = layout;
+                surf
+            } else if let Some(tp) = &self.active_transfer_pill {
+                render_transfer_progress_overlay(tp)
             } else if let Some((title, detail, accent, _)) = &self.toast {
                 render_toast_overlay(title, detail, *accent)
             } else if !self.host_allow_input {
@@ -3493,6 +3806,9 @@ impl App {
                 canvas[dst_start..dst_start + dst_row_bytes]
                     .copy_from_slice(&frame.data[src_start..src_start + dst_row_bytes]);
             }
+        }
+        if self.drag_hover_files.is_some() {
+            draw_drop_zone_border_bgra(canvas, w, h, self.drag_in_accepted);
         }
         if want_overlay {
             if let Some(ov) = self.overlay_surface.as_ref() {
@@ -3658,6 +3974,10 @@ impl DataDeviceHandler for App {
         self.drag_in_offer_active = true;
         self.drag_in_active = false;
         self.drag_in_last_norm = (x_norm, y_norm);
+        self.drag_hover_files = Some(1);
+        self.last_drag_accepted_drawn = self.drag_in_accepted;
+        self.overlay_dirty = true;
+        self.surface_dirty = true;
 
         // Preemptively inspect text/uri-list on enter so we can drive remote OLE DoDragDrop on host.
         if let Ok(mut pipe) = offer.receive("text/uri-list".into()) {
@@ -3704,6 +4024,10 @@ impl DataDeviceHandler for App {
 
     fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {
         self.drag_in_offer_active = false;
+        if self.drag_hover_files.take().is_some() {
+            self.overlay_dirty = true;
+            self.surface_dirty = true;
+        }
         if self.drag_in_active {
             self.drag_in_active = false;
             self.send_ctrl(ClientMsg::DragInLeave);
@@ -3743,6 +4067,10 @@ impl DataDeviceHandler for App {
             return;
         }
         self.drag_in_offer_active = false;
+        if self.drag_hover_files.take().is_some() {
+            self.overlay_dirty = true;
+            self.surface_dirty = true;
+        }
         let Some(offer) = data_device.data::<DataDeviceData>().and_then(|d| d.drag_offer()) else {
             return;
         };
@@ -3902,9 +4230,34 @@ impl PointerHandler for App {
                     }
                     if self.is_live
                         && !self.pointer_lock_wanted
+                        && self.action_toast.is_some()
+                        && !self.overlay_enabled
+                        && self.drag_hover_files.is_none()
+                    {
+                        let next_hover = map_window_point_to_overlay(
+                            px,
+                            py,
+                            pw,
+                            ph,
+                            self.action_toast_layout.width,
+                            self.action_toast_layout.height,
+                            self.action_toast_layout.placement,
+                        )
+                        .and_then(|(ox, oy)| self.action_toast_layout.hit_test(ox, oy));
+                        if next_hover != self.action_toast_hovered {
+                            self.action_toast_hovered = next_hover;
+                            self.overlay_dirty = true;
+                            self.draw_live(qh);
+                        }
+                    }
+                    if self.is_live
+                        && !self.pointer_lock_wanted
                         && self.show_corner_pill_pref()
                         && !self.overlay_enabled
                         && self.toast.is_none()
+                        && self.action_toast.is_none()
+                        && self.active_transfer_pill.is_none()
+                        && self.drag_hover_files.is_none()
                     {
                         let over_pill = map_window_point_to_overlay(
                             px,
@@ -3984,9 +4337,35 @@ impl PointerHandler for App {
                         && !self.pointer_lock_wanted
                         && button == BTN_LEFT
                         && down
+                        && self.action_toast.is_some()
+                        && !self.overlay_enabled
+                        && self.drag_hover_files.is_none()
+                    {
+                        if let Some((ox, oy)) = map_window_point_to_overlay(
+                            px,
+                            py,
+                            pw,
+                            ph,
+                            self.action_toast_layout.width,
+                            self.action_toast_layout.height,
+                            self.action_toast_layout.placement,
+                        ) {
+                            if let Some(action) = self.action_toast_layout.hit_test(ox, oy) {
+                                self.handle_action_toast_click(action, qh);
+                            }
+                            continue;
+                        }
+                    }
+                    if self.is_live
+                        && !self.pointer_lock_wanted
+                        && button == BTN_LEFT
+                        && down
                         && self.show_corner_pill_pref()
                         && !self.overlay_enabled
                         && self.toast.is_none()
+                        && self.action_toast.is_none()
+                        && self.active_transfer_pill.is_none()
+                        && self.drag_hover_files.is_none()
                         && map_window_point_to_overlay(
                             px,
                             py,

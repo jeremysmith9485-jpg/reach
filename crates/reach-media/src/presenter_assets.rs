@@ -156,12 +156,24 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    if (params.overlay_enabled != 0u) {
+    if ((params.overlay_enabled & 1u) != 0u) {
         let o_span = max(params.overlay_rect.zw - params.overlay_rect.xy, vec2<f32>(1e-5, 1e-5));
         let o_uv = (in.uv - params.overlay_rect.xy) / o_span;
         if (o_uv.x >= 0.0 && o_uv.x <= 1.0 && o_uv.y >= 0.0 && o_uv.y <= 1.0) {
             let ov = textureSampleLevel(overlay_tex, samp, o_uv, 0.0);
             color = mix(color, ov.rgb, ov.a);
+        }
+    }
+
+    let drop_flags = params.overlay_enabled & 6u;
+    if (drop_flags != 0u) {
+        let edge_x = min(in.uv.x, 1.0 - in.uv.x);
+        let edge_y = min(in.uv.y, 1.0 - in.uv.y);
+        let edge = min(edge_x, edge_y);
+        if (edge < 0.018) {
+            let glow = pow(clamp(1.0 - edge / 0.018, 0.0, 1.0), 1.6);
+            let tint = select(vec3<f32>(0.98, 0.72, 0.18), vec3<f32>(0.22, 0.88, 0.62), (drop_flags & 2u) != 0u);
+            color = mix(color, tint, glow * 0.82);
         }
     }
 
@@ -387,7 +399,54 @@ pub enum OverlayPlacement {
     #[default]
     TopLeft,
     TopRight,
+    BottomRight,
     Center,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastAction {
+    Primary,
+    Secondary,
+    Dismiss,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActionToastHitBox {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub action: ToastAction,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ActionToastLayout {
+    pub width: u32,
+    pub height: u32,
+    pub placement: OverlayPlacement,
+    pub buttons: Vec<ActionToastHitBox>,
+}
+
+impl ActionToastLayout {
+    pub fn hit_test(&self, ox: u32, oy: u32) -> Option<ToastAction> {
+        self.buttons.iter().find_map(|b| {
+            if ox >= b.x && ox < b.x + b.w && oy >= b.y && oy < b.y + b.h {
+                Some(b.action)
+            } else {
+                None
+            }
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TransferProgressOverlayData {
+    pub direction_receiving: bool,
+    pub file_name: String,
+    pub transferred_bytes: u64,
+    pub total_bytes: u64,
+    pub speed_bps: u64,
+    pub active_count: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -410,6 +469,7 @@ pub enum QuickMenuAction {
     SelectWindow(usize),
     SendFile,
     OpenInbox,
+    OpenCopiedUrl,
     Disconnect,
 }
 
@@ -468,6 +528,7 @@ pub struct QuickMenuOverlayData {
     pub active_target_label: String,
     pub inbox_label: String,
     pub active_transfers: usize,
+    pub has_copied_url: bool,
     pub is_local_loopback: bool,
     pub view_only: bool,
     pub hovered: Option<QuickMenuAction>,
@@ -502,6 +563,7 @@ pub fn compute_overlay_rect_px(
     let (x0, y0) = match placement {
         OverlayPlacement::TopLeft => (pad, pad),
         OverlayPlacement::TopRight => ((dw - pad - draw_w).max(pad), pad),
+        OverlayPlacement::BottomRight => ((dw - pad - draw_w).max(pad), (dh - pad - draw_h).max(pad)),
         OverlayPlacement::Center => (((dw - draw_w) * 0.5).max(pad), ((dh - draw_h) * 0.5).max(pad)),
     };
     [x0, y0, x0 + draw_w, y0 + draw_h]
@@ -841,6 +903,226 @@ fn render_card_lines(
     }
 
     OverlaySurface { width, height, rgba, placement }
+}
+
+/// Draw a glowing drag-and-drop border directly into a software `BGRA8`/`XRGB8888` framebuffer (`wl_shm`).
+pub fn draw_drop_zone_border_bgra(dst_bgra: &mut [u8], dst_w: u32, dst_h: u32, accepted: bool) {
+    if dst_w == 0 || dst_h == 0 || dst_bgra.len() < (dst_w as usize) * (dst_h as usize) * 4 {
+        return;
+    }
+    let thickness = 10u32.min(dst_w / 6).min(dst_h / 6).max(2);
+    let (tr, tg, tb) = if accepted {
+        (56u32, 224, 158)
+    } else {
+        (250u32, 184, 46)
+    };
+    for y in 0..dst_h {
+        let dy = y.min(dst_h - 1 - y);
+        for x in 0..dst_w {
+            let dx = x.min(dst_w - 1 - x);
+            let d = dx.min(dy);
+            if d < thickness {
+                let a = ((thickness - d) as f32 / thickness as f32).powf(1.4) * 0.85;
+                let sa = (a * 255.0) as u32;
+                let inv = 255 - sa;
+                let idx = ((y * dst_w + x) * 4) as usize;
+                dst_bgra[idx] = ((tb * sa + dst_bgra[idx] as u32 * inv) / 255) as u8;
+                dst_bgra[idx + 1] = ((tg * sa + dst_bgra[idx + 1] as u32 * inv) / 255) as u8;
+                dst_bgra[idx + 2] = ((tr * sa + dst_bgra[idx + 2] as u32 * inv) / 255) as u8;
+                dst_bgra[idx + 3] = 255;
+            }
+        }
+    }
+}
+
+/// Rasterize the centered drag-and-drop prompt card shown while files hover over the stream window.
+pub fn render_drop_zone_overlay(host_name: &str, file_count: usize, accepted: bool) -> OverlaySurface {
+    if !accepted {
+        let lines = [
+            ("FILE TRANSFERS DISABLED BY HOST", [254u8, 243, 199, 255]),
+            ("Enable file sharing on the host to drop files here", [251u8, 191, 36, 255]),
+        ];
+        return render_card_lines(&lines, [251, 191, 36, 255], 50, OverlayPlacement::Center);
+    }
+    let target = if host_name.trim().is_empty() {
+        "HOST".to_string()
+    } else {
+        host_name.to_uppercase()
+    };
+    let count_lbl = if file_count <= 1 {
+        "Drop to send 1 file directly to host".to_string()
+    } else {
+        format!("Drop to send {file_count} files directly to host")
+    };
+    let title = format!("DROP TO SEND TO {target}");
+    let lines = [
+        (title.as_str(), [236u8, 253, 245, 255]),
+        (count_lbl.as_str(), [110u8, 231, 183, 255]),
+    ];
+    render_card_lines(&lines, [52, 211, 153, 255], 48, OverlayPlacement::Center)
+}
+
+fn fmt_overlay_speed(bps: u64) -> String {
+    if bps >= 1_000_000 {
+        format!("{:.1} MB/s", bps as f64 / 1_000_000.0)
+    } else if bps >= 1_000 {
+        format!("{:.0} KB/s", bps as f64 / 1_000.0)
+    } else {
+        format!("{bps} B/s")
+    }
+}
+
+/// Rasterize a compact floating bottom-right transfer progress/speed pill during active file sync.
+pub fn render_transfer_progress_overlay(d: &TransferProgressOverlayData) -> OverlaySurface {
+    let width = 368u32;
+    let height = 56u32;
+    let mut rgba = vec![0u8; (width * height * 4) as usize];
+    let accent = if d.direction_receiving {
+        [52u8, 211, 153, 255]
+    } else {
+        [96u8, 165, 250, 255]
+    };
+    fill_rounded_rect(
+        &mut rgba,
+        width,
+        height,
+        0,
+        0,
+        width,
+        height,
+        10,
+        [11, 16, 26, 236],
+        Some([64, 86, 118, 244]),
+    );
+    fill_rounded_rect(&mut rgba, width, height, 0, 0, 4, height, 2, accent, None);
+
+    let verb = if d.direction_receiving { "Receiving" } else { "Sending" };
+    let extra = if d.active_count > 1 {
+        format!(" (+{})", d.active_count - 1)
+    } else {
+        String::new()
+    };
+    let name = truncate_ascii(&d.file_name, 24);
+    let title = format!("{verb} {name}{extra}");
+    draw_text(&mut rgba, width, height, 14, 10, &title, [241, 245, 249, 255]);
+
+    let frac = if d.total_bytes > 0 {
+        (d.transferred_bytes as f32 / d.total_bytes as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let pct = (frac * 100.0).round() as u32;
+    let meta = format!("{pct}%  |  {}", fmt_overlay_speed(d.speed_bps));
+    draw_text(&mut rgba, width, height, 14, 26, &meta, accent);
+
+    let bar_x = 14u32;
+    let bar_y = 41u32;
+    let bar_w = width - 28;
+    let bar_h = 6u32;
+    fill_rounded_rect(
+        &mut rgba,
+        width,
+        height,
+        bar_x,
+        bar_y,
+        bar_w,
+        bar_h,
+        3,
+        [30, 41, 59, 255],
+        None,
+    );
+    let fill_w = ((bar_w as f32 * frac).round() as u32).max(if frac > 0.0 { 4 } else { 0 });
+    if fill_w > 0 {
+        fill_rounded_rect(&mut rgba, width, height, bar_x, bar_y, fill_w, bar_h, 3, accent, None);
+    }
+
+    OverlaySurface {
+        width,
+        height,
+        rgba,
+        placement: OverlayPlacement::BottomRight,
+    }
+}
+
+/// Rasterize a clickable bottom-right completion/action toast (e.g. Open File / Show in Folder / Open in Browser).
+pub fn render_action_toast_overlay(
+    title: &str,
+    detail: &str,
+    accent: [u8; 4],
+    primary_label: Option<&str>,
+    secondary_label: Option<&str>,
+    hovered: Option<ToastAction>,
+) -> (OverlaySurface, ActionToastLayout) {
+    let width = 430u32;
+    let height = 84u32;
+    let mut rgba = vec![0u8; (width * height * 4) as usize];
+    let mut buttons = Vec::with_capacity(3);
+
+    fill_rounded_rect(
+        &mut rgba,
+        width,
+        height,
+        0,
+        0,
+        width,
+        height,
+        10,
+        [11, 16, 26, 242],
+        Some([72, 94, 126, 248]),
+    );
+    fill_rounded_rect(&mut rgba, width, height, 0, 0, 4, height, 2, accent, None);
+
+    let t_clean = truncate_ascii(title, 48);
+    let d_clean = truncate_ascii(detail, 49);
+    draw_text(&mut rgba, width, height, 14, 12, &t_clean, [248, 250, 252, 255]);
+    draw_text(&mut rgba, width, height, 14, 28, &d_clean, [186, 204, 226, 255]);
+
+    let by = 48u32;
+    let bh = 26u32;
+    let mut bx = 14u32;
+    let mut add_btn = |x: u32, w: u32, lbl: &str, active: bool, act: ToastAction| {
+        let is_hover = hovered == Some(act);
+        let (fill, border, fg) = if active {
+            if is_hover {
+                ([62, 134, 226, 255], [147, 197, 253, 255], [255, 255, 255, 255])
+            } else {
+                ([37, 99, 185, 245], [96, 165, 250, 255], [241, 245, 249, 255])
+            }
+        } else if is_hover {
+            ([44, 58, 82, 248], [116, 146, 190, 255], [255, 255, 255, 255])
+        } else {
+            ([24, 33, 49, 235], [56, 72, 98, 230], [218, 228, 242, 255])
+        };
+        fill_rounded_rect(&mut rgba, width, height, x, by, w, bh, 6, fill, Some(border));
+        draw_text_centered(&mut rgba, width, height, x, by, w, bh, lbl, fg);
+        buttons.push(ActionToastHitBox { x, y: by, w, h: bh, action: act });
+    };
+
+    if let Some(p_lbl) = primary_label {
+        let pw = 148u32;
+        add_btn(bx, pw, p_lbl, true, ToastAction::Primary);
+        bx += pw + 8;
+    }
+    if let Some(s_lbl) = secondary_label {
+        let sw = 148u32;
+        add_btn(bx, sw, s_lbl, false, ToastAction::Secondary);
+    }
+    add_btn(width - 14 - 72, 72, "Close", false, ToastAction::Dismiss);
+
+    (
+        OverlaySurface {
+            width,
+            height,
+            rgba,
+            placement: OverlayPlacement::BottomRight,
+        },
+        ActionToastLayout {
+            width,
+            height,
+            placement: OverlayPlacement::BottomRight,
+            buttons,
+        },
+    )
 }
 
 /// Rasterize the subtle corner menu pill (`88x28`, top-right) when enabled in Settings (OFF by default).
@@ -1247,38 +1529,89 @@ pub fn render_clickable_quick_menu(d: &QuickMenuOverlayData) -> (OverlaySurface,
     } else {
         "Send File...".to_string()
     };
-    draw_button(
-        &mut rgba,
-        width,
-        height,
-        &mut buttons,
-        pad,
-        bar_y,
-        156,
-        34,
-        &send_lbl,
-        false,
-        d.is_local_loopback,
-        false,
-        d.hovered,
-        QuickMenuAction::SendFile,
-    );
-    draw_button(
-        &mut rgba,
-        width,
-        height,
-        &mut buttons,
-        pad + 166,
-        bar_y,
-        132,
-        34,
-        "Open Inbox",
-        false,
-        false,
-        false,
-        d.hovered,
-        QuickMenuAction::OpenInbox,
-    );
+    if d.has_copied_url {
+        draw_button(
+            &mut rgba,
+            width,
+            height,
+            &mut buttons,
+            pad,
+            bar_y,
+            132,
+            34,
+            &send_lbl,
+            false,
+            d.is_local_loopback,
+            false,
+            d.hovered,
+            QuickMenuAction::SendFile,
+        );
+        draw_button(
+            &mut rgba,
+            width,
+            height,
+            &mut buttons,
+            pad + 140,
+            bar_y,
+            116,
+            34,
+            "Open Inbox",
+            false,
+            false,
+            false,
+            d.hovered,
+            QuickMenuAction::OpenInbox,
+        );
+        draw_button(
+            &mut rgba,
+            width,
+            height,
+            &mut buttons,
+            pad + 264,
+            bar_y,
+            116,
+            34,
+            "Open Link",
+            true,
+            false,
+            false,
+            d.hovered,
+            QuickMenuAction::OpenCopiedUrl,
+        );
+    } else {
+        draw_button(
+            &mut rgba,
+            width,
+            height,
+            &mut buttons,
+            pad,
+            bar_y,
+            156,
+            34,
+            &send_lbl,
+            false,
+            d.is_local_loopback,
+            false,
+            d.hovered,
+            QuickMenuAction::SendFile,
+        );
+        draw_button(
+            &mut rgba,
+            width,
+            height,
+            &mut buttons,
+            pad + 166,
+            bar_y,
+            132,
+            34,
+            "Open Inbox",
+            false,
+            false,
+            false,
+            d.hovered,
+            QuickMenuAction::OpenInbox,
+        );
+    }
     draw_button(
         &mut rgba,
         width,
@@ -1673,6 +2006,7 @@ mod tests {
             active_target_label: "Virtual 1718x1398".into(),
             inbox_label: "Reach Inbox".into(),
             active_transfers: 1,
+            has_copied_url: false,
             is_local_loopback: false,
             view_only: false,
             hovered: Some(QuickMenuAction::Disconnect),
@@ -1777,6 +2111,7 @@ mod tests {
             active_target_label: "Primary".into(),
             inbox_label: "Reach Inbox".into(),
             active_transfers: 0,
+            has_copied_url: true,
             is_local_loopback: false,
             view_only: false,
             hovered: None,
@@ -1791,6 +2126,10 @@ mod tests {
         assert!(
             layout.buttons.iter().any(|b| b.action == QuickMenuAction::SetVideoCodec(1)),
             "quick menu should expose live codec buttons"
+        );
+        assert!(
+            layout.buttons.iter().any(|b| b.action == QuickMenuAction::OpenCopiedUrl),
+            "quick menu should expose Open Link button when URL is available"
         );
 
         for (i, a) in layout.buttons.iter().enumerate() {
@@ -1901,5 +2240,55 @@ mod tests {
 
         // Large mismatch (>= 128px difference) -> do not crop.
         assert_eq!(compute_content_crop_and_dims(2560, 1440, 1920, 1080), ((2560, 1440), [1.0, 1.0]));
+    }
+
+    #[test]
+    fn drop_zone_progress_pill_and_action_toast_render_cleanly() {
+        let dz_ok = render_drop_zone_overlay("GAMING-PC", 2, true);
+        assert_eq!(dz_ok.placement, OverlayPlacement::Center);
+        assert_eq!(dz_ok.rgba.len(), (dz_ok.width * dz_ok.height * 4) as usize);
+
+        let dz_no = render_drop_zone_overlay("GAMING-PC", 1, false);
+        assert_eq!(dz_no.placement, OverlayPlacement::Center);
+
+        let prog = render_transfer_progress_overlay(&TransferProgressOverlayData {
+            direction_receiving: true,
+            file_name: "very-long-report-final-v2.pdf".into(),
+            transferred_bytes: 64 * 1024 * 1024,
+            total_bytes: 100 * 1024 * 1024,
+            speed_bps: 48_200_000,
+            active_count: 2,
+        });
+        assert_eq!(prog.placement, OverlayPlacement::BottomRight);
+        assert_eq!(prog.rgba.len(), (prog.width * prog.height * 4) as usize);
+
+        let (toast_s, layout) = render_action_toast_overlay(
+            "File Received",
+            "report.pdf -> Reach Inbox",
+            [52, 211, 153, 255],
+            Some("Open File"),
+            Some("Show in Folder"),
+            Some(ToastAction::Primary),
+        );
+        assert_eq!(toast_s.placement, OverlayPlacement::BottomRight);
+        assert_eq!(layout.placement, OverlayPlacement::BottomRight);
+        assert_eq!(layout.buttons.len(), 3);
+        for (i, a) in layout.buttons.iter().enumerate() {
+            assert!(a.x + a.w <= layout.width && a.y + a.h <= layout.height);
+            assert_eq!(layout.hit_test(a.x + a.w / 2, a.y + a.h / 2), Some(a.action));
+            for b in &layout.buttons[i + 1..] {
+                let ox = a.x < b.x + b.w && a.x + a.w > b.x;
+                let oy = a.y < b.y + b.h && a.y + a.h > b.y;
+                assert!(!(ox && oy), "overlapping toast buttons: {a:?} vs {b:?}");
+            }
+        }
+        let br = compute_overlay_rect_px(toast_s.width, toast_s.height, 1920, 1080, OverlayPlacement::BottomRight);
+        assert!(br[2] <= 1920.0 && br[3] <= 1080.0 && br[0] > 1000.0 && br[1] > 800.0);
+
+        let mut bgra = vec![0u8; 200 * 120 * 4];
+        draw_drop_zone_border_bgra(&mut bgra, 200, 120, true);
+        assert!(bgra[1] > 100 && bgra[3] == 255);
+        let center_idx = (60 * 200 + 100) * 4;
+        assert_eq!(bgra[center_idx + 3], 0);
     }
 }

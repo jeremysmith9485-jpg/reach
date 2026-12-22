@@ -467,8 +467,18 @@ pub fn detect_host_apps() -> Vec<PinnedApp> {
     }
 }
 
-/// Launch a pinned app completely detached (no shell, never waited on or killed on disconnect).
-pub fn launch_pinned_app(app: &PinnedApp) -> Result<()> {
+/// Lowercase executable filename (e.g. `"steam.exe"`) for matching newly spawned app windows.
+pub fn executable_basename(app: &PinnedApp) -> String {
+    app.executable
+        .rsplit(['/', '\\'])
+        .find(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+/// Launch a pinned app completely detached (no shell, never waited on or killed on disconnect),
+/// returning the spawned process ID when available.
+pub fn launch_pinned_app_with_pid(app: &PinnedApp) -> Result<u32> {
     let exe_path = Path::new(&app.executable);
     if !exe_path.exists() {
         bail!("executable not found: {}", exe_path.display());
@@ -494,11 +504,17 @@ pub fn launch_pinned_app(app: &PinnedApp) -> Result<()> {
         cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
     }
 
-    let _child = cmd
+    let child = cmd
         .spawn()
         .with_context(|| format!("spawn {}", exe_path.display()))?;
-    tracing::info!("launched pinned app '{}' ({})", app.name, app.executable);
-    Ok(())
+    let pid = child.id();
+    tracing::info!("launched pinned app '{}' ({}, pid={pid})", app.name, app.executable);
+    Ok(pid)
+}
+
+/// Launch a pinned app completely detached (no shell, never waited on or killed on disconnect).
+pub fn launch_pinned_app(app: &PinnedApp) -> Result<()> {
+    launch_pinned_app_with_pid(app).map(|_| ())
 }
 
 #[cfg(test)]

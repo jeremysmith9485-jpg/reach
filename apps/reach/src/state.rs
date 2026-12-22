@@ -264,6 +264,17 @@ pub fn should_auto_lock_on_disconnect(
     enabled && !is_loopback && !taken_over && !host_stopping
 }
 
+/// How to handle an initial app/window launch right after the client session connects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InitialAppLaunch {
+    /// Launch a pinned app inside the regular desktop stream.
+    DesktopApp { app_id: String },
+    /// Launch (or attach to) a pinned app inside a dedicated seamless 1:1 window.
+    SeamlessApp { app_id: String, app_name: String },
+    /// Attach directly to an already-open host window in a dedicated seamless 1:1 window.
+    SeamlessWindow { hwnd: u64, title: String },
+}
+
 #[derive(Debug, Clone)]
 pub struct ActivePairingUi {
     pub pin_display: String,
