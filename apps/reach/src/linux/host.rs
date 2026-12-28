@@ -922,7 +922,9 @@ async fn handle_session(
     let client_max_bps = Arc::new(AtomicU64::new(
         (settings.bitrate_mbps as u64 * 1_000_000).max(3_000_000),
     ));
-    let client_live_resize = Arc::new(AtomicBool::new(settings.live_resize_virtual));
+    let client_live_resize = Arc::new(AtomicBool::new(
+        settings.live_resize_virtual && initial_display.width >= 640 && initial_display.height >= 480,
+    ));
     let initial_fps = if settings.target_fps > 0 {
         settings.target_fps.clamp(30, 144)
     } else {

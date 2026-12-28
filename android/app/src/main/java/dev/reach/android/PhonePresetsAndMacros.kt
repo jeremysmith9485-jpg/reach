@@ -110,6 +110,25 @@ fun computeSessionViewport(
     }
 }
 
+/**
+ * Guards automatic host display resize requests so opening or animating the Android soft keyboard
+ * (IME), entering Picture-in-Picture, or disabling auto-resize never triggers a host mode switch.
+ */
+fun shouldSendAutoDisplayResize(
+    started: Boolean,
+    liveResizeEnabled: Boolean,
+    isInPipMode: Boolean,
+    imeInsetPx: Int,
+    viewportW: Int,
+    viewportH: Int,
+): Boolean =
+    started &&
+        liveResizeEnabled &&
+        !isInPipMode &&
+        imeInsetPx <= 0 &&
+        viewportW > 0 &&
+        viewportH > 0
+
 enum class SessionMacro(
     val id: String,
     val label: String,

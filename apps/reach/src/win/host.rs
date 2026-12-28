@@ -1029,9 +1029,11 @@ async fn handle_session(
             .ok()
             .map(|g| g.host_settings.recent_vdd_modes.clone())
             .unwrap_or_else(|| settings.recent_vdd_modes.clone());
+        let apply_init_res =
+            should_apply_initial_display_resize(settings.live_resize_virtual, initial_display);
         let init_rw = (initial_display.width & !1).clamp(640, 7680);
         let init_rh = (initial_display.height & !1).clamp(480, 4320);
-        let pref_mode = settings.live_resize_virtual.then_some((init_rw, init_rh));
+        let pref_mode = apply_init_res.then_some((init_rw, init_rh));
         let preseed_hz = init_hz.max(60);
         let guard = if settings.solo_virtual_display && !is_loopback {
             match SoloGuard::enter_virtual_only_with_modes(&cached_modes, pref_mode, preseed_hz) {
@@ -1054,7 +1056,7 @@ async fn handle_session(
         let mut switched_dev = None;
         let mut init_dpi_guard = None;
         if let Some(vd) = vdd::find_virtual_display() {
-            if settings.live_resize_virtual {
+            if apply_init_res {
                 let target_w = init_rw;
                 let target_h = init_rh;
                 let vdd_hz = preseed_hz;
@@ -1210,7 +1212,9 @@ async fn handle_session(
     let client_max_bps = Arc::new(AtomicU64::new(
         (settings.bitrate_mbps as u64 * 1_000_000).max(3_000_000),
     ));
-    let client_live_resize = Arc::new(AtomicBool::new(settings.live_resize_virtual));
+    let apply_init_live_resize =
+        should_apply_initial_display_resize(settings.live_resize_virtual, initial_display);
+    let client_live_resize = Arc::new(AtomicBool::new(apply_init_live_resize));
     let target_refresh_hz = Arc::new(AtomicU32::new(init_hz));
     let client_hdr_supported = Arc::new(AtomicBool::new(false));
     let client_hdr_enabled = Arc::new(AtomicBool::new(false));
@@ -1517,7 +1521,9 @@ async fn handle_session(
                                     focus_host_window(hwnd);
                                     if live_r.load(Ordering::Relaxed) {
                                         let req = *last_disp.lock().unwrap();
-                                        let _ = resize_host_window(hwnd, req.width & !1, req.height & !1);
+                                        if req.width >= 640 && req.height >= 480 {
+                                            let _ = resize_host_window(hwnd, req.width & !1, req.height & !1);
+                                        }
                                     }
                                     *req_t.lock().unwrap() = Some(CaptureTarget::Window(hwnd));
                                     let _ = tx_s.send(HostMsg::AppLaunchResult {
@@ -2123,6 +2129,13 @@ async fn handle_session(
     Ok(())
 }
 
+pub(crate) fn should_apply_initial_display_resize(
+    host_live_resize: bool,
+    req: DisplayRequest,
+) -> bool {
+    host_live_resize && req.width >= 640 && req.height >= 480
+}
+
 fn resolve_target_hz(req_mhz: u32, cap_fps: u32) -> u32 {
     if cap_fps > 0 {
         return cap_fps.clamp(30, 144);
@@ -2586,7 +2599,9 @@ fn capture_encode_loop(
                         focus_host_window(*hwnd);
                         if client_live_resize.load(Ordering::Relaxed) {
                             let req = *last_client_display.lock().unwrap();
-                            let _ = resize_host_window(*hwnd, req.width & !1, req.height & !1);
+                            if req.width >= 640 && req.height >= 480 {
+                                let _ = resize_host_window(*hwnd, req.width & !1, req.height & !1);
+                            }
                         }
                         Capturer::open_window_with_hdr(*hwnd, cur_capture_cursor, settings.hdr_p010)
                     }
@@ -3343,6 +3358,34 @@ fn capture_encode_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initial_display_resize_respects_client_zero_size_and_host_flag() {
+        let valid = DisplayRequest {
+            width: 1920,
+            height: 1080,
+            scale_permille: 1000,
+            refresh_mhz: 60_000,
+        };
+        let keep_native = DisplayRequest {
+            width: 0,
+            height: 0,
+            scale_permille: 0,
+            refresh_mhz: 60_000,
+        };
+        assert!(!should_apply_initial_display_resize(true, keep_native));
+        assert!(!should_apply_initial_display_resize(false, valid));
+        assert!(!should_apply_initial_display_resize(
+            true,
+            DisplayRequest {
+                width: 320,
+                height: 240,
+                scale_permille: 1000,
+                refresh_mhz: 60_000,
+            }
+        ));
+        assert!(should_apply_initial_display_resize(true, valid));
+    }
 
     #[test]
     fn defers_transient_wgc_dimensions_while_vdd_switch_in_flight() {

@@ -178,19 +178,38 @@ object ViewportGeometry {
         streamH: Int,
         cursorX: Float,
         cursorY: Float,
+        allowOverscroll: Boolean = false,
+        topLockFraction: Float? = null,
     ): ViewportTransform {
         val clampedZoom = zoom.coerceIn(ViewportTransform.MIN_ZOOM, ViewportTransform.MAX_ZOOM)
+        val effectiveOverscroll = allowOverscroll && topLockFraction == null
         val rect = computeVideoRect(
             viewW = viewW,
             viewH = viewH,
             streamW = streamW,
             streamH = streamH,
             transform = ViewportTransform(clampedZoom, 0f, 0f),
-            allowOverscroll = true,
+            allowOverscroll = effectiveOverscroll,
+            topLockFraction = topLockFraction,
         )
-        val panX = (0.5f - cursorX.coerceIn(0f, 1f)) * rect.width
-        val panY = (0.5f - cursorY.coerceIn(0f, 1f)) * rect.height
-        return ViewportTransform(clampedZoom, panX, panY)
+        val cx = cursorX.coerceIn(0f, 1f)
+        val cy = cursorY.coerceIn(0f, 1f)
+        val panX = (0.5f - cx) * rect.width
+        val panY = if (topLockFraction != null) {
+            val fitH = viewH * topLockFraction
+            fitH * 0.5f - cy * rect.height
+        } else {
+            (0.5f - cy) * rect.height
+        }
+        return clamp(
+            current = ViewportTransform(clampedZoom, panX, panY),
+            viewW = viewW,
+            viewH = viewH,
+            streamW = streamW,
+            streamH = streamH,
+            allowOverscroll = effectiveOverscroll,
+            topLockFraction = topLockFraction,
+        )
     }
 
     fun normalizedToViewCoords(
@@ -576,8 +595,21 @@ class ViewportTransformController {
     fun resetKeepingCenter(cursorX: Float, cursorY: Float) {
         val vw = viewW.toFloat().coerceAtLeast(1f)
         val vh = viewH.toFloat().coerceAtLeast(1f)
-        if (allowOverscroll && topLockFraction == null) {
-            applyTransform(ViewportGeometry.centerOnCursor(ViewportTransform.MIN_ZOOM, vw, vh, streamW, streamH, cursorX, cursorY))
+        val effectiveOverscroll = allowOverscroll && topLockFraction == null
+        if (effectiveOverscroll) {
+            applyTransform(
+                ViewportGeometry.centerOnCursor(
+                    zoom = ViewportTransform.MIN_ZOOM,
+                    viewW = vw,
+                    viewH = vh,
+                    streamW = streamW,
+                    streamH = streamH,
+                    cursorX = cursorX,
+                    cursorY = cursorY,
+                    allowOverscroll = true,
+                    topLockFraction = topLockFraction,
+                ),
+            )
         } else {
             applyTransform(ViewportTransform())
         }
@@ -590,7 +622,19 @@ class ViewportTransformController {
         }
         val vw = viewW.toFloat().coerceAtLeast(1f)
         val vh = viewH.toFloat().coerceAtLeast(1f)
-        applyTransform(ViewportGeometry.centerOnCursor(transform.zoom, vw, vh, streamW, streamH, cursorX, cursorY))
+        applyTransform(
+            ViewportGeometry.centerOnCursor(
+                zoom = transform.zoom,
+                viewW = vw,
+                viewH = vh,
+                streamW = streamW,
+                streamH = streamH,
+                cursorX = cursorX,
+                cursorY = cursorY,
+                allowOverscroll = allowOverscroll && topLockFraction == null,
+                topLockFraction = topLockFraction,
+            ),
+        )
     }
 
     fun zoomCenteredOnCursor(scaleFactor: Float, cursorX: Float, cursorY: Float) {
@@ -602,7 +646,19 @@ class ViewportTransformController {
         val nextZoom = (transform.zoom * safeScale).coerceIn(ViewportTransform.MIN_ZOOM, ViewportTransform.MAX_ZOOM)
         val vw = viewW.toFloat().coerceAtLeast(1f)
         val vh = viewH.toFloat().coerceAtLeast(1f)
-        applyTransform(ViewportGeometry.centerOnCursor(nextZoom, vw, vh, streamW, streamH, cursorX, cursorY))
+        applyTransform(
+            ViewportGeometry.centerOnCursor(
+                zoom = nextZoom,
+                viewW = vw,
+                viewH = vh,
+                streamW = streamW,
+                streamH = streamH,
+                cursorX = cursorX,
+                cursorY = cursorY,
+                allowOverscroll = allowOverscroll && topLockFraction == null,
+                topLockFraction = topLockFraction,
+            ),
+        )
     }
 
     fun zoomBy(factor: Float) {
@@ -701,6 +757,8 @@ class ViewportTransformController {
                 streamH = streamH,
                 cursorX = centeredCursor.first,
                 cursorY = centeredCursor.second,
+                allowOverscroll = effectiveOverscroll,
+                topLockFraction = topLockFraction,
             )
         } else {
             ViewportGeometry.snapIfNearReset(transform, effectiveOverscroll)

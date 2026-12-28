@@ -166,31 +166,90 @@ class ViewportTransformTest {
     }
 
     @Test
-    fun centeredPanOverscrollAllowsFullCornerReachAtOneX() {
+    fun centeredPanClampsToDisplayEdgesAtOneXWithNoVoid() {
         val viewW = 1600f
         val viewH = 900f
         val streamW = 1600
         val streamH = 900
 
-        // Cursor at top-left corner (0, 0) at 1.0x zoom must place (0, 0) at exact view center (800, 450).
+        // At 1.0x zoom, centering on any corner must keep pan at (0, 0) so no off-edge void appears.
         val topLeftTf = ViewportGeometry.centerOnCursor(1f, viewW, viewH, streamW, streamH, 0f, 0f)
+        assertEquals(0f, topLeftTf.panX, 0.01f)
+        assertEquals(0f, topLeftTf.panY, 0.01f)
         val (sx0, sy0) = ViewportGeometry.normalizedToViewCoords(
-            0f, 0f, viewW, viewH, streamW, streamH, topLeftTf, allowOverscroll = true,
+            0f, 0f, viewW, viewH, streamW, streamH, topLeftTf, allowOverscroll = false,
         )
-        assertEquals(viewW * 0.5f, sx0, 0.01f)
-        assertEquals(viewH * 0.5f, sy0, 0.01f)
+        assertEquals(0f, sx0, 0.01f)
+        assertEquals(0f, sy0, 0.01f)
 
-        // Cursor at bottom-right corner (1, 1) at 1.0x zoom must also sit at exact view center.
         val botRightTf = ViewportGeometry.centerOnCursor(1f, viewW, viewH, streamW, streamH, 1f, 1f)
+        assertEquals(0f, botRightTf.panX, 0.01f)
+        assertEquals(0f, botRightTf.panY, 0.01f)
         val (sx1, sy1) = ViewportGeometry.normalizedToViewCoords(
-            1f, 1f, viewW, viewH, streamW, streamH, botRightTf, allowOverscroll = true,
+            1f, 1f, viewW, viewH, streamW, streamH, botRightTf, allowOverscroll = false,
         )
-        assertEquals(viewW * 0.5f, sx1, 0.01f)
-        assertEquals(viewH * 0.5f, sy1, 0.01f)
+        assertEquals(viewW, sx1, 0.01f)
+        assertEquals(viewH, sy1, 0.01f)
     }
 
     @Test
-    fun centeredPanZoomKeepsCursorPinnedToScreenCenter() {
+    fun centeredPanZoomPinsInteriorCursorAndMovesOffCenterAtEdges() {
+        val viewW = 1600f
+        val viewH = 900f
+        val streamW = 1600
+        val streamH = 900
+
+        // Interior cursor at 2.0x stays pinned at exact screen center with no void.
+        val cxMid = 0.35f
+        val cyMid = 0.60f
+        val midTf = ViewportGeometry.centerOnCursor(2.0f, viewW, viewH, streamW, streamH, cxMid, cyMid)
+        val midRect = ViewportGeometry.computeVideoRect(viewW, viewH, streamW, streamH, midTf, allowOverscroll = false)
+        assertTrue(midRect.left <= 0.01f)
+        assertTrue(midRect.left + midRect.width >= viewW - 0.01f)
+        assertTrue(midRect.top <= 0.01f)
+        assertTrue(midRect.top + midRect.height >= viewH - 0.01f)
+        val (midSx, midSy) = ViewportGeometry.normalizedToViewCoords(
+            cxMid, cyMid, viewW, viewH, streamW, streamH, midTf, allowOverscroll = false,
+        )
+        assertEquals(viewW * 0.5f, midSx, 0.01f)
+        assertEquals(viewH * 0.5f, midSy, 0.01f)
+
+        // Near top-left edge: video rect clamps flush to (0, 0), cursor slides off-center to reach (0.05, 0.05).
+        val nearTf = ViewportGeometry.centerOnCursor(2.0f, viewW, viewH, streamW, streamH, 0.05f, 0.05f)
+        val nearRect = ViewportGeometry.computeVideoRect(viewW, viewH, streamW, streamH, nearTf, allowOverscroll = false)
+        assertEquals(0f, nearRect.left, 0.01f)
+        assertEquals(0f, nearRect.top, 0.01f)
+        val (nearSx, nearSy) = ViewportGeometry.normalizedToViewCoords(
+            0.05f, 0.05f, viewW, viewH, streamW, streamH, nearTf, allowOverscroll = false,
+        )
+        assertEquals(160f, nearSx, 0.05f)
+        assertEquals(90f, nearSy, 0.05f)
+
+        // At top-left corner (0, 0): rect flush at (0, 0), cursor at (0, 0).
+        val corner0Tf = ViewportGeometry.centerOnCursor(2.0f, viewW, viewH, streamW, streamH, 0f, 0f)
+        val corner0Rect = ViewportGeometry.computeVideoRect(viewW, viewH, streamW, streamH, corner0Tf, allowOverscroll = false)
+        assertEquals(0f, corner0Rect.left, 0.01f)
+        assertEquals(0f, corner0Rect.top, 0.01f)
+        val (c0x, c0y) = ViewportGeometry.normalizedToViewCoords(
+            0f, 0f, viewW, viewH, streamW, streamH, corner0Tf, allowOverscroll = false,
+        )
+        assertEquals(0f, c0x, 0.01f)
+        assertEquals(0f, c0y, 0.01f)
+
+        // At bottom-right corner (1, 1): rect flush at (viewW, viewH), cursor at (viewW, viewH).
+        val corner1Tf = ViewportGeometry.centerOnCursor(2.0f, viewW, viewH, streamW, streamH, 1f, 1f)
+        val corner1Rect = ViewportGeometry.computeVideoRect(viewW, viewH, streamW, streamH, corner1Tf, allowOverscroll = false)
+        assertEquals(viewW, corner1Rect.left + corner1Rect.width, 0.01f)
+        assertEquals(viewH, corner1Rect.top + corner1Rect.height, 0.01f)
+        val (c1x, c1y) = ViewportGeometry.normalizedToViewCoords(
+            1f, 1f, viewW, viewH, streamW, streamH, corner1Tf, allowOverscroll = false,
+        )
+        assertEquals(viewW, c1x, 0.01f)
+        assertEquals(viewH, c1y, 0.01f)
+    }
+
+    @Test
+    fun centeredPanWithExplicitOverscrollKeepsLegacyBehaviorWhenRequested() {
         val viewW = 1280f
         val viewH = 800f
         val streamW = 1920
@@ -198,7 +257,9 @@ class ViewportTransformTest {
         val cx = 0.23f
         val cy = 0.81f
 
-        val zoomed = ViewportGeometry.centerOnCursor(2.4f, viewW, viewH, streamW, streamH, cx, cy)
+        val zoomed = ViewportGeometry.centerOnCursor(
+            2.4f, viewW, viewH, streamW, streamH, cx, cy, allowOverscroll = true,
+        )
         val (sx, sy) = ViewportGeometry.normalizedToViewCoords(
             cx, cy, viewW, viewH, streamW, streamH, zoomed, allowOverscroll = true,
         )

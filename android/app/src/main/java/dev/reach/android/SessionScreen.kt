@@ -177,6 +177,7 @@ import uniffi.reach_android.setMicPttHeld
 import uniffi.reach_android.setMicPttMode
 import uniffi.reach_android.setMouseModePolicy
 import uniffi.reach_android.setSessionDisplayScale
+import uniffi.reach_android.setSessionLiveResize
 import uniffi.reach_android.setSessionTargetFps
 import uniffi.reach_android.startSession
 import uniffi.reach_android.stopSession
@@ -318,6 +319,9 @@ fun SessionScreen(
     var targetFpsSynced by remember(ticketCode) { mutableStateOf(false) }
     var displayScalePct by remember(ticketCode) { mutableIntStateOf(0) }
     var displayScaleSynced by remember(ticketCode) { mutableStateOf(false) }
+    var liveResizeEnabled by remember(ticketCode) { mutableStateOf(true) }
+    var liveResizeSynced by remember(ticketCode) { mutableStateOf(false) }
+    var lastImeActiveMs by remember(ticketCode) { mutableLongStateOf(0L) }
     var showKeysBar by remember { mutableStateOf(false) }
     var pointerCaptured by remember { mutableStateOf(false) }
     var hasRenderedVideo by remember(ticketCode) { mutableStateOf(false) }
@@ -550,7 +554,14 @@ fun SessionScreen(
         }
     }
 
-    val imeOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    val imeInsetPx = WindowInsets.ime.getBottom(LocalDensity.current)
+    val imeOpen = imeInsetPx > 0
+
+    LaunchedEffect(imeInsetPx) {
+        if (imeInsetPx > 0) {
+            lastImeActiveMs = System.currentTimeMillis()
+        }
+    }
 
     LaunchedEffect(imeOpen) {
         if (!imeOpen) {
@@ -725,7 +736,7 @@ fun SessionScreen(
         inputViewRef?.lockViewportToTop = portraitHandheldMode
     }
 
-    LaunchedEffect(ticketCode, viewportW, viewportH, resolutionPreset, portraitHandheldMode, imeOpen, isInPipMode) {
+    LaunchedEffect(ticketCode, viewportW, viewportH, resolutionPreset, portraitHandheldMode, liveResizeEnabled, imeInsetPx, isInPipMode) {
         if (isInPipMode) return@LaunchedEffect
         val pv = presetViewport ?: return@LaunchedEffect
         if (!started) {
@@ -747,6 +758,10 @@ fun SessionScreen(
             }
             res.onSuccess {
                 snapshot = it
+                if (!liveResizeSynced) {
+                    liveResizeEnabled = it.liveResize
+                    liveResizeSynced = true
+                }
                 if (!targetFpsSynced) {
                     targetFps = it.targetFps.toInt()
                     targetFpsSynced = true
@@ -757,15 +772,18 @@ fun SessionScreen(
                 }
             }
                 .onFailure { startError = it.message ?: it.toString() }
-        } else if (!imeOpen) {
-            delay(250)
-            withContext(Dispatchers.IO) {
-                requestDisplayResize(
-                    widthPx = pv.widthPx.toUInt(),
-                    heightPx = pv.heightPx.toUInt(),
-                    densityDpi = pv.effectiveDensityDpi.toUInt(),
-                    refreshHz = refreshHz,
-                )
+        } else if (shouldSendAutoDisplayResize(started, liveResizeEnabled, isInPipMode, imeInsetPx, viewportW, viewportH)) {
+            val hadRecentIme = lastImeActiveMs > 0L && (System.currentTimeMillis() - lastImeActiveMs) < 1200L
+            delay(if (hadRecentIme) 600L else 250L)
+            if (shouldSendAutoDisplayResize(started, liveResizeEnabled, isInPipMode, imeInsetPx, viewportW, viewportH)) {
+                withContext(Dispatchers.IO) {
+                    requestDisplayResize(
+                        widthPx = pv.widthPx.toUInt(),
+                        heightPx = pv.heightPx.toUInt(),
+                        densityDpi = pv.effectiveDensityDpi.toUInt(),
+                        refreshHz = refreshHz,
+                    )
+                }
             }
         }
     }
@@ -795,6 +813,10 @@ fun SessionScreen(
             if (s.state != "idle") {
                 snapshot = s
                 audioMuted = s.audioMuted
+                if (!liveResizeSynced) {
+                    liveResizeEnabled = s.liveResize
+                    liveResizeSynced = true
+                }
                 if (s.decodeFps > 0u || s.rxFps > 0u) {
                     hasRenderedVideo = true
                 }
@@ -1245,7 +1267,7 @@ fun SessionScreen(
                     }
                     Text(
                         if (cursorMode == TrackpadCursorMode.CENTERED_PAN) {
-                            "Centered Pan: Drag slides desktop smoothly under the centered cursor • Pinch zooms on cursor • 2-finger drag scrolls."
+                            "Centered Pan: Desktop slides smoothly under the centered cursor when zoomed and stops cleanly at display edges • Pinch zooms on cursor • 2-finger drag scrolls."
                         } else {
                             "Gestures: Pinch in/out to zoom • 2-finger drag scrolls (or pans in Touch mode) • 3-finger drag pans while zoomed."
                         },
@@ -1376,6 +1398,32 @@ fun SessionScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
 
+                ReachToggleRow(
+                    title = "Auto-Resize Host Display",
+                    subtitle = if (liveResizeEnabled) {
+                        "Host display matches this screen size (turn OFF on phones or to keep PC native resolution)"
+                    } else {
+                        "Off — keeping your PC's native resolution (no automatic resizing)"
+                    },
+                    checked = liveResizeEnabled,
+                    onCheckedChange = { next ->
+                        liveResizeEnabled = next
+                        liveResizeSynced = true
+                        val pvNow = presetViewport
+                        scope.launch(Dispatchers.IO) {
+                            setSessionLiveResize(next)
+                            if (next && started && pvNow != null) {
+                                requestDisplayResize(
+                                    widthPx = pvNow.widthPx.toUInt(),
+                                    heightPx = pvNow.heightPx.toUInt(),
+                                    densityDpi = pvNow.effectiveDensityDpi.toUInt(),
+                                    refreshHz = refreshHz,
+                                )
+                            }
+                        }
+                    },
+                )
+
                 Text("Resolution Preset", style = MaterialTheme.typography.titleSmall)
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1384,10 +1432,11 @@ fun SessionScreen(
                     ResolutionPreset.entries.forEach { preset ->
                         FilterChip(
                             selected = resolutionPreset == preset,
+                            enabled = liveResizeEnabled,
                             onClick = {
                                 resolutionPreset = preset
                                 ReachThemePrefs.saveResolutionPreset(context, preset)
-                                if (started && viewportW > 0 && viewportH > 0) {
+                                if (started && liveResizeEnabled && viewportW > 0 && viewportH > 0) {
                                     val pv = computeSessionViewport(viewportW, viewportH, densityDpi, preset, portraitHandheldMode)
                                     scope.launch(Dispatchers.IO) {
                                         requestDisplayResize(
@@ -1405,7 +1454,9 @@ fun SessionScreen(
                     }
                 }
                 Text(
-                    text = if (presetViewport != null) {
+                    text = if (!liveResizeEnabled) {
+                        "Auto-Resize is off — enable Auto-Resize Host Display above to apply resolution presets."
+                    } else if (presetViewport != null) {
                         "${presetViewport.widthPx}×${presetViewport.heightPx} • ${resolutionPreset.subtitle}"
                     } else {
                         resolutionPreset.subtitle
@@ -1967,6 +2018,7 @@ fun SessionScreen(
                         Text("Enter PiP")
                     }
                     OutlinedButton(
+                        enabled = liveResizeEnabled,
                         onClick = {
                             showControlsSheet = false
                             scope.launch(Dispatchers.IO) { forceDisplayResize() }
@@ -2041,18 +2093,16 @@ fun SessionScreen(
         }
     }
 
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
-            .systemBarsPadding()
-            .imePadding(),
+            .systemBarsPadding(),
     ) {
-        // Full-bleed viewport: floating overlays live inside this Box so collapsing the toolbar never resizes the host display.
+        // Full-bleed viewport: floating overlays (and soft keyboard + Quick-Keys bar) live outside sizing so collapsing toolbars or opening IME never resizes the host display.
         Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
+                .fillMaxSize()
                 .onSizeChanged { sz ->
                     viewportW = sz.width
                     viewportH = sz.height
@@ -3085,11 +3135,15 @@ fun SessionScreen(
             }
         }
 
-        // Docked Modifier & Quick-Keys Bar (shown automatically with soft keyboard or toggled via Controls)
+        // Docked Modifier & Quick-Keys Bar (floats above soft keyboard without shrinking the video viewport)
         if ((showKeysBar || imeOpen) && !isInPipMode && !editLayoutMode) {
             Surface(
                 color = MaterialTheme.colorScheme.surface,
                 border = BorderStroke(1.dp, ext.cardBorder),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .imePadding(),
             ) {
                 Row(
                     modifier = Modifier

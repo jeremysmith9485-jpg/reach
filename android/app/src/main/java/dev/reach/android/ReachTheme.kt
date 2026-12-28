@@ -63,7 +63,7 @@ enum class ReachThemeMode(val id: String, val label: String) {
 }
 
 enum class TrackpadCursorMode(val id: String, val label: String, val subtitle: String) {
-    CENTERED_PAN("centered_pan", "Centered Pan", "Cursor stays centered; desktop slides underneath with 0 ms lag"),
+    CENTERED_PAN("centered_pan", "Centered Pan", "Cursor stays centered while zoomed, stops cleanly at display edges with no void"),
     FREE_LOCAL("free_local", "Free Local", "Local virtual cursor glides over a steady desktop with 0 ms lag"),
     HOST_VIDEO("host_video", "Host Video", "Show Windows cursor inside video stream (switches live)");
 

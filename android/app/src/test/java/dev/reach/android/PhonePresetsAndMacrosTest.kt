@@ -129,4 +129,68 @@ class PhonePresetsAndMacrosTest {
         assertEquals(2400, normal.heightPx)
         assertEquals(420, normal.effectiveDensityDpi)
     }
+
+    @Test
+    fun shouldSendAutoDisplayResizeBlocksWhenDisabledOrImeOpen() {
+        assertTrue(
+            shouldSendAutoDisplayResize(
+                started = true,
+                liveResizeEnabled = true,
+                isInPipMode = false,
+                imeInsetPx = 0,
+                viewportW = 1920,
+                viewportH = 1200,
+            ),
+        )
+        assertFalse(
+            shouldSendAutoDisplayResize(
+                started = true,
+                liveResizeEnabled = false,
+                isInPipMode = false,
+                imeInsetPx = 0,
+                viewportW = 1920,
+                viewportH = 1200,
+            ),
+        )
+        assertFalse(
+            shouldSendAutoDisplayResize(
+                started = true,
+                liveResizeEnabled = true,
+                isInPipMode = false,
+                imeInsetPx = 420,
+                viewportW = 1920,
+                viewportH = 1200,
+            ),
+        )
+        assertFalse(
+            shouldSendAutoDisplayResize(
+                started = true,
+                liveResizeEnabled = true,
+                isInPipMode = true,
+                imeInsetPx = 0,
+                viewportW = 1920,
+                viewportH = 1200,
+            ),
+        )
+        assertFalse(
+            shouldSendAutoDisplayResize(
+                started = false,
+                liveResizeEnabled = true,
+                isInPipMode = false,
+                imeInsetPx = 0,
+                viewportW = 1920,
+                viewportH = 1200,
+            ),
+        )
+        assertFalse(
+            shouldSendAutoDisplayResize(
+                started = true,
+                liveResizeEnabled = true,
+                isInPipMode = false,
+                imeInsetPx = 0,
+                viewportW = 0,
+                viewportH = 1200,
+            ),
+        )
+    }
 }

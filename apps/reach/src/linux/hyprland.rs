@@ -213,6 +213,33 @@ pub struct HyprlandVirtualDisplay {
     last_mode: Option<AppliedHyprMode>,
 }
 
+pub(crate) fn resolve_initial_hypr_request(
+    req: DisplayRequest,
+    last_mode: Option<&AppliedHyprMode>,
+) -> DisplayRequest {
+    if req.width >= 640 && req.height >= 480 {
+        return req;
+    }
+    let (width, height) = last_mode
+        .filter(|m| m.width >= 640 && m.height >= 480)
+        .map(|m| (m.width, m.height))
+        .unwrap_or((1920, 1080));
+    DisplayRequest {
+        width,
+        height,
+        scale_permille: if req.scale_permille >= 500 {
+            req.scale_permille
+        } else {
+            1000
+        },
+        refresh_mhz: if req.refresh_mhz >= 30_000 {
+            req.refresh_mhz
+        } else {
+            60_000
+        },
+    }
+}
+
 impl HyprlandVirtualDisplay {
     pub fn create(ipc: HyprlandIpc, preferred_name: &str) -> Result<Self> {
         // Reclaim stale leftover output of the same preferred name if a prior crash left one.
@@ -271,7 +298,8 @@ impl HyprlandVirtualDisplay {
             .into_iter()
             .filter(|m| !m.is_headless() && !m.disabled)
             .collect();
-        self.apply_display_request(req)?;
+        let resolved = resolve_initial_hypr_request(req, self.last_mode.as_ref());
+        self.apply_display_request(resolved)?;
         if solo && !active_physical.is_empty() {
             let mut disabled = Vec::new();
             for m in &active_physical {
@@ -616,5 +644,40 @@ mod tests {
             .any(|c| c == "/keyword monitor Reach-1,1718x1398@60,3440x0,1.25"));
         assert!(cmds.iter().any(|c| c == "/output remove Reach-1"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_initial_hypr_request_preserves_landscape_default_on_zero_size() {
+        let zero = DisplayRequest {
+            width: 0,
+            height: 0,
+            scale_permille: 0,
+            refresh_mhz: 60_000,
+        };
+        let fallback = resolve_initial_hypr_request(zero, None);
+        assert_eq!(fallback.width, 1920);
+        assert_eq!(fallback.height, 1080);
+        assert_eq!(fallback.scale_permille, 1000);
+        assert_eq!(fallback.refresh_mhz, 60_000);
+
+        let last = AppliedHyprMode {
+            output_name: "HEADLESS-REACH".into(),
+            width: 2560,
+            height: 1440,
+            scale: 1.25,
+            refresh_hz: 60.0,
+            elapsed_ms: 1.0,
+        };
+        let reused = resolve_initial_hypr_request(zero, Some(&last));
+        assert_eq!(reused.width, 2560);
+        assert_eq!(reused.height, 1440);
+
+        let explicit = DisplayRequest {
+            width: 1280,
+            height: 720,
+            scale_permille: 1250,
+            refresh_mhz: 30_000,
+        };
+        assert_eq!(resolve_initial_hypr_request(explicit, Some(&last)), explicit);
     }
 }

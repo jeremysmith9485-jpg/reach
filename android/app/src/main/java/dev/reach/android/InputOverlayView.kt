@@ -239,7 +239,7 @@ class ReachInputOverlayView(context: Context) : View(context) {
 
     fun syncViewportCursorMode() {
         val centered = isCenteredPanActive()
-        transformController?.allowOverscroll = centered
+        transformController?.allowOverscroll = false
         if (centered) {
             transformController?.centerOnCursor(cursorX, cursorY)
         }
@@ -334,11 +334,9 @@ class ReachInputOverlayView(context: Context) : View(context) {
                 streamW = streamWidth,
                 streamH = streamHeight,
                 transform = transformController?.transform ?: ViewportTransform(),
-                allowOverscroll = transformController?.allowOverscroll ?: false,
+                allowOverscroll = false,
                 topLockFraction = transformController?.topLockFraction,
             )
-        } else if (isCenteredPanActive()) {
-            (width * 0.5f) to (height * 0.5f)
         } else {
             ViewportGeometry.normalizedToViewCoords(
                 nx = cursorX,
@@ -963,7 +961,8 @@ class ReachInputOverlayView(context: Context) : View(context) {
                                         streamWidth,
                                         streamHeight,
                                         tc.transform,
-                                        allowOverscroll = true,
+                                        allowOverscroll = false,
+                                        topLockFraction = tc.topLockFraction,
                                     )
                                     cursorX = (cursorX - dxPx / rect.width.coerceAtLeast(1f)).coerceIn(0f, 1f)
                                     cursorY = (cursorY - dyPx / rect.height.coerceAtLeast(1f)).coerceIn(0f, 1f)

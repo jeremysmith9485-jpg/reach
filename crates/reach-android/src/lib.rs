@@ -261,6 +261,7 @@ pub struct SessionSnapshot {
     pub requested_width: u32,
     pub requested_height: u32,
     pub requested_scale_permille: u32,
+    pub live_resize: bool,
     pub resize_frozen: bool,
     pub rx_fps: u32,
     pub fec_recovered: u64,
@@ -339,6 +340,7 @@ impl Default for SessionSnapshot {
             requested_width: 0,
             requested_height: 0,
             requested_scale_permille: 1000,
+            live_resize: true,
             resize_frozen: false,
             rx_fps: 0,
             fec_recovered: 0,
@@ -598,7 +600,9 @@ struct ActiveSession {
     stop: Arc<AtomicBool>,
     snapshot: Arc<Mutex<SessionSnapshot>>,
     capture_sources: Arc<Mutex<CaptureSourcesSnapshot>>,
-    live_resize: bool,
+    endpoint_id: String,
+    max_bitrate_mbps: u32,
+    live_resize: Arc<AtomicBool>,
     target_fps: Arc<AtomicU32>,
     display_scale_pct: Arc<AtomicU32>,
     cursor_forwarding: Arc<AtomicBool>,
@@ -1290,6 +1294,35 @@ pub fn probe_host_status(
     Ok(res)
 }
 
+fn build_initial_display_request(
+    live_resize: bool,
+    target: &AndroidDisplayTarget,
+    display_scale_pct: u16,
+    init_scale_permille: u16,
+    init_refresh_mhz: u32,
+) -> DisplayRequest {
+    if live_resize {
+        DisplayRequest {
+            width: target.width,
+            height: target.height,
+            scale_permille: init_scale_permille,
+            refresh_mhz: init_refresh_mhz,
+        }
+    } else {
+        let scale_permille = if display_scale_pct > 0 {
+            PerHostSettings::normalize_display_scale_pct(display_scale_pct) * 10
+        } else {
+            0
+        };
+        DisplayRequest {
+            width: 0,
+            height: 0,
+            scale_permille,
+            refresh_mhz: init_refresh_mhz,
+        }
+    }
+}
+
 #[uniffi::export]
 pub fn start_session(
     ticket_code: String,
@@ -1342,21 +1375,23 @@ pub fn start_session(
     } else {
         target.refresh_mhz
     };
-    let init_display = DisplayRequest {
-        width: target.width,
-        height: target.height,
-        scale_permille: init_scale_permille,
-        refresh_mhz: init_refresh_mhz,
-    };
+    let init_display = build_initial_display_request(
+        settings.live_resize,
+        &target,
+        settings.display_scale_pct,
+        init_scale_permille,
+        init_refresh_mhz,
+    );
 
     let initial_snap = SessionSnapshot {
         state: "connecting".into(),
         host_name: ticket.host_name.clone(),
         endpoint_id: ticket.endpoint_id.clone(),
         status_message: format!("Connecting to {}...", ticket.host_name),
-        requested_width: target.width,
-        requested_height: target.height,
-        requested_scale_permille: init_scale_permille as u32,
+        requested_width: if settings.live_resize { target.width } else { 0 },
+        requested_height: if settings.live_resize { target.height } else { 0 },
+        requested_scale_permille: init_display.scale_permille as u32,
+        live_resize: settings.live_resize,
         target_fps: settings.target_fps,
         display_scale_pct: settings.display_scale_pct as u32,
         ..SessionSnapshot::default()
@@ -1365,7 +1400,8 @@ pub fn start_session(
     let snapshot = Arc::new(Mutex::new(initial_snap.clone()));
     let capture_sources = Arc::new(Mutex::new(CaptureSourcesSnapshot::default()));
     let stop = Arc::new(AtomicBool::new(false));
-    let last_resize = Arc::new(Mutex::new(Some(init_display)));
+    let last_resize = Arc::new(Mutex::new(settings.live_resize.then_some(init_display)));
+    let live_resize_atomic = Arc::new(AtomicBool::new(settings.live_resize));
     let target_fps_atomic = Arc::new(AtomicU32::new(settings.target_fps));
     let display_scale_atomic = Arc::new(AtomicU32::new(settings.display_scale_pct as u32));
     let cursor_forwarding_atomic = Arc::new(AtomicBool::new(cursor_forwarding));
@@ -1403,7 +1439,9 @@ pub fn start_session(
             stop: stop.clone(),
             snapshot: snapshot.clone(),
             capture_sources: capture_sources.clone(),
-            live_resize: settings.live_resize,
+            endpoint_id: ticket.endpoint_id.clone(),
+            max_bitrate_mbps: settings.max_bitrate_mbps,
+            live_resize: live_resize_atomic.clone(),
             target_fps: target_fps_atomic.clone(),
             display_scale_pct: display_scale_atomic.clone(),
             cursor_forwarding: cursor_forwarding_atomic.clone(),
@@ -1451,6 +1489,7 @@ pub fn start_session(
             initial_launch_opt,
             init_display,
             last_resize,
+            live_resize_atomic,
             target_fps_atomic,
             display_scale_atomic,
             snap_bg.clone(),
@@ -1505,6 +1544,7 @@ async fn run_android_session(
     mut pending_launch_app: Option<String>,
     init_display: DisplayRequest,
     last_resize: Arc<Mutex<Option<DisplayRequest>>>,
+    live_resize_atomic: Arc<AtomicBool>,
     target_fps_atomic: Arc<AtomicU32>,
     display_scale_atomic: Arc<AtomicU32>,
     snapshot: Arc<Mutex<SessionSnapshot>>,
@@ -1551,19 +1591,34 @@ async fn run_android_session(
         let eff_fps = target_fps_atomic.load(Ordering::Relaxed);
         let eff_scale_pct =
             PerHostSettings::normalize_display_scale_pct(display_scale_atomic.load(Ordering::Relaxed) as u16);
-        let display_req = DisplayRequest {
-            width: current_display.width,
-            height: current_display.height,
-            scale_permille: if eff_scale_pct > 0 {
-                eff_scale_pct * 10
-            } else {
-                current_display.scale_permille
-            },
-            refresh_mhz: if eff_fps > 0 {
-                (eff_fps * 1000).clamp(30_000, 144_000)
-            } else {
-                current_display.refresh_mhz
-            },
+        let eff_live_resize = live_resize_atomic.load(Ordering::Relaxed);
+        let eff_refresh_mhz = if eff_fps > 0 {
+            (eff_fps * 1000).clamp(30_000, 144_000)
+        } else {
+            current_display.refresh_mhz
+        };
+        let display_req = if eff_live_resize {
+            DisplayRequest {
+                width: current_display.width,
+                height: current_display.height,
+                scale_permille: if eff_scale_pct > 0 {
+                    eff_scale_pct * 10
+                } else {
+                    current_display.scale_permille
+                },
+                refresh_mhz: eff_refresh_mhz,
+            }
+        } else {
+            DisplayRequest {
+                width: 0,
+                height: 0,
+                scale_permille: if eff_scale_pct > 0 {
+                    eff_scale_pct * 10
+                } else {
+                    0
+                },
+                refresh_mhz: eff_refresh_mhz,
+            }
         };
 
         let eff_cursor_forwarding = cursor_forwarding.load(Ordering::Relaxed);
@@ -1574,6 +1629,7 @@ async fn run_android_session(
             &ticket,
             &codecs,
             &settings,
+            eff_live_resize,
             eff_cursor_forwarding,
             &mut pending_launch_app,
             display_req,
@@ -1682,6 +1738,7 @@ async fn run_android_session_attempt(
     ticket: &ConnectionTicket,
     codecs: &[Codec],
     settings: &PerHostSettings,
+    live_resize: bool,
     cursor_forwarding: bool,
     pending_launch_app: &mut Option<String>,
     init_display: DisplayRequest,
@@ -1823,7 +1880,7 @@ async fn run_android_session_attempt(
         encode_frame(
             &ClientMsg::SetStreamPrefs {
                 max_bitrate_mbps: settings.max_bitrate_mbps,
-                live_resize: settings.live_resize,
+                live_resize,
             },
             &mut wire,
         )
@@ -2884,6 +2941,45 @@ pub fn report_decode_stats(
 }
 
 #[uniffi::export]
+pub fn set_session_live_resize(enabled: bool) -> bool {
+    let endpoint_id = {
+        let Ok(slot) = session_slot().lock() else {
+            return false;
+        };
+        let Some(active) = slot.as_ref() else {
+            return false;
+        };
+        if active.stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        active.live_resize.store(enabled, Ordering::Relaxed);
+        if !enabled {
+            if let Ok(mut last) = active.last_resize.lock() {
+                *last = None;
+            }
+        }
+        if let Ok(mut snap) = active.snapshot.lock() {
+            snap.live_resize = enabled;
+        }
+        let _ = active.ctrl_tx.send(ClientMsg::SetStreamPrefs {
+            max_bitrate_mbps: active.max_bitrate_mbps,
+            live_resize: enabled,
+        });
+        active.endpoint_id.clone()
+    };
+    let _ = with_core_state(|state| {
+        let mut store = SavedHostStore::load(state.data_dir.join("saved_hosts.json"))?;
+        if let Some(mut s) = store.get(&endpoint_id).map(|h| h.settings.clone()) {
+            s.live_resize = enabled;
+            let _ = store.update_settings(&endpoint_id, s);
+        }
+        Ok(())
+    });
+    tracing::info!("Android live auto-resize -> {enabled}");
+    true
+}
+
+#[uniffi::export]
 pub fn request_display_resize(
     width_px: u32,
     height_px: u32,
@@ -2897,7 +2993,7 @@ pub fn request_display_resize(
     let Some(active) = slot.as_ref() else {
         return false;
     };
-    if !active.live_resize || active.stop.load(Ordering::Relaxed) {
+    if !active.live_resize.load(Ordering::Relaxed) || active.stop.load(Ordering::Relaxed) {
         return false;
     }
     let active_target_fps = active.target_fps.load(Ordering::Relaxed);
@@ -2975,9 +3071,20 @@ pub fn set_session_display_scale(
     } else {
         target.refresh_mhz
     };
+    let live_resize_on = active.live_resize.load(Ordering::Relaxed);
+    let (req_w, req_h) = if live_resize_on {
+        (target.width, target.height)
+    } else {
+        active
+            .snapshot
+            .lock()
+            .ok()
+            .map(|s| (s.stream_width, s.stream_height))
+            .unwrap_or((0, 0))
+    };
     let req = DisplayRequest {
-        width: target.width,
-        height: target.height,
+        width: req_w,
+        height: req_h,
         scale_permille: req_scale_permille,
         refresh_mhz: req_refresh_mhz,
     };
@@ -3388,6 +3495,7 @@ pub fn get_session_snapshot() -> SessionSnapshot {
         if let Some(active) = slot.as_ref() {
             if let Ok(snap) = active.snapshot.lock() {
                 let mut out = snap.clone();
+                out.live_resize = active.live_resize.load(Ordering::Relaxed);
                 out.mic_ptt_mode = active.mic_ptt_mode.load(Ordering::Relaxed);
                 out.mic_ptt_held = active.mic_ptt_held.load(Ordering::Relaxed);
                 out.mic_level = active.mic_level_permille.load(Ordering::Relaxed) as f32 / 1000.0;
@@ -3901,6 +4009,31 @@ mod tests {
     fn set_cursor_forwarding_returns_false_without_active_session() {
         assert!(!set_cursor_forwarding(true));
         assert!(!set_cursor_forwarding(false));
+    }
+
+    #[test]
+    fn set_session_live_resize_returns_false_without_active_session() {
+        assert!(!set_session_live_resize(true));
+        assert!(!set_session_live_resize(false));
+    }
+
+    #[test]
+    fn build_initial_display_request_respects_live_resize() {
+        let target = compute_android_display_target(1080, 2340, 420, 60.0);
+        let off = build_initial_display_request(false, &target, 0, 2500, 60_000);
+        assert_eq!((off.width, off.height, off.scale_permille, off.refresh_mhz), (0, 0, 0, 60_000));
+
+        let off_dpi = build_initial_display_request(false, &target, 125, 2500, 60_000);
+        assert_eq!(
+            (off_dpi.width, off_dpi.height, off_dpi.scale_permille, off_dpi.refresh_mhz),
+            (0, 0, 1250, 60_000)
+        );
+
+        let on = build_initial_display_request(true, &target, 0, 2500, 60_000);
+        assert_eq!(
+            (on.width, on.height, on.scale_permille, on.refresh_mhz),
+            (1080, 2340, 2500, 60_000)
+        );
     }
 
     #[test]

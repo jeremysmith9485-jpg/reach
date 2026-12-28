@@ -178,7 +178,8 @@ fun HostSettingsDialog(
                     onCheckedChange = { audio = it },
                 )
                 ReachToggleRow(
-                    title = "Live Virtual Display Resize",
+                    title = "Auto-Resize Host Display",
+                    subtitle = "Match host virtual display to this screen (turn OFF on phones or to keep your PC's native desktop resolution)",
                     checked = liveResize,
                     onCheckedChange = { liveResize = it },
                 )
