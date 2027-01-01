@@ -12,6 +12,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.text.InputType
+import android.text.TextUtils
 import android.view.HapticFeedbackConstants
 import android.view.InputDevice
 import android.view.KeyEvent
@@ -20,6 +21,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowInsets
 import android.view.inputmethod.BaseInputConnection
+import android.view.inputmethod.CompletionInfo
 import android.view.inputmethod.CorrectionInfo
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.ExtractedText
@@ -27,6 +29,9 @@ import android.view.inputmethod.ExtractedTextRequest
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import android.view.inputmethod.SurroundingText
+import android.view.inputmethod.TextAttribute
+import androidx.annotation.RequiresApi
+import androidx.core.view.inputmethod.EditorInfoCompat
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
@@ -430,129 +435,288 @@ class ReachInputOverlayView(context: Context) : View(context) {
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
         outAttrs.inputType = InputType.TYPE_CLASS_TEXT or
             InputType.TYPE_TEXT_FLAG_AUTO_CORRECT or
-            InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
-        outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
-        val caret = imeBridge.cursorPosition()
-        outAttrs.initialSelStart = caret
-        outAttrs.initialSelEnd = caret
-        return object : BaseInputConnection(this, true) {
-            private fun dispatchOps(ops: List<ImeRemoteOp>, allowModifierTap: Boolean) {
-                for (op in ops) {
-                    when (op) {
-                        is ImeRemoteOp.Backspace -> repeat(op.count) {
-                            sendKeyHid(0x2Au, true)
-                            sendKeyHid(0x2Au, false)
-                        }
-                        is ImeRemoteOp.ForwardDelete -> repeat(op.count) {
-                            sendKeyHid(0x4Cu, true)
-                            sendKeyHid(0x4Cu, false)
-                        }
-                        is ImeRemoteOp.Text -> {
-                            if (allowModifierTap && hasLatchedModifiers() && op.value.length == 1 && sendAsciiKeyTap(op.value)) {
+            InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or
+            InputType.TYPE_TEXT_FLAG_MULTI_LINE
+        outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or
+            EditorInfo.IME_FLAG_NO_FULLSCREEN or
+            EditorInfo.IME_ACTION_NONE
+        val snapshotText = imeBridge.fullText()
+        outAttrs.initialSelStart = imeBridge.selectionStart()
+        outAttrs.initialSelEnd = imeBridge.selectionEnd()
+        outAttrs.initialCapsMode = TextUtils.getCapsMode(
+            snapshotText,
+            imeBridge.selectionEnd(),
+            TextUtils.CAP_MODE_SENTENCES,
+        )
+        EditorInfoCompat.setInitialSurroundingText(outAttrs, snapshotText)
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ReachInputConnectionApi34()
+        } else {
+            ReachInputConnection()
+        }
+    }
+
+    private open inner class ReachInputConnection : BaseInputConnection(this@ReachInputOverlayView, true) {
+        private var batchEditDepth = 0
+        private var selectionDirtyInBatch = false
+
+        protected fun notifySelectionChanged() {
+            if (batchEditDepth > 0) {
+                selectionDirtyInBatch = true
+                return
+            }
+            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager ?: return
+            imm.updateSelection(
+                this@ReachInputOverlayView,
+                imeBridge.selectionStart(),
+                imeBridge.selectionEnd(),
+                imeBridge.composingStart(),
+                imeBridge.composingEnd(),
+            )
+        }
+
+        protected fun dispatchOps(ops: List<ImeRemoteOp>, allowModifierTap: Boolean): Boolean {
+            var didReset = false
+            for (op in ops) {
+                when (op) {
+                    is ImeRemoteOp.Backspace -> repeat(op.count) {
+                        sendKeyHid(0x2Au, true)
+                        sendKeyHid(0x2Au, false)
+                    }
+                    is ImeRemoteOp.ForwardDelete -> repeat(op.count) {
+                        sendKeyHid(0x4Cu, true)
+                        sendKeyHid(0x4Cu, false)
+                    }
+                    is ImeRemoteOp.Text -> {
+                        if (allowModifierTap && hasLatchedModifiers() && op.value.length == 1 && sendAsciiKeyTap(op.value)) {
+                            onConsumeLatchedModifiers()
+                            resetImeSession()
+                            didReset = true
+                        } else {
+                            sendTextInput(op.value)
+                            if (allowModifierTap && hasLatchedModifiers()) {
                                 onConsumeLatchedModifiers()
-                                imeBridge.reset()
+                            }
+                        }
+                    }
+                }
+            }
+            return didReset
+        }
+
+        override fun beginBatchEdit(): Boolean {
+            batchEditDepth++
+            return true
+        }
+
+        override fun endBatchEdit(): Boolean {
+            if (batchEditDepth > 0) {
+                batchEditDepth--
+            }
+            if (batchEditDepth == 0 && selectionDirtyInBatch) {
+                selectionDirtyInBatch = false
+                notifySelectionChanged()
+            }
+            return batchEditDepth > 0
+        }
+
+        override fun closeConnection() {
+            batchEditDepth = 0
+            selectionDirtyInBatch = false
+            super.closeConnection()
+        }
+
+        override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
+            val str = text?.toString().orEmpty()
+            val hadComposingOrSelection = imeBridge.hasComposing() || imeBridge.hasSelection()
+            val ops = imeBridge.onCommitText(str)
+            val didReset = dispatchOps(ops, allowModifierTap = !hadComposingOrSelection)
+            if (!didReset) {
+                notifySelectionChanged()
+            }
+            return true
+        }
+
+        override fun commitCompletion(text: CompletionInfo?): Boolean {
+            val str = text?.text?.toString() ?: return false
+            return commitText(str, 1)
+        }
+
+        override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
+            val str = text?.toString().orEmpty()
+            val ops = imeBridge.onSetComposingText(str)
+            dispatchOps(ops, allowModifierTap = false)
+            notifySelectionChanged()
+            return true
+        }
+
+        override fun setComposingRegion(start: Int, end: Int): Boolean {
+            imeBridge.onSetComposingRegion(start, end)
+            notifySelectionChanged()
+            return true
+        }
+
+        override fun finishComposingText(): Boolean {
+            imeBridge.onFinishComposingText()
+            notifySelectionChanged()
+            return true
+        }
+
+        override fun setSelection(start: Int, end: Int): Boolean {
+            imeBridge.onSetSelection(start, end)
+            notifySelectionChanged()
+            return true
+        }
+
+        override fun commitCorrection(correctionInfo: CorrectionInfo?): Boolean = true
+
+        override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+            val ops = imeBridge.onDeleteSurroundingText(beforeLength, afterLength)
+            dispatchOps(ops, allowModifierTap = false)
+            notifySelectionChanged()
+            return true
+        }
+
+        override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
+            val ops = imeBridge.onDeleteSurroundingCodePoints(beforeLength, afterLength)
+            dispatchOps(ops, allowModifierTap = false)
+            notifySelectionChanged()
+            return true
+        }
+
+        override fun getTextBeforeCursor(n: Int, flags: Int): CharSequence =
+            imeBridge.getTextBeforeCursor(n)
+
+        override fun getTextAfterCursor(n: Int, flags: Int): CharSequence =
+            imeBridge.getTextAfterCursor(n)
+
+        override fun getSelectedText(flags: Int): CharSequence? =
+            imeBridge.getSelectedText().takeIf { it.isNotEmpty() }
+
+        override fun getCursorCapsMode(reqModes: Int): Int =
+            TextUtils.getCapsMode(imeBridge.fullText(), imeBridge.selectionEnd(), reqModes)
+
+        override fun getExtractedText(request: ExtractedTextRequest?, flags: Int): ExtractedText {
+            return ExtractedText().apply {
+                text = imeBridge.fullText()
+                startOffset = 0
+                selectionStart = imeBridge.selectionStart()
+                selectionEnd = imeBridge.selectionEnd()
+            }
+        }
+
+        override fun getSurroundingText(
+            beforeLength: Int,
+            afterLength: Int,
+            flags: Int,
+        ): SurroundingText? {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return null
+            val slice = imeBridge.getSurroundingSlice(beforeLength, afterLength)
+            return SurroundingText(slice.text, slice.selectionStart, slice.selectionEnd, slice.offset)
+        }
+
+        override fun performEditorAction(editorAction: Int): Boolean {
+            sendKeyHid(0x28u, true)
+            sendKeyHid(0x28u, false)
+            resetImeSession()
+            return true
+        }
+
+        override fun performContextMenuAction(id: Int): Boolean {
+            val (keyUsage, shouldReset) = when (id) {
+                android.R.id.selectAll -> 0x04u to true
+                android.R.id.copy -> 0x06u to false
+                android.R.id.cut -> 0x1Bu to true
+                android.R.id.paste -> 0x19u to true
+                else -> return false
+            }
+            sendKeyHid(0xE0u, true)
+            sendKeyHid(keyUsage, true)
+            sendKeyHid(keyUsage, false)
+            sendKeyHid(0xE0u, false)
+            if (shouldReset) {
+                resetImeSession()
+            }
+            return true
+        }
+
+        override fun requestCursorUpdates(cursorUpdateMode: Int): Boolean = false
+
+        override fun reportFullscreenMode(enabled: Boolean): Boolean = false
+
+        override fun sendKeyEvent(event: KeyEvent): Boolean {
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                when (event.keyCode) {
+                    KeyEvent.KEYCODE_DEL -> {
+                        if (imeBridge.hasSelection()) {
+                            val ops = imeBridge.onDeleteSelection()
+                            dispatchOps(ops, allowModifierTap = false)
+                            notifySelectionChanged()
+                            return true
+                        }
+                        imeBridge.onBackspaceKey()
+                        val handled = handleKeyEvent(event) || super.sendKeyEvent(event)
+                        notifySelectionChanged()
+                        return handled
+                    }
+                    KeyEvent.KEYCODE_FORWARD_DEL -> {
+                        imeBridge.onFinishComposingText()
+                        val handled = handleKeyEvent(event) || super.sendKeyEvent(event)
+                        notifySelectionChanged()
+                        return handled
+                    }
+                    KeyEvent.KEYCODE_ENTER,
+                    KeyEvent.KEYCODE_NUMPAD_ENTER,
+                    KeyEvent.KEYCODE_TAB,
+                    KeyEvent.KEYCODE_ESCAPE,
+                    KeyEvent.KEYCODE_DPAD_LEFT,
+                    KeyEvent.KEYCODE_DPAD_RIGHT,
+                    KeyEvent.KEYCODE_DPAD_UP,
+                    KeyEvent.KEYCODE_DPAD_DOWN,
+                    KeyEvent.KEYCODE_MOVE_HOME,
+                    KeyEvent.KEYCODE_MOVE_END,
+                    -> resetImeSession()
+                    else -> {
+                        if (!KeyEvent.isModifierKey(event.keyCode)) {
+                            val hasMod = event.isCtrlPressed ||
+                                event.isAltPressed ||
+                                event.isMetaPressed ||
+                                hasLatchedModifiers()
+                            if (hasMod) {
+                                resetImeSession()
                             } else {
-                                sendTextInput(op.value)
-                                if (allowModifierTap && hasLatchedModifiers()) {
-                                    onConsumeLatchedModifiers()
+                                val unicode = event.unicodeChar
+                                if (unicode >= 0x20 && unicode != 0x7F) {
+                                    val ch = String(Character.toChars(unicode))
+                                    val handled = handleKeyEvent(event) || super.sendKeyEvent(event)
+                                    if (handled) {
+                                        imeBridge.onExternalCommittedText(ch)
+                                        notifySelectionChanged()
+                                    }
+                                    return handled
                                 }
                             }
                         }
                     }
                 }
             }
+            return handleKeyEvent(event) || super.sendKeyEvent(event)
+        }
+    }
 
-            override fun beginBatchEdit(): Boolean = true
-
-            override fun endBatchEdit(): Boolean = true
-
-            override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
-                val str = text?.toString().orEmpty()
-                val hadComposing = imeBridge.hasComposing()
-                val ops = imeBridge.onCommitText(str)
-                dispatchOps(ops, allowModifierTap = !hadComposing)
-                return true
-            }
-
-            override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
-                val str = text?.toString().orEmpty()
-                val ops = imeBridge.onSetComposingText(str)
-                dispatchOps(ops, allowModifierTap = false)
-                return true
-            }
-
-            override fun setComposingRegion(start: Int, end: Int): Boolean {
-                imeBridge.onSetComposingRegion(start, end)
-                return true
-            }
-
-            override fun finishComposingText(): Boolean {
-                imeBridge.onFinishComposingText()
-                return true
-            }
-
-            override fun commitCorrection(correctionInfo: CorrectionInfo?): Boolean = true
-
-            override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
-                val ops = imeBridge.onDeleteSurroundingText(beforeLength, afterLength)
-                dispatchOps(ops, allowModifierTap = false)
-                return true
-            }
-
-            override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
-                val ops = imeBridge.onDeleteSurroundingCodePoints(beforeLength, afterLength)
-                dispatchOps(ops, allowModifierTap = false)
-                return true
-            }
-
-            override fun getTextBeforeCursor(n: Int, flags: Int): CharSequence =
-                imeBridge.getTextBeforeCursor(n)
-
-            override fun getTextAfterCursor(n: Int, flags: Int): CharSequence =
-                imeBridge.getTextAfterCursor(n)
-
-            override fun getSelectedText(flags: Int): CharSequence =
-                imeBridge.getSelectedText()
-
-            override fun getExtractedText(request: ExtractedTextRequest?, flags: Int): ExtractedText {
-                val pos = imeBridge.cursorPosition()
-                return ExtractedText().apply {
-                    text = imeBridge.fullText()
-                    startOffset = 0
-                    selectionStart = pos
-                    selectionEnd = pos
-                }
-            }
-
-            override fun getSurroundingText(
-                beforeLength: Int,
-                afterLength: Int,
-                flags: Int,
-            ): SurroundingText? {
-                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return null
-                val before = imeBridge.getTextBeforeCursor(beforeLength)
-                return SurroundingText(before, before.length, before.length, 0)
-            }
-
-            override fun sendKeyEvent(event: KeyEvent): Boolean {
-                if (event.action == KeyEvent.ACTION_DOWN) {
-                    when (event.keyCode) {
-                        KeyEvent.KEYCODE_DEL -> imeBridge.onBackspaceKey()
-                        KeyEvent.KEYCODE_ENTER,
-                        KeyEvent.KEYCODE_NUMPAD_ENTER,
-                        KeyEvent.KEYCODE_TAB,
-                        KeyEvent.KEYCODE_ESCAPE,
-                        KeyEvent.KEYCODE_DPAD_LEFT,
-                        KeyEvent.KEYCODE_DPAD_RIGHT,
-                        KeyEvent.KEYCODE_DPAD_UP,
-                        KeyEvent.KEYCODE_DPAD_DOWN,
-                        KeyEvent.KEYCODE_MOVE_HOME,
-                        KeyEvent.KEYCODE_MOVE_END,
-                        -> resetImeSession()
-                    }
-                }
-                return handleKeyEvent(event) || super.sendKeyEvent(event)
-            }
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private inner class ReachInputConnectionApi34 : ReachInputConnection() {
+        override fun replaceText(
+            start: Int,
+            end: Int,
+            text: CharSequence,
+            newCursorPosition: Int,
+            textAttribute: TextAttribute?,
+        ): Boolean {
+            val ops = imeBridge.onReplaceText(start, end, text.toString())
+            dispatchOps(ops, allowModifierTap = false)
+            notifySelectionChanged()
+            return true
         }
     }
 

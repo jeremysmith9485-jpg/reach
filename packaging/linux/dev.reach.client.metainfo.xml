@@ -22,6 +22,11 @@
     <binary>reach</binary>
   </provides>
   <releases>
+    <release version="0.12.4" date="2027-01-01">
+      <description>
+        <p>Patch release v0.12.4 adding full Android swipe/glide keyboard support (Gboard Glide Typing, Samsung Keyboard Swipe, SwiftKey Flow): adds InputMethodManager.updateSelection notifications and fixed endBatchEdit nesting, implements Android 14+ (API 34) InputConnection.replaceText for swipe candidate swaps and undo, supports tail selections and swipe-backspace whole-word deletion, fixes SurroundingText slice offsets and EditorInfo initial surrounding text/caps/multiline flags, and mirrors printable KeyEvents such as space into RemoteImeTextBridge for reliable auto-spacing.</p>
+      </description>
+    </release>
     <release version="0.12.3" date="2027-01-01">
       <description>
         <p>Patch release v0.12.3 fixing Android cursor rightward offset via live DEVMODE monitor bounds, exact pixel-center SendInput mapping, and unified VideoRect/MediaCodec sizing; adding a 15 fps Low Bandwidth Mode (1-4 Mbps ABR cap) across Windows, Linux, and Android; locking vertically oriented phones to the top of the screen (dynamically fitting above the soft keyboard); and enabling full Android autocorrect, swipe typing, and suggestions via RemoteImeTextBridge.</p>
