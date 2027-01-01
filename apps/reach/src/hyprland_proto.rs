@@ -276,6 +276,55 @@ impl HyprResizePlanner {
     }
 }
 
+/// Minimum logical-pixel distance from `(x, y)` to any border of a `w x h` window.
+pub fn min_window_edge_distance(x: f64, y: f64, w: f64, h: f64) -> f64 {
+    x.min(y).min((w - x).max(0.0)).min((h - y).max(0.0)).max(0.0)
+}
+
+/// Decide whether the Linux viewer should proactively probe the host OLE drag-out catcher.
+/// Sends once after 20px of drag motion, and optionally retries once near a window edge.
+pub fn should_send_drag_out_probe(
+    drag_dist: f64,
+    edge_dist: f64,
+    probed_once: bool,
+    has_staged_offer: bool,
+    ms_since_last_probe: u128,
+) -> bool {
+    if has_staged_offer {
+        return false;
+    }
+    if !probed_once {
+        return drag_dist >= 20.0;
+    }
+    drag_dist >= 20.0 && edge_dist <= 56.0 && ms_since_last_probe >= 160
+}
+
+/// Decide whether a staged drag-out offer should hand off to `wl_data_device.start_drag`
+/// while the pointer is still inside the window (required by Hyprland/wlroots).
+#[allow(clippy::too_many_arguments)]
+pub fn should_begin_drag_out_at_edge(
+    x: f64,
+    y: f64,
+    prev_x: f64,
+    prev_y: f64,
+    press_x: f64,
+    press_y: f64,
+    w: f64,
+    h: f64,
+    drag_dist: f64,
+) -> bool {
+    if drag_dist < 20.0 || w <= 32.0 || h <= 32.0 {
+        return false;
+    }
+    let vx = x - prev_x;
+    let vy = y - prev_y;
+    let near_left = (x <= 16.0 && vx < -0.5) || (x <= 5.0 && x < press_x - 8.0);
+    let near_right = (w - x <= 16.0 && vx > 0.5) || (w - x <= 5.0 && x > press_x + 8.0);
+    let near_top = (y <= 16.0 && vy < -0.5) || (y <= 5.0 && y < press_y - 8.0);
+    let near_bottom = (h - y <= 16.0 && vy > 0.5) || (h - y <= 5.0 && y > press_y + 8.0);
+    near_left || near_right || near_top || near_bottom
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -370,5 +419,43 @@ mod tests {
         };
         p.queue(r2, t0 + Duration::from_millis(500));
         assert_eq!(p.force_now(), Some(r2));
+    }
+
+    #[test]
+    fn drag_out_probe_and_edge_handoff_geometry() {
+        assert_eq!(min_window_edge_distance(10.0, 50.0, 1280.0, 720.0), 10.0);
+        assert_eq!(min_window_edge_distance(1274.0, 300.0, 1280.0, 720.0), 6.0);
+        assert_eq!(min_window_edge_distance(500.0, 710.0, 1280.0, 720.0), 10.0);
+        assert_eq!(min_window_edge_distance(-5.0, 100.0, 1280.0, 720.0), 0.0);
+
+        // Probe triggers once at 20px, suppresses mid-window spam, retries near edge after 160ms.
+        assert!(!should_send_drag_out_probe(10.0, 200.0, false, false, 999));
+        assert!(should_send_drag_out_probe(20.0, 200.0, false, false, 0));
+        assert!(!should_send_drag_out_probe(80.0, 200.0, true, false, 500));
+        assert!(!should_send_drag_out_probe(80.0, 40.0, true, false, 100));
+        assert!(should_send_drag_out_probe(80.0, 40.0, true, false, 160));
+        assert!(!should_send_drag_out_probe(80.0, 10.0, true, true, 500));
+
+        // Center of window never triggers edge hand-off.
+        assert!(!should_begin_drag_out_at_edge(
+            640.0, 360.0, 630.0, 360.0, 400.0, 360.0, 1280.0, 720.0, 240.0
+        ));
+        // Dragging inward from an icon near the left border does NOT trigger hand-off.
+        assert!(!should_begin_drag_out_at_edge(
+            12.0, 300.0, 9.0, 300.0, 8.0, 300.0, 1280.0, 720.0, 25.0
+        ));
+        // Dragging outward to right/left/top/bottom border triggers hand-off cleanly.
+        assert!(should_begin_drag_out_at_edge(
+            1270.0, 300.0, 1265.0, 300.0, 600.0, 300.0, 1280.0, 720.0, 670.0
+        ));
+        assert!(should_begin_drag_out_at_edge(
+            10.0, 300.0, 14.0, 300.0, 400.0, 300.0, 1280.0, 720.0, 390.0
+        ));
+        assert!(should_begin_drag_out_at_edge(
+            400.0, 8.0, 400.0, 12.0, 400.0, 300.0, 1280.0, 720.0, 292.0
+        ));
+        assert!(should_begin_drag_out_at_edge(
+            400.0, 715.0, 400.0, 712.0, 400.0, 300.0, 1280.0, 720.0, 415.0
+        ));
     }
 }

@@ -1780,6 +1780,7 @@ extern "system" fn viewer_wnd_proc(
                                 let mgr = st.shared.lock().ok().and_then(|sg| sg.file_mgr.clone());
                                 if let (Some((conn, rt)), Some(mgr)) = (conn_rt, mgr) {
                                     let to_net = st.to_net.clone();
+                                    let _ = to_net.send(ToNet::Ctrl(ClientMsg::DragOutCancel));
                                     run_client_drag_out(
                                         offer_id,
                                         files,

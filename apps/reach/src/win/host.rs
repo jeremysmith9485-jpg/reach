@@ -1616,6 +1616,9 @@ async fn handle_session(
                             };
                             injector.lock().unwrap().inject_button(button, down);
                             if !down && button == reach_proto::control::MouseButton::Left {
+                                if let Some(dnd) = &dnd_ctrl {
+                                    dnd.clear_drag_out_active();
+                                }
                                 text_focus.notify_left_click(ibeam);
                             }
                         }

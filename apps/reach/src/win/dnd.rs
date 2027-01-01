@@ -34,7 +34,8 @@ use windows::Win32::System::Ole::{
 };
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_ESCAPE,
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
+    MOUSEEVENTF_LEFTUP, MOUSEINPUT, VK_ESCAPE,
 };
 use windows::Win32::UI::Shell::{
     SHCreateStdEnumFmtEtc, SHCreateStreamOnFileEx, CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORW, HDROP,
@@ -66,6 +67,16 @@ const DRAG_INACTIVITY_TIMEOUT_MS: u64 = 15_000;
 
 fn now_epoch_ms(epoch: Instant) -> u64 {
     epoch.elapsed().as_millis() as u64
+}
+
+pub(crate) fn catcher_nudge_x(sx: i32, mon_left: i32, mon_right: i32) -> i32 {
+    if sx > mon_left + 1 {
+        sx - 1
+    } else if sx + 1 < mon_right {
+        sx + 1
+    } else {
+        sx
+    }
 }
 
 pub fn norm_to_screen(x_norm: u16, y_norm: u16, mon_rect: (i32, i32, i32, i32)) -> (i32, i32) {
@@ -438,6 +449,7 @@ struct HostDragOutTarget {
     file_mgr: Arc<FileTransferManager>,
     msg_tx: UnboundedSender<HostMsg>,
     cache_dir: PathBuf,
+    drag_out_active_on_host: Arc<AtomicBool>,
 }
 
 impl HostDragOutTarget {
@@ -479,10 +491,11 @@ impl IDropTarget_Impl for HostDragOutTarget_Impl {
         let paths = self.read_paths_from_data_object(data_obj);
         if let Some((offer_id, entries)) = self.file_mgr.clipboard().register_local_file_offer(&paths) {
             if !pdweffect.is_null() {
-                unsafe { *pdweffect = DROPEFFECT_COPY };
+                unsafe { *pdweffect = DROPEFFECT_NONE };
             }
+            self.drag_out_active_on_host.store(true, Ordering::Release);
             tracing::info!(
-                "Drag-out catcher intercepted {} file(s) (offer_id={offer_id})",
+                "Drag-out catcher detected {} file(s) (offer_id={offer_id})",
                 entries.len()
             );
             let _ = self.msg_tx.send(HostMsg::DragOutOffer {
@@ -493,7 +506,6 @@ impl IDropTarget_Impl for HostDragOutTarget_Impl {
             unsafe {
                 let _ = KillTimer(Some(hwnd), TIMER_CATCHER_HIDE);
                 let _ = ShowWindow(hwnd, SW_HIDE);
-                send_escape_key();
             }
         } else if !pdweffect.is_null() {
             unsafe { *pdweffect = DROPEFFECT_NONE };
@@ -535,7 +547,7 @@ impl IDropTarget_Impl for HostDragOutTarget_Impl {
     }
 }
 
-unsafe fn send_escape_key() {
+unsafe fn send_cancel_drag_inputs() {
     let inputs = [
         INPUT {
             r#type: INPUT_KEYBOARD,
@@ -556,6 +568,15 @@ unsafe fn send_escape_key() {
                 },
             },
         },
+        INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dwFlags: MOUSEEVENTF_LEFTUP,
+                    ..Default::default()
+                },
+            },
+        },
     ];
     unsafe {
         let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
@@ -572,6 +593,8 @@ enum DndCmd {
     ShowCatcher {
         sx: i32,
         sy: i32,
+        mon_left: i32,
+        mon_right: i32,
     },
     HideCatcher,
     Stop,
@@ -582,6 +605,7 @@ pub struct HostDndBridge {
     cmd_tx: mpsc::Sender<DndCmd>,
     hwnd_raw: usize,
     drag_state: Arc<DragInState>,
+    drag_out_active_on_host: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     worker: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
 }
@@ -598,6 +622,8 @@ impl HostDndBridge {
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<usize>>(1);
         let drag_state = Arc::new(DragInState::new());
         let drag_state_w = Arc::clone(&drag_state);
+        let drag_out_active_on_host = Arc::new(AtomicBool::new(false));
+        let drag_out_active_w = Arc::clone(&drag_out_active_on_host);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_w = Arc::clone(&stop);
 
@@ -611,6 +637,7 @@ impl HostDndBridge {
                     conn,
                     msg_tx,
                     drag_state_w,
+                    drag_out_active_w,
                     stop_w,
                     session_stop,
                     rt,
@@ -623,6 +650,7 @@ impl HostDndBridge {
                 cmd_tx,
                 hwnd_raw,
                 drag_state,
+                drag_out_active_on_host,
                 stop,
                 worker: std::sync::Mutex::new(Some(worker)),
             }),
@@ -706,7 +734,16 @@ impl HostDndBridge {
 
     pub fn on_drag_out_probe(&self, x_norm: u16, y_norm: u16, mon_rect: (i32, i32, i32, i32)) {
         let (sx, sy) = norm_to_screen(x_norm, y_norm, mon_rect);
-        self.send_cmd(DndCmd::ShowCatcher { sx, sy });
+        self.send_cmd(DndCmd::ShowCatcher {
+            sx,
+            sy,
+            mon_left: mon_rect.0,
+            mon_right: mon_rect.2,
+        });
+    }
+
+    pub fn clear_drag_out_active(&self) {
+        self.drag_out_active_on_host.store(false, Ordering::Release);
     }
 
     pub fn on_drag_out_cancel(&self) {
@@ -787,6 +824,7 @@ fn run_dnd_sta_thread(
     conn: Connection,
     msg_tx: UnboundedSender<HostMsg>,
     drag_state: Arc<DragInState>,
+    drag_out_active_on_host: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     session_stop: Arc<AtomicBool>,
     rt: tokio::runtime::Handle,
@@ -838,6 +876,7 @@ fn run_dnd_sta_thread(
         file_mgr: Arc::clone(&file_mgr),
         msg_tx: msg_tx.clone(),
         cache_dir: file_mgr.clip_cache_dir(),
+        drag_out_active_on_host: Arc::clone(&drag_out_active_on_host),
     }
     .into();
 
@@ -874,23 +913,32 @@ fn run_dnd_sta_thread(
                         &rt,
                     );
                 }
-                DndCmd::ShowCatcher { sx, sy } => unsafe {
+                DndCmd::ShowCatcher {
+                    sx,
+                    sy,
+                    mon_left,
+                    mon_right,
+                } => unsafe {
                     let _ = SetWindowPos(
                         dummy_hwnd,
                         Some(HWND_TOPMOST),
-                        sx - 24,
-                        sy - 24,
-                        48,
-                        48,
+                        sx - 32,
+                        sy - 32,
+                        64,
+                        64,
                         SWP_NOACTIVATE | SWP_SHOWWINDOW,
                     );
-                    let _ = SetCursorPos(sx + 1, sy);
-                    let _ = SetCursorPos(sx, sy);
-                    let _ = SetTimer(Some(dummy_hwnd), TIMER_CATCHER_HIDE, 180, None);
+                    let jx = catcher_nudge_x(sx, mon_left, mon_right);
+                    let _ = SetCursorPos(jx, sy);
+                    let _ = SetTimer(Some(dummy_hwnd), TIMER_CATCHER_HIDE, 80, None);
                 },
                 DndCmd::HideCatcher => unsafe {
                     let _ = KillTimer(Some(dummy_hwnd), TIMER_CATCHER_HIDE);
                     let _ = ShowWindow(dummy_hwnd, SW_HIDE);
+                    if drag_out_active_on_host.swap(false, Ordering::AcqRel) {
+                        send_cancel_drag_inputs();
+                        tracing::info!("Cancelled host OLE drag after client drag-out hand-off");
+                    }
                 },
                 DndCmd::Stop => {
                     let _ = unsafe { DestroyWindow(dummy_hwnd) };
@@ -1067,5 +1115,15 @@ mod tests {
         }
         assert_eq!(extracted, vec![f1, f2]);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn catcher_nudge_stays_within_monitor_bounds() {
+        assert_eq!(catcher_nudge_x(0, 0, 1920), 1);
+        assert_eq!(catcher_nudge_x(1, 0, 1920), 2);
+        assert_eq!(catcher_nudge_x(500, 0, 1920), 499);
+        assert_eq!(catcher_nudge_x(1919, 0, 1920), 1918);
+        assert_eq!(catcher_nudge_x(3440, 3440, 5360), 3441);
+        assert_eq!(catcher_nudge_x(5359, 3440, 5360), 5358);
     }
 }

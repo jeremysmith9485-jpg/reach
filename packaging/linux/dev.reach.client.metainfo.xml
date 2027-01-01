@@ -22,6 +22,11 @@
     <binary>reach</binary>
   </provides>
   <releases>
+    <release version="0.12.2" date="2027-01-01">
+      <description>
+        <p>Patch release v0.12.2 fixing remote-to-Linux drag-and-drop into programs and 3D slicers (OrcaSlicer, PrusaSlicer, Bambu Studio, Cura): proactive in-focus Wayland drag hand-off with visible drag icon, background prefetch into Reach Inbox with single-flight deduplication for Flatpak/AppImage/XWayland compatibility, non-destructive Windows OLE drag-out probing with deterministic cancel on hand-off, and DnD file pulls independent of the clipboard sync toggle.</p>
+      </description>
+    </release>
     <release version="0.12.1" date="2026-12-28">
       <description>
         <p>Patch release v0.12.1 adding a live Auto-Resize Host Display toggle (and honoring disabled auto-resize on initial connect across Windows and Linux hosts), preventing the Android soft keyboard (IME) from shrinking the viewport or triggering host resolution changes, and clamping Trackpad Centered Pan mode strictly to display edges so there is no off-edge void.</p>

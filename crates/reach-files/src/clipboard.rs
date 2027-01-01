@@ -5,7 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
 use anyhow::{bail, Context, Result};
@@ -315,10 +315,12 @@ pub struct ClipboardSyncManager {
     last_direction: Mutex<Option<TransferDirection>>,
     last_summary: Mutex<String>,
     synced_count: AtomicU64,
-    local_file_offers: Mutex<HashMap<(u64, u64), PathBuf>>,
+    local_file_offers: Mutex<HashMap<(u64, u64), (PathBuf, bool)>>,
     local_offer_order: Mutex<VecDeque<(u64, Vec<u64>)>>,
     remote_file_offer: Mutex<Option<RemoteFileOffer>>,
     fetched_cache: Mutex<HashMap<(u64, u64), PathBuf>>,
+    in_flight_fetches: Mutex<HashMap<(u64, u64), Arc<tokio::sync::Mutex<()>>>>,
+    next_tmp_seq: AtomicU64,
     lazy_pulls_completed: AtomicU64,
     last_remote_url: Mutex<Option<(u64, String)>>,
 }
@@ -344,6 +346,8 @@ impl ClipboardSyncManager {
             local_offer_order: Mutex::new(VecDeque::with_capacity(MAX_LOCAL_FILE_OFFERS)),
             remote_file_offer: Mutex::new(None),
             fetched_cache: Mutex::new(HashMap::new()),
+            in_flight_fetches: Mutex::new(HashMap::new()),
+            next_tmp_seq: AtomicU64::new(1),
             lazy_pulls_completed: AtomicU64::new(0),
             last_remote_url: Mutex::new(None),
         }
@@ -400,7 +404,11 @@ impl ClipboardSyncManager {
         }
     }
 
-    fn store_offer_items(&self, items: Vec<(ClipboardFileEntry, PathBuf)>) -> (u64, Vec<ClipboardFileEntry>) {
+    fn store_offer_items(
+        &self,
+        items: Vec<(ClipboardFileEntry, PathBuf)>,
+        is_dnd: bool,
+    ) -> (u64, Vec<ClipboardFileEntry>) {
         let offer_id = self.next_offer_id.fetch_add(1, Ordering::Relaxed);
         let mut entries = Vec::with_capacity(items.len());
         let mut file_ids = Vec::with_capacity(items.len());
@@ -409,7 +417,7 @@ impl ClipboardSyncManager {
             let mut order = self.local_offer_order.lock().unwrap();
             for (entry, path) in items {
                 file_ids.push(entry.id);
-                map.insert((offer_id, entry.id), path);
+                map.insert((offer_id, entry.id), (path, is_dnd));
                 entries.push(entry);
             }
             order.push_back((offer_id, file_ids));
@@ -434,7 +442,7 @@ impl ClipboardSyncManager {
         if !self.mark_local_and_check_send(hash, None) {
             return None;
         }
-        let (offer_id, entries) = self.store_offer_items(items);
+        let (offer_id, entries) = self.store_offer_items(items, false);
         Some((hash, offer_id, entries))
     }
 
@@ -444,7 +452,7 @@ impl ClipboardSyncManager {
         paths: &[PathBuf],
     ) -> Option<(u64, Vec<ClipboardFileEntry>)> {
         let (_hash, items) = inspect_files_for_clipboard(paths)?;
-        Some(self.store_offer_items(items))
+        Some(self.store_offer_items(items, true))
     }
 
     /// Remember `canonical_hash` (and optional `secondary_hash`, e.g. PNG digest) to prevent echoes.
@@ -649,25 +657,13 @@ impl ClipboardSyncManager {
         let _ = send.set_priority(CLIP_FILE_STREAM_PRIORITY);
         let req: ClipFileRequest = read_msg(recv).await.context("read ClipFileRequest")?;
 
-        if !self.is_enabled() {
-            let _ = write_msg(
-                &mut send,
-                &ClipFileResponse::Err {
-                    reason: "Clipboard sync is disabled on source device.".into(),
-                },
-            )
-            .await;
-            let _ = send.finish();
-            return Ok(());
-        }
-
-        let path_opt = self
+        let entry_opt = self
             .local_file_offers
             .lock()
             .unwrap()
             .get(&(req.offer_id, req.file_id))
             .cloned();
-        let Some(path) = path_opt else {
+        let Some((path, is_dnd)) = entry_opt else {
             let _ = write_msg(
                 &mut send,
                 &ClipFileResponse::Err {
@@ -681,6 +677,18 @@ impl ClipboardSyncManager {
             let _ = send.finish();
             return Ok(());
         };
+
+        if !is_dnd && !self.is_enabled() {
+            let _ = write_msg(
+                &mut send,
+                &ClipFileResponse::Err {
+                    reason: "Clipboard sync is disabled on source device.".into(),
+                },
+            )
+            .await;
+            let _ = send.finish();
+            return Ok(());
+        }
 
         let mut file = match tokio::fs::File::open(&path).await {
             Ok(f) => f,
@@ -753,6 +761,17 @@ impl ClipboardSyncManager {
         Ok(())
     }
 
+    fn fetch_lock(&self, offer_id: u64, file_id: u64) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.in_flight_fetches.lock().unwrap();
+        if map.len() > 64 {
+            map.retain(|(oid, _), lk| *oid == offer_id || Arc::strong_count(lk) > 1);
+        }
+        Arc::clone(
+            map.entry((offer_id, file_id))
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
     /// Pull a remote offered clipboard file into `<cache_root>/offer_<offer_id>/<sanitized_name>`,
     /// returning an immediate cache hit if already fetched and verified.
     pub async fn fetch_remote_file_to_cache(
@@ -763,6 +782,8 @@ impl ClipboardSyncManager {
         file_name: &str,
         cache_root: &Path,
     ) -> Result<PathBuf> {
+        let lock = self.fetch_lock(offer_id, file_id);
+        let _guard = lock.lock().await;
         if let Some(cached) = self
             .fetched_cache
             .lock()
@@ -809,6 +830,54 @@ impl ClipboardSyncManager {
         Ok(dest)
     }
 
+    /// Pull a dragged-out remote file into `dest_dir` (e.g. `~/Downloads/Reach Inbox`) with
+    /// single-flight deduplication so background prefetch and multiple drop requests share one download.
+    /// Does not delete prior files and works even when clipboard sync is disabled.
+    pub async fn fetch_remote_dnd_file_to_dir(
+        &self,
+        conn: &Connection,
+        offer_id: u64,
+        file_id: u64,
+        file_name: &str,
+        dest_dir: &Path,
+    ) -> Result<PathBuf> {
+        let lock = self.fetch_lock(offer_id, file_id);
+        let _guard = lock.lock().await;
+        if let Some(cached) = self
+            .fetched_cache
+            .lock()
+            .unwrap()
+            .get(&(offer_id, file_id))
+            .cloned()
+        {
+            if cached.is_file() {
+                return Ok(cached);
+            }
+        }
+
+        tokio::fs::create_dir_all(dest_dir)
+            .await
+            .context("create drag-out destination directory")?;
+        let clean = sanitize_filename(file_name);
+        let dest = unique_destination_path(dest_dir, &clean);
+        let size = self
+            .pull_remote_file_to_path_inner(conn, offer_id, file_id, &dest, true)
+            .await?;
+
+        {
+            let mut cache = self.fetched_cache.lock().unwrap();
+            if cache.len() >= 64 {
+                cache.retain(|(oid, _), _| *oid == offer_id);
+            }
+            cache.insert((offer_id, file_id), dest.clone());
+        }
+        self.lazy_pulls_completed.fetch_add(1, Ordering::Relaxed);
+        *self.last_direction.lock().unwrap() = Some(TransferDirection::Receive);
+        *self.last_summary.lock().unwrap() =
+            format!("Dragged {clean} ({})", format_bytes(size));
+        Ok(dest)
+    }
+
     /// Pull a remote offered clipboard file directly into `dest_dir` with collision-free naming.
     pub async fn fetch_remote_file_to_dir(
         &self,
@@ -840,7 +909,19 @@ impl ClipboardSyncManager {
         file_id: u64,
         dest: &Path,
     ) -> Result<u64> {
-        if !self.is_enabled() {
+        self.pull_remote_file_to_path_inner(conn, offer_id, file_id, dest, false)
+            .await
+    }
+
+    async fn pull_remote_file_to_path_inner(
+        &self,
+        conn: &Connection,
+        offer_id: u64,
+        file_id: u64,
+        dest: &Path,
+        allow_when_clipboard_disabled: bool,
+    ) -> Result<u64> {
+        if !allow_when_clipboard_disabled && !self.is_enabled() {
             bail!("clipboard sync is disabled");
         }
         let (mut send, mut recv) = conn.open_bi().await.context("open RCFL bi-stream")?;
@@ -862,7 +943,15 @@ impl ClipboardSyncManager {
             bail!("offered clipboard file exceeds size cap: {size}");
         }
 
-        let tmp = dest.with_extension("reachclip.tmp");
+        let seq = self.next_tmp_seq.fetch_add(1, Ordering::Relaxed);
+        let base_name = dest
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file");
+        let tmp = dest
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(format!(".{base_name}.reachpull.{seq}.tmp"));
         let res: Result<()> = async {
             let mut out = tokio::fs::File::create(&tmp)
                 .await
@@ -1264,6 +1353,96 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(std::fs::read(&pulled).unwrap(), payload);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = tokio::join!(t1, t2);
+        cli_conn.close(0u32.into(), b"done");
+        srv_conn.close(0u32.into(), b"done");
+        ep_cli.close().await;
+        ep_srv.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dnd_offer_pulls_to_inbox_when_clipboard_disabled_and_keeps_multiple_files() {
+        let root = std::env::temp_dir().join(format!(
+            "reach-dnd-inbox-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let src_dir = root.join("src");
+        let inbox_dir = root.join("inbox");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let file1 = src_dir.join("benchy.stl");
+        let file2 = src_dir.join("bracket.3mf");
+        std::fs::write(&file1, b"solid benchy").unwrap();
+        std::fs::write(&file2, b"3mf bytes").unwrap();
+
+        let (ep_srv, ep_cli, srv_conn, cli_conn) = connect_pair().await;
+        let stop = Arc::new(AtomicBool::new(false));
+        let srv_mgr = Arc::new(FileTransferManager::new(root.join("srv_inbox")));
+        let cli_mgr = Arc::new(FileTransferManager::new(inbox_dir.clone()));
+
+        // Disable clipboard sync on BOTH ends — DnD file offers must still work!
+        srv_mgr.clipboard().set_enabled(false);
+        cli_mgr.clipboard().set_enabled(false);
+
+        let t1 = srv_mgr.spawn_accept_loop(srv_conn.clone(), stop.clone());
+        let t2 = cli_mgr.spawn_accept_loop(cli_conn.clone(), stop.clone());
+
+        // Offer 1 (benchy.stl)
+        let (oid1, e1) = srv_mgr
+            .clipboard()
+            .register_local_file_offer(std::slice::from_ref(&file1))
+            .unwrap();
+        // Same fetch lock returned for identical (offer_id, file_id), distinct for different key.
+        assert!(Arc::ptr_eq(
+            &cli_mgr.clipboard().fetch_lock(oid1, e1[0].id),
+            &cli_mgr.clipboard().fetch_lock(oid1, e1[0].id)
+        ));
+        assert!(!Arc::ptr_eq(
+            &cli_mgr.clipboard().fetch_lock(oid1, e1[0].id),
+            &cli_mgr.clipboard().fetch_lock(oid1 + 1, e1[0].id)
+        ));
+
+        // Concurrent pull simulating background prefetch + immediate drop send_request.
+        let (r1a, r1b) = tokio::join!(
+            cli_mgr.clipboard().fetch_remote_dnd_file_to_dir(
+                &cli_conn,
+                oid1,
+                e1[0].id,
+                &e1[0].name,
+                &inbox_dir,
+            ),
+            cli_mgr.clipboard().fetch_remote_dnd_file_to_dir(
+                &cli_conn,
+                oid1,
+                e1[0].id,
+                &e1[0].name,
+                &inbox_dir,
+            ),
+        );
+        let p1a = r1a.unwrap();
+        let p1b = r1b.unwrap();
+        assert_eq!(p1a, p1b);
+        assert_eq!(p1a.parent(), Some(inbox_dir.as_path()));
+        assert_eq!(std::fs::read(&p1a).unwrap(), b"solid benchy");
+        assert_eq!(cli_mgr.clipboard().status().lazy_pulls_completed, 1);
+
+        // Offer 2 (bracket.3mf) must NOT delete benchy.stl in Inbox!
+        let (oid2, e2) = srv_mgr
+            .clipboard()
+            .register_local_file_offer(std::slice::from_ref(&file2))
+            .unwrap();
+        let p2 = cli_mgr
+            .clipboard()
+            .fetch_remote_dnd_file_to_dir(&cli_conn, oid2, e2[0].id, &e2[0].name, &inbox_dir)
+            .await
+            .unwrap();
+        assert!(p1a.is_file(), "first dragged 3D model must remain in Inbox");
+        assert_eq!(std::fs::read(&p2).unwrap(), b"3mf bytes");
 
         stop.store(true, Ordering::Relaxed);
         let _ = tokio::join!(t1, t2);

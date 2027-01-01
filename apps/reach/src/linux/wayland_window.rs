@@ -12,7 +12,7 @@ use eframe::egui;
 use hdrhistogram::Histogram;
 use iroh::{EndpointAddr, EndpointId, RelayUrl, TransportAddr};
 use reach_files::{
-    format_gnome_copied_files, format_uri_list, parse_uri_list, ClipboardFileEntry,
+    format_bytes, format_gnome_copied_files, format_uri_list, parse_uri_list, ClipboardFileEntry,
     FileTransferPurpose,
 };
 use reach_input::{evdev_to_hid, HID_LEFT_META, HID_RIGHT_META};
@@ -84,6 +84,9 @@ use wayland_protocols::wp::tearing_control::v1::client::{
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 
 use super::vulkan_presenter::{close_external_slot_fds, VulkanPresenter};
+use crate::hyprland_proto::{
+    min_window_edge_distance, should_begin_drag_out_at_edge, should_send_drag_out_probe,
+};
 use crate::state::{InitialAppLaunch, SharedHandle};
 
 // Linux evdev keycodes (linux/input-event-codes.h)
@@ -193,6 +196,10 @@ enum WaylandToNet {
     MouseAbs(MouseAbs),
     MouseRel(MouseRel),
     DropFiles(Vec<std::path::PathBuf>),
+    PrefetchDragOutFiles {
+        offer_id: u64,
+        files: Vec<ClipboardFileEntry>,
+    },
     PullDragOutFiles {
         offer_id: u64,
         files: Vec<ClipboardFileEntry>,
@@ -366,6 +373,7 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
     let _ = conn.flush();
 
     let cursor_surface = compositor.create_surface(&qh);
+    let drag_icon_surface = compositor.create_surface(&qh);
     let pool = SlotPool::new(16 << 20, &shm)?;
     let cursor_pool = SlotPool::new(1 << 20, &shm)?;
 
@@ -439,6 +447,14 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
         active_drag_out: None,
         left_button_down: false,
         last_press_serial: 0,
+        pointer_inside: false,
+        drag_press_pos: None,
+        drag_out_probed: false,
+        drag_out_probe_last: Instant::now() - Duration::from_secs(1),
+        drag_out_started_for_press: false,
+        staged_drag_out: None,
+        drag_icon_surface,
+        current_drag_icon_buf: None,
         last_abs_norm: (32768, 32768),
         last_cursor_logical: (0.0, 0.0),
         drag_in_offer_active: false,
@@ -599,6 +615,13 @@ fn run_window(shared: SharedHandle, egui_ctx: egui::Context, mode: WindowMode) -
     }
     if !app.configured {
         app.configured = true;
+    }
+    if app.data_device.is_none() {
+        if let Some(seat) = app.seat_state.seats().next() {
+            if let Some(ddm) = &app.data_device_mgr {
+                app.data_device = Some(ddm.get_data_device(&qh, &seat));
+            }
+        }
     }
 
     let (init_phys_w, init_phys_h) = app.surface_pixels();
@@ -1216,6 +1239,51 @@ async fn run_net_client(
                             }
                         }
                     }
+                    Ok(WaylandToNet::PrefetchDragOutFiles { offer_id, files }) => {
+                        let total_bytes: u64 = files.iter().map(|f| f.size).sum();
+                        if total_bytes <= 512 * 1024 * 1024 {
+                            let pulled = active_tx_in.lock().ok().and_then(|g| {
+                                let t = g.as_ref()?;
+                                Some((t.pull_mgr.clone()?, t.conn.clone(), t.pull_rt.clone()))
+                            });
+                            if let Some((mgr, conn_p, pull_rt)) = pulled {
+                                let inbox_dir = mgr.inbox_dir();
+                                pull_rt.spawn(async move {
+                                    for entry in &files {
+                                        match mgr
+                                            .clipboard()
+                                            .fetch_remote_dnd_file_to_dir(
+                                                &conn_p,
+                                                offer_id,
+                                                entry.id,
+                                                &entry.name,
+                                                &inbox_dir,
+                                            )
+                                            .await
+                                        {
+                                            Ok(p) => tracing::info!(
+                                                "Wayland drag-out prefetched {} -> {}",
+                                                entry.name,
+                                                p.display()
+                                            ),
+                                            Err(e) => {
+                                                tracing::warn!(
+                                                    "Wayland drag-out prefetch failed ({}): {e:#}",
+                                                    entry.name
+                                                );
+                                                return;
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                        } else {
+                            tracing::info!(
+                                "Skipping drag-out prefetch for large offer ({} bytes); will pull on drop",
+                                total_bytes
+                            );
+                        }
+                    }
                     Ok(WaylandToNet::PullDragOutFiles {
                         offer_id,
                         files,
@@ -1227,25 +1295,25 @@ async fn run_net_client(
                             Some((t.pull_mgr.clone()?, t.conn.clone(), t.pull_rt.clone()))
                         });
                         if let Some((mgr, conn_p, pull_rt)) = pulled {
-                            let cache_dir = mgr.clip_cache_dir();
+                            let inbox_dir = mgr.inbox_dir();
                             pull_rt.spawn(async move {
                                 let mut local_paths = Vec::with_capacity(files.len());
                                 for entry in &files {
                                     match mgr
                                         .clipboard()
-                                        .fetch_remote_file_to_cache(
+                                        .fetch_remote_dnd_file_to_dir(
                                             &conn_p,
                                             offer_id,
                                             entry.id,
                                             &entry.name,
-                                            &cache_dir,
+                                            &inbox_dir,
                                         )
                                         .await
                                     {
                                         Ok(p) => local_paths.push(p),
                                         Err(e) => {
                                             tracing::warn!(
-                                                "Wayland drag-out lazy pull failed ({}): {e:#}",
+                                                "Wayland drag-out pull failed ({}): {e:#}",
                                                 entry.name
                                             );
                                             return;
@@ -1257,6 +1325,10 @@ async fn run_net_client(
                                 } else {
                                     format_uri_list(&local_paths)
                                 };
+                                tracing::info!(
+                                    "Wayland drag-out serving mime={mime_type} to drop target: {:?}",
+                                    local_paths
+                                );
                                 let _ = tokio::task::spawn_blocking(move || {
                                     let _ = pipe.write_all(payload.as_bytes());
                                     let _ = pipe.flush();
@@ -2349,6 +2421,14 @@ struct App {
     active_drag_out: Option<ActiveDragOut>,
     left_button_down: bool,
     last_press_serial: u32,
+    pointer_inside: bool,
+    drag_press_pos: Option<(f64, f64)>,
+    drag_out_probed: bool,
+    drag_out_probe_last: Instant,
+    drag_out_started_for_press: bool,
+    staged_drag_out: Option<(u64, Vec<ClipboardFileEntry>)>,
+    drag_icon_surface: wl_surface::WlSurface,
+    current_drag_icon_buf: Option<Buffer>,
     last_abs_norm: (u16, u16),
     last_cursor_logical: (f64, f64),
     drag_in_offer_active: bool,
@@ -2848,28 +2928,148 @@ impl App {
                         modified_unix: f.modified_unix,
                     })
                     .collect();
-                if let Some(mgr) = self.shared.lock().ok().and_then(|g| g.file_mgr.clone()) {
-                    mgr.clipboard().set_remote_file_offer(offer_id, entries.clone());
+                if entries.is_empty() {
+                    return;
                 }
-                if let (Some(ddm), Some(dev)) = (&self.data_device_mgr, &self.data_device) {
-                    let src = ddm.create_drag_and_drop_source(
-                        qh,
-                        ["text/uri-list", "x-special/gnome-copied-files"],
-                        DndAction::Copy,
+                if let Some(mgr) = self.shared.lock().ok().and_then(|g| g.file_mgr.clone()) {
+                    mgr.clipboard()
+                        .set_remote_file_offer(offer_id, entries.clone());
+                }
+                if self.left_button_down && self.pointer_inside && !self.drag_out_started_for_press {
+                    let edge_dist = min_window_edge_distance(
+                        self.last_cursor_logical.0,
+                        self.last_cursor_logical.1,
+                        self.logical.0 as f64,
+                        self.logical.1 as f64,
                     );
-                    src.start_drag(dev, self.window.wl_surface(), None, self.last_press_serial);
-                    self.active_drag_out = Some(ActiveDragOut {
-                        source: src,
-                        offer_id,
-                        files: entries,
-                        dropped: false,
-                    });
-                    self.left_button_down = false;
-                    tracing::info!("Wayland started wl_data_source drag-out (offer_id={offer_id})");
+                    if edge_dist <= 20.0 {
+                        self.begin_wayland_drag_out(qh, offer_id, entries);
+                    } else {
+                        tracing::info!(
+                            "Wayland staged drag-out offer_id={offer_id} ({} file(s)); waiting for edge crossing",
+                            entries.len()
+                        );
+                        self.staged_drag_out = Some((offer_id, entries));
+                    }
+                } else {
+                    tracing::warn!(
+                        "Wayland DragOutOffer (offer_id={offer_id}) arrived while pointer_inside={} left_button_down={} started={}",
+                        self.pointer_inside,
+                        self.left_button_down,
+                        self.drag_out_started_for_press
+                    );
+                    self.show_toast(
+                        "File Ready",
+                        "Drag slightly slower across the border to drop into apps",
+                        [251, 191, 36, 255],
+                    );
+                    if self.is_live {
+                        self.draw_live(qh);
+                    }
                 }
             }
             _ => {}
         }
+    }
+
+    fn prepare_drag_icon_surface(&mut self) -> bool {
+        let s: i32 = 32;
+        let Ok((buffer, canvas)) =
+            self.cursor_pool
+                .create_buffer(s, s, s * 4, wl_shm::Format::Argb8888)
+        else {
+            return false;
+        };
+        for (i, px) in canvas.chunks_exact_mut(4).enumerate() {
+            let x = (i as i32) % s;
+            let y = (i as i32) / s;
+            let in_doc = (5..=26).contains(&x) && (3..=28).contains(&y);
+            let corner_cut = x >= 21 && y <= 9 && (x - 21) + (9 - y) > 6;
+            let argb: u32 = if !in_doc || corner_cut {
+                0x00_00_00_00
+            } else {
+                let is_border = x == 5 || x == 26 || y == 3 || y == 28;
+                let is_fold = x >= 21 && y <= 9 && (x - 21) + (9 - y) >= 5;
+                let is_fold_edge = x == 21 && y <= 9 || y == 9 && x >= 21;
+                if is_border || is_fold_edge {
+                    0xe6_1e_29_3b
+                } else if is_fold {
+                    0xee_f8_fa_fc
+                } else if (9..=22).contains(&x) && matches!(y, 14 | 18 | 22) {
+                    0xee_db_ea_fe
+                } else {
+                    0xee_25_63_eb
+                }
+            };
+            px.copy_from_slice(&argb.to_le_bytes());
+        }
+        let _ = buffer.attach_to(&self.drag_icon_surface);
+        self.drag_icon_surface.damage_buffer(0, 0, s, s);
+        self.drag_icon_surface.commit();
+        self.current_drag_icon_buf = Some(buffer);
+        true
+    }
+
+    fn begin_wayland_drag_out(
+        &mut self,
+        qh: &QueueHandle<Self>,
+        offer_id: u64,
+        entries: Vec<ClipboardFileEntry>,
+    ) {
+        if self.data_device_mgr.is_none() || self.data_device.is_none() {
+            tracing::warn!(
+                "Cannot start Wayland drag-out (offer_id={offer_id}): wl_data_device unavailable"
+            );
+            return;
+        }
+        let has_icon = self.prepare_drag_icon_surface();
+        let (Some(ddm), Some(dev)) = (&self.data_device_mgr, &self.data_device) else {
+            return;
+        };
+        let src = ddm.create_drag_and_drop_source(
+            qh,
+            ["text/uri-list", "x-special/gnome-copied-files"],
+            DndAction::Copy,
+        );
+        let icon_ref = has_icon.then_some(&self.drag_icon_surface);
+        src.start_drag(
+            dev,
+            self.window.wl_surface(),
+            icon_ref,
+            self.last_press_serial,
+        );
+        let _ = self.conn.flush();
+        let file_count = entries.len();
+        let total_bytes: u64 = entries.iter().map(|f| f.size).sum();
+        let detail = if file_count == 1 {
+            format!("{} ({}) — drop into slicer or app", entries[0].name, format_bytes(total_bytes))
+        } else {
+            format!("{file_count} files ({}) — drop into any app", format_bytes(total_bytes))
+        };
+        if let Some(tx) = &self.to_net {
+            let _ = tx.send(WaylandToNet::PrefetchDragOutFiles {
+                offer_id,
+                files: entries.clone(),
+            });
+        }
+        self.active_drag_out = Some(ActiveDragOut {
+            source: src,
+            offer_id,
+            files: entries,
+            dropped: false,
+        });
+        self.left_button_down = false;
+        self.drag_out_started_for_press = true;
+        self.staged_drag_out = None;
+        self.send_ctrl(ClientMsg::DragOutCancel);
+        self.show_toast("Dragging to Linux", &detail, [56, 152, 236, 255]);
+        if self.is_live {
+            self.draw_live(qh);
+        }
+        tracing::info!(
+            "Wayland started in-focus wl_data_source drag-out (offer_id={offer_id}, files={file_count}, serial={})",
+            self.last_press_serial
+        );
     }
 
     fn set_pointer_lock(&mut self, want: bool, qh: &QueueHandle<Self>) {
@@ -4090,6 +4290,11 @@ impl SeatHandler for App {
         }
     }
     fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, cap: Capability) {
+        if self.data_device.is_none() {
+            if let Some(ddm) = &self.data_device_mgr {
+                self.data_device = Some(ddm.get_data_device(qh, &seat));
+            }
+        }
         if cap == Capability::Pointer && self.pointer.is_none() {
             let pointer = self.seat_state.get_pointer(qh, &seat).expect("pointer");
             self.relative = self.relative_state.get_relative_pointer(&pointer, qh).ok();
@@ -4294,7 +4499,9 @@ impl DataOfferHandler for App {
 }
 
 impl DataSourceHandler for App {
-    fn accept_mime(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, _: Option<String>) {}
+    fn accept_mime(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, mime: Option<String>) {
+        tracing::debug!("Wayland drag-out target accepted mime={mime:?}");
+    }
 
     fn send_request(
         &mut self,
@@ -4306,6 +4513,10 @@ impl DataSourceHandler for App {
     ) {
         if let Some(active) = &self.active_drag_out {
             if active.source.inner() == source {
+                tracing::info!(
+                    "Wayland drag-out send_request: offer_id={} mime={mime}",
+                    active.offer_id
+                );
                 if let Some(tx) = &self.to_net {
                     let _ = tx.send(WaylandToNet::PullDragOutFiles {
                         offer_id: active.offer_id,
@@ -4324,7 +4535,11 @@ impl DataSourceHandler for App {
             .as_ref()
             .is_some_and(|a| a.source.inner() == source)
         {
+            tracing::info!("Wayland drag-out cancelled");
             self.active_drag_out = None;
+            self.drag_icon_surface.attach(None, 0, 0);
+            self.drag_icon_surface.commit();
+            self.current_drag_icon_buf = None;
             self.send_ctrl(ClientMsg::DragOutCancel);
         }
     }
@@ -4333,6 +4548,7 @@ impl DataSourceHandler for App {
         if let Some(active) = &mut self.active_drag_out {
             if active.source.inner() == source {
                 active.dropped = true;
+                tracing::info!("Wayland drag-out dropped (offer_id={})", active.offer_id);
             }
         }
     }
@@ -4343,12 +4559,18 @@ impl DataSourceHandler for App {
             .as_ref()
             .is_some_and(|a| a.source.inner() == source)
         {
+            tracing::info!("Wayland drag-out finished");
             self.active_drag_out = None;
+            self.drag_icon_surface.attach(None, 0, 0);
+            self.drag_icon_surface.commit();
+            self.current_drag_icon_buf = None;
             self.send_ctrl(ClientMsg::DragOutCancel);
         }
     }
 
-    fn action(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, _: DndAction) {}
+    fn action(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, action: DndAction) {
+        tracing::debug!("Wayland drag-out negotiated action={action:?}");
+    }
 }
 
 impl PointerHandler for App {
@@ -4356,17 +4578,29 @@ impl PointerHandler for App {
         for ev in events {
             match ev.kind {
                 PointerEventKind::Enter { serial } => {
+                    self.pointer_inside = true;
                     self.enter_serial = serial;
                     self.apply_cursor();
                 }
                 PointerEventKind::Leave { .. } => {
-                    if self.is_live && self.left_button_down && !self.pointer_lock_wanted {
+                    self.pointer_inside = false;
+                    if self.is_live
+                        && self.left_button_down
+                        && !self.pointer_lock_wanted
+                        && !self.drag_out_started_for_press
+                        && self.staged_drag_out.is_none()
+                        && self.drag_out_probe_last.elapsed() >= Duration::from_millis(160)
+                    {
+                        self.drag_out_probe_last = Instant::now();
                         let (x_norm, y_norm) = self.last_abs_norm;
                         self.send_ctrl(ClientMsg::DragOutProbe { x_norm, y_norm });
                     }
-                    self.left_button_down = false;
+                    if self.staged_drag_out.is_none() {
+                        self.left_button_down = false;
+                    }
                 }
                 PointerEventKind::Motion { .. } => {
+                    let prev_pos = self.last_cursor_logical;
                     self.last_cursor_logical = ev.position;
                     let scale = self.scale120 as f32 / 120.0;
                     let px = ev.position.0 as f32 * scale;
@@ -4451,6 +4685,49 @@ impl PointerHandler for App {
                                         x: x_norm,
                                         y: y_norm,
                                     }));
+                                }
+                                if self.left_button_down
+                                    && self.pointer_inside
+                                    && !self.quick_menu_open
+                                    && self.host_allow_files
+                                    && !self.drag_out_started_for_press
+                                {
+                                    if let Some((px, py)) = self.drag_press_pos {
+                                        let drag_dist = (ev.position.0 - px).hypot(ev.position.1 - py);
+                                        let edge_dist = min_window_edge_distance(
+                                            ev.position.0,
+                                            ev.position.1,
+                                            self.logical.0 as f64,
+                                            self.logical.1 as f64,
+                                        );
+                                        if self.staged_drag_out.is_some()
+                                            && should_begin_drag_out_at_edge(
+                                                ev.position.0,
+                                                ev.position.1,
+                                                prev_pos.0,
+                                                prev_pos.1,
+                                                px,
+                                                py,
+                                                self.logical.0 as f64,
+                                                self.logical.1 as f64,
+                                                drag_dist,
+                                            )
+                                        {
+                                            if let Some((offer_id, entries)) = self.staged_drag_out.take() {
+                                                self.begin_wayland_drag_out(qh, offer_id, entries);
+                                            }
+                                        } else if should_send_drag_out_probe(
+                                            drag_dist,
+                                            edge_dist,
+                                            self.drag_out_probed,
+                                            self.staged_drag_out.is_some(),
+                                            self.drag_out_probe_last.elapsed().as_millis(),
+                                        ) {
+                                            self.drag_out_probed = true;
+                                            self.drag_out_probe_last = Instant::now();
+                                            self.send_ctrl(ClientMsg::DragOutProbe { x_norm, y_norm });
+                                        }
+                                    }
                                 }
                             }
                         } else if self.last_offline_report.elapsed() >= Duration::from_secs(1) {
@@ -4546,6 +4823,15 @@ impl PointerHandler for App {
                         self.left_button_down = down;
                         if down {
                             self.last_press_serial = serial;
+                            self.drag_press_pos = Some(self.last_cursor_logical);
+                            self.drag_out_probed = false;
+                            self.drag_out_started_for_press = false;
+                            self.staged_drag_out = None;
+                        } else {
+                            self.drag_press_pos = None;
+                            self.drag_out_probed = false;
+                            self.drag_out_started_for_press = false;
+                            self.staged_drag_out = None;
                         }
                     }
                     if self.is_live
@@ -4689,7 +4975,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                 app.held_alt = false;
                 app.ptt_held = false;
                 app.sync_mic_atomics();
-                if app.is_live {
+                if app.is_live && !app.left_button_down && app.active_drag_out.is_none() {
                     app.send_ctrl(ClientMsg::ReleaseAll);
                 }
             }
