@@ -727,13 +727,27 @@ fun SessionScreen(
         )
     }
 
+    val densityVal = LocalDensity.current.density
+    val keysBarHeightPx = with(LocalDensity.current) { 60.dp.roundToPx() }
+    val portraitTopLockFraction = computePortraitTopLockFraction(
+        viewportW = viewportW,
+        viewportH = viewportH,
+        density = densityVal,
+        virtualGamepadVisible = showVirtualGamepad,
+        imeInsetPx = imeInsetPx,
+        keysBarHeightPx = if (imeOpen || showKeysBar) keysBarHeightPx else 0,
+    )
+
+    LaunchedEffect(portraitTopLockFraction) {
+        transformController.topLockFraction = portraitTopLockFraction
+        inputViewRef?.syncAfterViewportBoundsChange()
+    }
+
     LaunchedEffect(portraitHandheldMode) {
-        transformController.topLockFraction = if (portraitHandheldMode) {
-            PORTRAIT_HANDHELD_TOP_FRACTION
-        } else {
-            null
+        if (portraitHandheldMode) {
+            transformController.reset()
         }
-        inputViewRef?.lockViewportToTop = portraitHandheldMode
+        inputViewRef?.virtualGamepadActive = showVirtualGamepad
     }
 
     LaunchedEffect(ticketCode, viewportW, viewportH, resolutionPreset, portraitHandheldMode, liveResizeEnabled, imeInsetPx, isInPipMode) {
@@ -1472,6 +1486,7 @@ fun SessionScreen(
                 ) {
                     listOf(
                         0 to "Auto",
+                        15 to "15 fps (Low BW)",
                         30 to "30 fps (Stability)",
                         60 to "60 fps",
                         120 to "120 fps",
@@ -1490,7 +1505,7 @@ fun SessionScreen(
                 }
                 val streamHzNow = snap?.streamRefreshHz ?: 0u
                 Text(
-                    "Active stream: ${if (streamHzNow > 0u) "$streamHzNow Hz" else "connecting"} • 30 fps reduces bandwidth & GPU load for steadier streaming.",
+                    "Active stream: ${if (streamHzNow > 0u) "$streamHzNow Hz" else "connecting"} • 15 fps caps bitrate ≤4 Mbps for low-bandwidth cellular/Wi-Fi; 30 fps reduces GPU load.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -2130,7 +2145,7 @@ fun SessionScreen(
                         v.trackpadSensitivity = trackpadSensitivity
                         v.naturalScroll = naturalScroll
                         v.stylusPalmRejection = stylusPalmRejection
-                        v.lockViewportToTop = portraitHandheldMode
+                        v.virtualGamepadActive = showVirtualGamepad
                         v.onPointerCaptureChangedCallback = { cap -> pointerCaptured = cap }
                         v.hasLatchedModifiers = { latchedMods.values.any { it } }
                         v.onConsumeLatchedModifiers = { releaseLatchedModifiers() }
@@ -2153,7 +2168,7 @@ fun SessionScreen(
                     v.streamWidth = snap?.streamWidth?.toInt() ?: 0
                     v.streamHeight = snap?.streamHeight?.toInt() ?: 0
                     v.resizeFrozen = snap?.resizeFrozen ?: false
-                    v.lockViewportToTop = portraitHandheldMode
+                    v.virtualGamepadActive = showVirtualGamepad
                     v.onPointerCaptureChangedCallback = { cap -> pointerCaptured = cap }
                     v.hasLatchedModifiers = { latchedMods.values.any { it } }
                     v.onConsumeLatchedModifiers = { releaseLatchedModifiers() }

@@ -2141,10 +2141,10 @@ pub(crate) fn should_apply_initial_display_resize(
 
 fn resolve_target_hz(req_mhz: u32, cap_fps: u32) -> u32 {
     if cap_fps > 0 {
-        return cap_fps.clamp(30, 144);
+        return cap_fps.clamp(15, 144);
     }
-    if req_mhz >= 30_000 {
-        (req_mhz / 1000).clamp(30, 144)
+    if req_mhz >= 15_000 {
+        (req_mhz / 1000).clamp(15, 144)
     } else {
         60
     }
@@ -2162,7 +2162,7 @@ fn should_encode_frame(
     let Some(prev) = last_encoded else {
         return true;
     };
-    let hz = target_hz.clamp(30, 144) as f64;
+    let hz = target_hz.clamp(15, 144) as f64;
     // 0.88x frame period cleanly halves 60Hz -> 30.0fps and quarters 120Hz -> 30.0fps
     // while never dropping frames on a native 30Hz virtual monitor with small OS jitter.
     let min_interval = Duration::from_secs_f64(0.88 / hz);
@@ -2274,7 +2274,7 @@ fn capture_encode_loop(
     let mut active_is_virtual = is_virtual;
     let mut active_target = CaptureTarget::Monitor(active_device.clone());
     let mut cur_capture_cursor = capture_cursor.load(Ordering::Relaxed);
-    let mut cur_hz = target_refresh_hz.load(Ordering::Relaxed).clamp(30, 144);
+    let mut cur_hz = target_refresh_hz.load(Ordering::Relaxed).clamp(15, 144);
     let mut cur_scale_permille = initial_scale_permille;
     let initial_hdr = (settings.hdr_p010 || client_hdr_enabled.load(Ordering::Relaxed))
         && client_hdr_supported.load(Ordering::Relaxed)
@@ -2332,11 +2332,13 @@ fn capture_encode_loop(
         gpu_priority::raise(cap.device());
     }
     let rt = WinEncoderRuntime::new();
-    let mut last_cap_bps = client_max_bps.load(Ordering::Relaxed).max(3_000_000);
+    let mut last_cap_bps = client_max_bps.load(Ordering::Relaxed).max(1_000_000);
+    let (init_min_bps, init_max_bps) =
+        reach_net::abr::effective_bitrate_bounds(last_cap_bps, cur_hz);
     let mut abr = AbrController::new(AbrConfig {
-        min_bps: 4_000_000.min(last_cap_bps),
-        max_bps: last_cap_bps,
-        initial_bps: last_cap_bps,
+        min_bps: init_min_bps,
+        max_bps: init_max_bps,
+        initial_bps: init_max_bps,
     });
     let mut net_sim = settings.net_sim.config().map(NetImpairment::new);
     let mut last_abr_tick = Instant::now();
@@ -2409,6 +2411,7 @@ fn capture_encode_loop(
     *active_input_rect.lock().unwrap() = last_rect;
     let mut last_fs_poll = Instant::now() - Duration::from_secs(1);
     let mut last_win_rect_poll = Instant::now();
+    let mut last_rect_sync = Instant::now();
     let mut resize_frozen = false;
     let mut deferred_resize: Option<DisplayRequest> = None;
 
@@ -2691,12 +2694,30 @@ fn capture_encode_loop(
                     *active_input_rect.lock().unwrap() = r;
                 }
             }
+        } else if last_rect_sync.elapsed() >= Duration::from_millis(150) {
+            last_rect_sync = Instant::now();
+            let rw = last_rect.right - last_rect.left;
+            let rh = last_rect.bottom - last_rect.top;
+            if (rw - cur_w as i32).abs() > 1 || (rh - cur_h as i32).abs() > 1 {
+                let fresh = target_rect_for(&active_target, &active_device);
+                if fresh != last_rect {
+                    tracing::info!(
+                        "Synced drifted monitor input rect ({},{},{},{}) -> ({},{},{},{}) for capture {}x{}",
+                        last_rect.left, last_rect.top, last_rect.right, last_rect.bottom,
+                        fresh.left, fresh.top, fresh.right, fresh.bottom,
+                        cur_w, cur_h
+                    );
+                    last_rect = fresh;
+                    *active_input_rect.lock().unwrap() = fresh;
+                }
+            }
         }
 
-        let cur_cap_bps = client_max_bps.load(Ordering::Relaxed).max(3_000_000);
+        let cur_cap_bps = client_max_bps.load(Ordering::Relaxed).max(1_000_000);
         if cur_cap_bps != last_cap_bps {
             last_cap_bps = cur_cap_bps;
-            abr.set_max_bps(cur_cap_bps);
+            let (min_b, max_b) = reach_net::abr::effective_bitrate_bounds(cur_cap_bps, cur_hz);
+            abr.set_bounds(min_b, max_b);
             enc.as_mut().unwrap().set_bitrate(abr.current_bps());
         }
         // Poll fullscreen app freeze state & apply debounced live resize / DPI scale requests.
@@ -2774,7 +2795,7 @@ fn capture_encode_loop(
                 let change_dpi = req.scale_permille >= 500
                     && (can_resize_mode || req.scale_permille != cur_scale_permille);
                 if can_resize_mode || change_dpi {
-                    let req_hz = target_refresh_hz.load(Ordering::Relaxed).clamp(30, 144);
+                    let req_hz = target_refresh_hz.load(Ordering::Relaxed).clamp(15, 144);
                     let vdd_hz = req_hz.max(60);
                     if can_resize_mode {
                         last_requested_vdd_mode = (rw, rh);
@@ -2894,7 +2915,7 @@ fn capture_encode_loop(
         }
 
         // Dynamic refresh-rate or HDR P010 transition requested via SetVideoColorPrefs / Resize.
-        let desired_hz = target_refresh_hz.load(Ordering::Relaxed).clamp(30, 144);
+        let desired_hz = target_refresh_hz.load(Ordering::Relaxed).clamp(15, 144);
         let desired_hdr = (settings.hdr_p010 || client_hdr_enabled.load(Ordering::Relaxed))
             && client_hdr_supported.load(Ordering::Relaxed)
             && codec != Codec::H264;
@@ -2908,6 +2929,8 @@ fn capture_encode_loop(
             }
             cur_hz = desired_hz;
             want_hdr = desired_hdr;
+            let (min_b, max_b) = reach_net::abr::effective_bitrate_bounds(last_cap_bps, cur_hz);
+            abr.set_bounds(min_b, max_b);
             stream_gen = stream_gen.wrapping_add(1);
             gen_frames = 0;
             last_encoded_at = None;
@@ -3458,6 +3481,18 @@ mod tests {
             30,
             true
         ));
+    }
+
+    #[test]
+    fn frame_pacer_and_resolver_support_15fps_low_bandwidth_mode() {
+        assert_eq!(resolve_target_hz(15_000, 0), 15);
+        assert_eq!(resolve_target_hz(60_000, 15), 15);
+        let t0 = Instant::now();
+        assert!(should_encode_frame(None, t0, 15, false));
+        assert!(!should_encode_frame(Some(t0), t0 + Duration::from_millis(17), 15, false));
+        assert!(!should_encode_frame(Some(t0), t0 + Duration::from_millis(33), 15, false));
+        assert!(!should_encode_frame(Some(t0), t0 + Duration::from_millis(50), 15, false));
+        assert!(should_encode_frame(Some(t0), t0 + Duration::from_millis(67), 15, false));
     }
 
     #[test]

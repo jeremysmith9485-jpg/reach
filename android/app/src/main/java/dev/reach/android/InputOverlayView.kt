@@ -20,9 +20,13 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowInsets
 import android.view.inputmethod.BaseInputConnection
+import android.view.inputmethod.CorrectionInfo
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.ExtractedText
+import android.view.inputmethod.ExtractedTextRequest
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
+import android.view.inputmethod.SurroundingText
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
@@ -94,9 +98,21 @@ class ReachInputOverlayView(context: Context) : View(context) {
             }
         }
     var streamWidth: Int = 0
+        set(value) {
+            if (field != value) {
+                field = value
+                invalidate()
+            }
+        }
     var streamHeight: Int = 0
+        set(value) {
+            if (field != value) {
+                field = value
+                invalidate()
+            }
+        }
     var resizeFrozen: Boolean = false
-    var lockViewportToTop: Boolean = false
+    var virtualGamepadActive: Boolean = false
         set(value) {
             if (field != value) {
                 field = value
@@ -110,6 +126,7 @@ class ReachInputOverlayView(context: Context) : View(context) {
     var gamepadManager: AndroidGamepadManager? = null
     var stylusPalmRejection: Boolean = true
     private val stylusController = StylusInputController()
+    private val imeBridge = RemoteImeTextBridge()
     private var activeStylusPointerId: Int = MotionEvent.INVALID_POINTER_ID
 
     private enum class TwoFingerMode {
@@ -227,15 +244,46 @@ class ReachInputOverlayView(context: Context) : View(context) {
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
+        transformController?.updateViewSize(w, h)
         syncViewportCursorMode()
     }
 
     fun isCenteredPanActive(): Boolean =
-        !lockViewportToTop &&
+        !virtualGamepadActive &&
             touchMode == TouchInputMode.TRACKPAD &&
             cursorMode == TrackpadCursorMode.CENTERED_PAN &&
             !isRelativeTarget() &&
             !hasPointerCapture()
+
+    fun syncAfterViewportBoundsChange() {
+        if (isCenteredPanActive()) {
+            transformController?.centerOnCursor(cursorX, cursorY)
+        } else if (transformController?.transform?.isZoomed == true) {
+            transformController?.ensureCursorVisible(cursorX, cursorY, 44f * density)
+        }
+        invalidate()
+    }
+
+    private fun activeVideoRect(): VideoRect {
+        transformController?.currentVideoRect()?.let { return it }
+        return ViewportGeometry.computeVideoRect(
+            viewW = width.toFloat().coerceAtLeast(1f),
+            viewH = height.toFloat().coerceAtLeast(1f),
+            streamW = streamWidth,
+            streamH = streamHeight,
+            transform = transformController?.transform ?: ViewportTransform(),
+            allowOverscroll = false,
+            topLockFraction = transformController?.topLockFraction,
+        )
+    }
+
+    fun resetImeSession() {
+        imeBridge.reset()
+        val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        if (imm?.isActive(this) == true) {
+            imm.restartInput(this)
+        }
+    }
 
     fun syncViewportCursorMode() {
         val centered = isCenteredPanActive()
@@ -325,31 +373,14 @@ class ReachInputOverlayView(context: Context) : View(context) {
             if (isRelativeTarget() || hasPointerCapture() || !hostCursorVisible) return
         }
 
-        val (sx, sy) = if (stylusHover) {
-            ViewportGeometry.normalizedToViewCoords(
-                nx = stylusController.lastCursorX,
-                ny = stylusController.lastCursorY,
-                viewW = width.toFloat(),
-                viewH = height.toFloat(),
-                streamW = streamWidth,
-                streamH = streamHeight,
-                transform = transformController?.transform ?: ViewportTransform(),
-                allowOverscroll = false,
-                topLockFraction = transformController?.topLockFraction,
-            )
+        val rect = activeVideoRect()
+        val (nx, ny) = if (stylusHover) {
+            stylusController.lastCursorX to stylusController.lastCursorY
         } else {
-            ViewportGeometry.normalizedToViewCoords(
-                nx = cursorX,
-                ny = cursorY,
-                viewW = width.toFloat(),
-                viewH = height.toFloat(),
-                streamW = streamWidth,
-                streamH = streamHeight,
-                transform = transformController?.transform ?: ViewportTransform(),
-                allowOverscroll = false,
-                topLockFraction = transformController?.topLockFraction,
-            )
+            cursorX to cursorY
         }
+        val sx = rect.left + nx * rect.width
+        val sy = rect.top + ny * rect.height
 
         if (stylusHover) {
             cursorRingPaint.color = Color.argb(215, 56, 189, 248)
@@ -398,66 +429,128 @@ class ReachInputOverlayView(context: Context) : View(context) {
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
         outAttrs.inputType = InputType.TYPE_CLASS_TEXT or
-            InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD or
-            InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            InputType.TYPE_TEXT_FLAG_AUTO_CORRECT or
+            InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
-        return object : BaseInputConnection(this, false) {
-            private var composingText: String = ""
-
-            private fun applyTextDelta(nextText: String, allowModifierTap: Boolean) {
-                var prefix = 0
-                val minLen = minOf(composingText.length, nextText.length)
-                while (prefix < minLen && composingText[prefix] == nextText[prefix]) {
-                    prefix++
-                }
-                val deletions = composingText.length - prefix
-                repeat(deletions) {
-                    sendKeyHid(0x2Au, true)
-                    sendKeyHid(0x2Au, false)
-                }
-                val suffix = nextText.substring(prefix)
-                if (suffix.isNotEmpty()) {
-                    if (allowModifierTap && composingText.isEmpty() && hasLatchedModifiers() && suffix.length == 1 && sendAsciiKeyTap(suffix)) {
-                        onConsumeLatchedModifiers()
-                    } else {
-                        sendTextInput(suffix)
-                        if (allowModifierTap && hasLatchedModifiers()) {
-                            onConsumeLatchedModifiers()
+        val caret = imeBridge.cursorPosition()
+        outAttrs.initialSelStart = caret
+        outAttrs.initialSelEnd = caret
+        return object : BaseInputConnection(this, true) {
+            private fun dispatchOps(ops: List<ImeRemoteOp>, allowModifierTap: Boolean) {
+                for (op in ops) {
+                    when (op) {
+                        is ImeRemoteOp.Backspace -> repeat(op.count) {
+                            sendKeyHid(0x2Au, true)
+                            sendKeyHid(0x2Au, false)
+                        }
+                        is ImeRemoteOp.ForwardDelete -> repeat(op.count) {
+                            sendKeyHid(0x4Cu, true)
+                            sendKeyHid(0x4Cu, false)
+                        }
+                        is ImeRemoteOp.Text -> {
+                            if (allowModifierTap && hasLatchedModifiers() && op.value.length == 1 && sendAsciiKeyTap(op.value)) {
+                                onConsumeLatchedModifiers()
+                                imeBridge.reset()
+                            } else {
+                                sendTextInput(op.value)
+                                if (allowModifierTap && hasLatchedModifiers()) {
+                                    onConsumeLatchedModifiers()
+                                }
+                            }
                         }
                     }
                 }
             }
 
+            override fun beginBatchEdit(): Boolean = true
+
+            override fun endBatchEdit(): Boolean = true
+
             override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
                 val str = text?.toString().orEmpty()
-                applyTextDelta(str, allowModifierTap = true)
-                composingText = ""
+                val hadComposing = imeBridge.hasComposing()
+                val ops = imeBridge.onCommitText(str)
+                dispatchOps(ops, allowModifierTap = !hadComposing)
                 return true
             }
 
             override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
                 val str = text?.toString().orEmpty()
-                applyTextDelta(str, allowModifierTap = false)
-                composingText = str
+                val ops = imeBridge.onSetComposingText(str)
+                dispatchOps(ops, allowModifierTap = false)
+                return true
+            }
+
+            override fun setComposingRegion(start: Int, end: Int): Boolean {
+                imeBridge.onSetComposingRegion(start, end)
                 return true
             }
 
             override fun finishComposingText(): Boolean {
-                composingText = ""
+                imeBridge.onFinishComposingText()
                 return true
             }
 
+            override fun commitCorrection(correctionInfo: CorrectionInfo?): Boolean = true
+
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
-                composingText = ""
-                val count = beforeLength.coerceAtLeast(1).coerceAtMost(16)
-                repeat(count) {
-                    sendKeyHid(0x2Au, true)
-                    sendKeyHid(0x2Au, false)
-                }
+                val ops = imeBridge.onDeleteSurroundingText(beforeLength, afterLength)
+                dispatchOps(ops, allowModifierTap = false)
                 return true
+            }
+
+            override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
+                val ops = imeBridge.onDeleteSurroundingCodePoints(beforeLength, afterLength)
+                dispatchOps(ops, allowModifierTap = false)
+                return true
+            }
+
+            override fun getTextBeforeCursor(n: Int, flags: Int): CharSequence =
+                imeBridge.getTextBeforeCursor(n)
+
+            override fun getTextAfterCursor(n: Int, flags: Int): CharSequence =
+                imeBridge.getTextAfterCursor(n)
+
+            override fun getSelectedText(flags: Int): CharSequence =
+                imeBridge.getSelectedText()
+
+            override fun getExtractedText(request: ExtractedTextRequest?, flags: Int): ExtractedText {
+                val pos = imeBridge.cursorPosition()
+                return ExtractedText().apply {
+                    text = imeBridge.fullText()
+                    startOffset = 0
+                    selectionStart = pos
+                    selectionEnd = pos
+                }
+            }
+
+            override fun getSurroundingText(
+                beforeLength: Int,
+                afterLength: Int,
+                flags: Int,
+            ): SurroundingText? {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return null
+                val before = imeBridge.getTextBeforeCursor(beforeLength)
+                return SurroundingText(before, before.length, before.length, 0)
             }
 
             override fun sendKeyEvent(event: KeyEvent): Boolean {
+                if (event.action == KeyEvent.ACTION_DOWN) {
+                    when (event.keyCode) {
+                        KeyEvent.KEYCODE_DEL -> imeBridge.onBackspaceKey()
+                        KeyEvent.KEYCODE_ENTER,
+                        KeyEvent.KEYCODE_NUMPAD_ENTER,
+                        KeyEvent.KEYCODE_TAB,
+                        KeyEvent.KEYCODE_ESCAPE,
+                        KeyEvent.KEYCODE_DPAD_LEFT,
+                        KeyEvent.KEYCODE_DPAD_RIGHT,
+                        KeyEvent.KEYCODE_DPAD_UP,
+                        KeyEvent.KEYCODE_DPAD_DOWN,
+                        KeyEvent.KEYCODE_MOVE_HOME,
+                        KeyEvent.KEYCODE_MOVE_END,
+                        -> resetImeSession()
+                    }
+                }
                 return handleKeyEvent(event) || super.sendKeyEvent(event)
             }
         }
@@ -955,15 +1048,7 @@ class ReachInputOverlayView(context: Context) : View(context) {
                             if (isCenteredPanActive()) {
                                 val tc = transformController
                                 if (tc != null && width > 0 && height > 0) {
-                                    val rect = ViewportGeometry.computeVideoRect(
-                                        width.toFloat(),
-                                        height.toFloat(),
-                                        streamWidth,
-                                        streamHeight,
-                                        tc.transform,
-                                        allowOverscroll = false,
-                                        topLockFraction = tc.topLockFraction,
-                                    )
+                                    val rect = activeVideoRect()
                                     cursorX = (cursorX - dxPx / rect.width.coerceAtLeast(1f)).coerceIn(0f, 1f)
                                     cursorY = (cursorY - dyPx / rect.height.coerceAtLeast(1f)).coerceIn(0f, 1f)
                                     sendMouseAbs(cursorX, cursorY)
@@ -1029,6 +1114,7 @@ class ReachInputOverlayView(context: Context) : View(context) {
                 ) {
                     sendMouseButton(0u, true)
                     sendMouseButton(0u, false)
+                    resetImeSession()
                     triggerClickPulse()
                     lastTapUpMs = now
                     lastTapX = event.x
@@ -1181,6 +1267,7 @@ class ReachInputOverlayView(context: Context) : View(context) {
                     sendMouseAbs(nx, ny)
                     sendMouseButton(0u, true)
                     sendMouseButton(0u, false)
+                    resetImeSession()
                 }
                 activePointerId = MotionEvent.INVALID_POINTER_ID
                 maxPointerCount = 0
@@ -1247,16 +1334,9 @@ class ReachInputOverlayView(context: Context) : View(context) {
     }
 
     private fun viewCoordsToNormalized(px: Float, py: Float): Pair<Float, Float> {
-        return ViewportGeometry.viewCoordsToNormalized(
-            px = px,
-            py = py,
-            viewW = width.toFloat().coerceAtLeast(1f),
-            viewH = height.toFloat().coerceAtLeast(1f),
-            streamW = streamWidth,
-            streamH = streamHeight,
-            transform = transformController?.transform ?: ViewportTransform(),
-            allowOverscroll = transformController?.allowOverscroll ?: false,
-            topLockFraction = transformController?.topLockFraction,
-        )
+        val rect = activeVideoRect()
+        val nx = ((px - rect.left) / rect.width.coerceAtLeast(1f)).coerceIn(0f, 1f)
+        val ny = ((py - rect.top) / rect.height.coerceAtLeast(1f)).coerceIn(0f, 1f)
+        return nx to ny
     }
 }

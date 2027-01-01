@@ -22,6 +22,11 @@
     <binary>reach</binary>
   </provides>
   <releases>
+    <release version="0.12.3" date="2027-01-01">
+      <description>
+        <p>Patch release v0.12.3 fixing Android cursor rightward offset via live DEVMODE monitor bounds, exact pixel-center SendInput mapping, and unified VideoRect/MediaCodec sizing; adding a 15 fps Low Bandwidth Mode (1-4 Mbps ABR cap) across Windows, Linux, and Android; locking vertically oriented phones to the top of the screen (dynamically fitting above the soft keyboard); and enabling full Android autocorrect, swipe typing, and suggestions via RemoteImeTextBridge.</p>
+      </description>
+    </release>
     <release version="0.12.2" date="2027-01-01">
       <description>
         <p>Patch release v0.12.2 fixing remote-to-Linux drag-and-drop into programs and 3D slicers (OrcaSlicer, PrusaSlicer, Bambu Studio, Cura): proactive in-focus Wayland drag hand-off with visible drag icon, background prefetch into Reach Inbox with single-flight deduplication for Flatpak/AppImage/XWayland compatibility, non-destructive Windows OLE drag-out probing with deterministic cancel on hand-off, and DnD file pulls independent of the clipboard sync toggle.</p>

@@ -34,6 +34,32 @@ pub struct InputInjector {
     last_rel_seq: Option<u32>,
 }
 
+/// Map normalized monitor coordinates (`0..=65535`) to Win32 `MOUSEEVENTF_VIRTUALDESK`
+/// absolute coordinates using exact pixel-center math so cursor position has zero drift.
+pub(crate) fn map_monitor_norm_to_virtual_desk(
+    msg_x: u16,
+    msg_y: u16,
+    mon_rect: RECT,
+    vx: i32,
+    vy: i32,
+    vw: i32,
+    vh: i32,
+) -> (i32, i32) {
+    let vw = vw.max(1) as f64;
+    let vh = vh.max(1) as f64;
+    let mw = (mon_rect.right - mon_rect.left).max(1) as f64;
+    let mh = (mon_rect.bottom - mon_rect.top).max(1) as f64;
+    let px = mon_rect.left as f64 + (msg_x as f64 / 65535.0) * (mw - 1.0).max(0.0);
+    let py = mon_rect.top as f64 + (msg_y as f64 / 65535.0) * (mh - 1.0).max(0.0);
+    let nx = (((px - vx as f64 + 0.5) * 65536.0) / vw)
+        .floor()
+        .clamp(0.0, 65535.0) as i32;
+    let ny = (((py - vy as f64 + 0.5) * 65536.0) / vh)
+        .floor()
+        .clamp(0.0, 65535.0) as i32;
+    (nx, ny)
+}
+
 impl InputInjector {
     pub fn inject_abs(&mut self, msg: MouseAbs, mon_rect: RECT) {
         if let Some(prev) = self.last_abs_seq {
@@ -48,14 +74,7 @@ impl InputInjector {
             let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
             let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
             let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
-
-            let mw = (mon_rect.right - mon_rect.left).max(1) as f64;
-            let mh = (mon_rect.bottom - mon_rect.top).max(1) as f64;
-            let px = mon_rect.left as f64 + (msg.x as f64 / 65535.0) * (mw - 1.0).max(1.0);
-            let py = mon_rect.top as f64 + (msg.y as f64 / 65535.0) * (mh - 1.0).max(1.0);
-
-            let nx = (((px - vx as f64) / vw as f64) * 65535.0).clamp(0.0, 65535.0) as i32;
-            let ny = (((py - vy as f64) / vh as f64) * 65535.0).clamp(0.0, 65535.0) as i32;
+            let (nx, ny) = map_monitor_norm_to_virtual_desk(msg.x, msg.y, mon_rect, vx, vy, vw, vh);
 
             let input = INPUT {
                 r#type: INPUT_MOUSE,
@@ -792,5 +811,43 @@ mod tests {
         inj.held_hid_keys.insert(0xE6); // Right Alt
         assert!(inj.is_ctrl_alt_del_chord(0x4C, true));
         inj.held_hid_keys.clear();
+    }
+
+    #[test]
+    fn map_monitor_norm_to_virtual_desk_roundtrips_without_pixel_drift() {
+        let decode_px = |n: i32, origin: i32, span: i32| -> i32 {
+            origin + ((n as i64 * span as i64) / 65536) as i32
+        };
+
+        // 1. Solo 1920x1080 monitor
+        let solo = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        for (mx, my) in [(0u16, 0u16), (32768, 32768), (65535, 65535), (16384, 49152)] {
+            let (nx, ny) = map_monitor_norm_to_virtual_desk(mx, my, solo, 0, 0, 1920, 1080);
+            let expected_x = ((mx as f64 / 65535.0) * 1919.0).floor() as i32;
+            let expected_y = ((my as f64 / 65535.0) * 1079.0).floor() as i32;
+            assert!((decode_px(nx, 0, 1920) - expected_x).abs() <= 1);
+            assert!((decode_px(ny, 0, 1080) - expected_y).abs() <= 1);
+        }
+        let (rx, ry) = map_monitor_norm_to_virtual_desk(65535, 65535, solo, 0, 0, 1920, 1080);
+        assert_eq!(decode_px(rx, 0, 1920), 1919);
+        assert_eq!(decode_px(ry, 0, 1080), 1079);
+
+        // 2. Extended virtual display to the right of a 3440x1440 ultrawide (total 5360x1440)
+        let ext = RECT { left: 3440, top: 0, right: 5360, bottom: 1080 };
+        let (lx, ly) = map_monitor_norm_to_virtual_desk(0, 0, ext, 0, 0, 5360, 1440);
+        assert_eq!(decode_px(lx, 0, 5360), 3440);
+        assert_eq!(decode_px(ly, 0, 1440), 0);
+        let (ex, ey) = map_monitor_norm_to_virtual_desk(65535, 65535, ext, 0, 0, 5360, 1440);
+        assert_eq!(decode_px(ex, 0, 5360), 5359);
+        assert_eq!(decode_px(ey, 0, 1440), 1079);
+
+        // 3. Negative-origin multi-monitor desktop
+        let neg = RECT { left: -1920, top: -200, right: 0, bottom: 880 };
+        let (nx0, ny0) = map_monitor_norm_to_virtual_desk(0, 0, neg, -1920, -200, 5360, 1640);
+        assert_eq!(decode_px(nx0, -1920, 5360), -1920);
+        assert_eq!(decode_px(ny0, -200, 1640), -200);
+        let (nx1, ny1) = map_monitor_norm_to_virtual_desk(65535, 65535, neg, -1920, -200, 5360, 1640);
+        assert_eq!(decode_px(nx1, -1920, 5360), -1);
+        assert_eq!(decode_px(ny1, -200, 1640), 879);
     }
 }

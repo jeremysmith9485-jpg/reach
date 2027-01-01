@@ -1507,7 +1507,7 @@ fn run_d3d11_window(
 
     let mon_hz = unsafe { query_hwnd_refresh_hz(hwnd) };
     let target_hz = if prefs.target_fps > 0 {
-        prefs.target_fps.clamp(30, 144)
+        prefs.target_fps.clamp(15, 144)
     } else {
         mon_hz
     };
@@ -2684,7 +2684,9 @@ extern "system" fn viewer_wnd_proc(
                                 hdr_p010_supported: true,
                                 hdr_enabled: st.hdr_enabled,
                             }));
-                            let lbl = if st.target_hz == 30 {
+                            let lbl = if st.target_hz <= 15 {
+                                "15 fps (Low BW)".to_string()
+                            } else if st.target_hz == 30 {
                                 "30 fps (Stability)".to_string()
                             } else {
                                 format!("{} fps", st.target_hz)
@@ -2911,7 +2913,9 @@ extern "system" fn viewer_wnd_proc(
                                 hdr_p010_supported: true,
                                 hdr_enabled: st.hdr_enabled,
                             }));
-                            let lbl = if st.target_hz == 30 {
+                            let lbl = if st.target_hz <= 15 {
+                                "15 fps (Low BW)".to_string()
+                            } else if st.target_hz == 30 {
                                 "30 fps (Stability)".to_string()
                             } else {
                                 format!("{} fps", st.target_hz)
@@ -3411,7 +3415,7 @@ async fn run_viewer_attempt(
         }
     };
     let init_hz = if prefs.target_fps > 0 {
-        prefs.target_fps.clamp(30, 144)
+        prefs.target_fps.clamp(15, 144)
     } else {
         60
     };

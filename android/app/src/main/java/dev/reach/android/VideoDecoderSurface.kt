@@ -6,6 +6,8 @@ import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.Process
 import android.view.Surface
 import android.view.TextureView
@@ -74,6 +76,7 @@ private class TextureDecoderController(
     private val transformController: ViewportTransformController,
 ) : TextureView.SurfaceTextureListener {
     private val lock = Any()
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var decoder: LowLatencyVideoDecoder? = null
     private var outputSurface: Surface? = null
 
@@ -84,7 +87,9 @@ private class TextureDecoderController(
             outputSurface?.release()
             val surface = Surface(surfaceTexture)
             outputSurface = surface
-            decoder = LowLatencyVideoDecoder(surface).also { it.start() }
+            decoder = LowLatencyVideoDecoder(surface) { w, h ->
+                mainHandler.post { transformController.updateStreamSize(w, h) }
+            }.also { it.start() }
         }
         setVideoSurfaceActive(true)
         requestKeyframe()
@@ -117,7 +122,10 @@ private class TextureDecoderController(
     }
 }
 
-private class LowLatencyVideoDecoder(private val surface: Surface) {
+private class LowLatencyVideoDecoder(
+    private val surface: Surface,
+    private val onVideoSizeChanged: (Int, Int) -> Unit,
+) {
     @Volatile
     private var running = false
     private var worker: Thread? = null
@@ -348,6 +356,7 @@ private class LowLatencyVideoDecoder(private val surface: Surface) {
         activeCodec = codec
         activeCodecName = name
         activeKey = cfg
+        onVideoSizeChanged(cfg.width, cfg.height)
         logInfo(
             "Android MediaCodec started: $name ($mime ${cfg.width}x${cfg.height}, hdr10=${cfg.isHdr10Bit}, vendorLowLat=$vendorKeysApplied)",
         )
@@ -475,6 +484,25 @@ private class LowLatencyVideoDecoder(private val surface: Surface) {
                 outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                     val fmt = runCatching { codec.outputFormat }.getOrNull()
                     logInfo("Android MediaCodec output format changed: $fmt")
+                    if (fmt != null) {
+                        val dispW = if (fmt.containsKey("crop-right") && fmt.containsKey("crop-left")) {
+                            fmt.getInteger("crop-right") - fmt.getInteger("crop-left") + 1
+                        } else if (fmt.containsKey(MediaFormat.KEY_WIDTH)) {
+                            fmt.getInteger(MediaFormat.KEY_WIDTH)
+                        } else {
+                            0
+                        }
+                        val dispH = if (fmt.containsKey("crop-bottom") && fmt.containsKey("crop-top")) {
+                            fmt.getInteger("crop-bottom") - fmt.getInteger("crop-top") + 1
+                        } else if (fmt.containsKey(MediaFormat.KEY_HEIGHT)) {
+                            fmt.getInteger(MediaFormat.KEY_HEIGHT)
+                        } else {
+                            0
+                        }
+                        if (dispW > 0 && dispH > 0) {
+                            onVideoSizeChanged(dispW, dispH)
+                        }
+                    }
                 }
                 else -> break
             }

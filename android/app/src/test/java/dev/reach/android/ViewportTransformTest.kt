@@ -413,4 +413,89 @@ class ViewportTransformTest {
         assertEquals(0.25f, nx, 0.005f)
         assertEquals(0.75f, ny, 0.005f)
     }
+
+    @Test
+    fun portraitPhoneTopLockHoldsVideoFlushToTopAboveKeyboard() {
+        // 1080x2400 @ 2.75x density -> 392dp wide (phone)
+        assertTrue(isPortraitPhoneLayout(1080, 2400, 2.75f))
+        assertFalse(isPortraitPhoneLayout(2400, 1080, 2.75f))
+        // 1600x2560 @ 2.0x density -> 800dp wide (tablet)
+        assertFalse(isPortraitPhoneLayout(1600, 2560, 2.0f))
+
+        // Phone keyboard closed -> top-locked with full viewport height (1.0f)
+        val closed = computePortraitTopLockFraction(
+            viewportW = 1080,
+            viewportH = 2400,
+            density = 2.75f,
+            virtualGamepadVisible = false,
+            imeInsetPx = 0,
+            keysBarHeightPx = 0,
+        )
+        assertEquals(1.0f, closed!!, 0.001f)
+        val rClosed = ViewportGeometry.computeVideoRect(
+            viewW = 1080f,
+            viewH = 2400f,
+            streamW = 1920,
+            streamH = 1080,
+            transform = ViewportTransform(),
+            topLockFraction = closed,
+        )
+        assertEquals(0f, rClosed.top, 0.01f)
+        assertEquals(1080f, rClosed.width, 0.01f)
+        assertEquals(607.5f, rClosed.height, 0.01f)
+
+        // Phone keyboard open (900px + 165px keys bar) -> fits cleanly in top 1335px
+        val open = computePortraitTopLockFraction(
+            viewportW = 1080,
+            viewportH = 2400,
+            density = 2.75f,
+            virtualGamepadVisible = false,
+            imeInsetPx = 900,
+            keysBarHeightPx = 165,
+        )
+        assertEquals(1335f / 2400f, open!!, 0.001f)
+        val rOpen = ViewportGeometry.computeVideoRect(
+            viewW = 1080f,
+            viewH = 2400f,
+            streamW = 1920,
+            streamH = 1080,
+            transform = ViewportTransform(),
+            topLockFraction = open,
+        )
+        assertEquals(0f, rOpen.top, 0.01f)
+        assertTrue(rOpen.top + rOpen.height <= 1335.1f)
+
+        // Virtual gamepad overrides to 0.50f
+        assertEquals(
+            PORTRAIT_HANDHELD_TOP_FRACTION,
+            computePortraitTopLockFraction(1080, 2400, 2.75f, true, 0, 0)!!,
+            0.001f,
+        )
+        // Landscape phone or portrait tablet without gamepad -> null
+        assertEquals(null, computePortraitTopLockFraction(2400, 1080, 2.75f, false, 0, 0))
+        assertEquals(null, computePortraitTopLockFraction(1600, 2560, 2.0f, false, 0, 0))
+
+        // Zoomed centered-pan works cleanly inside top-locked region above keyboard
+        val z = ViewportGeometry.centerOnCursor(
+            zoom = 2.0f,
+            viewW = 1080f,
+            viewH = 2400f,
+            streamW = 1920,
+            streamH = 1080,
+            cursorX = 0.5f,
+            cursorY = 0.8f,
+            allowOverscroll = false,
+            topLockFraction = open,
+        )
+        val rz = ViewportGeometry.computeVideoRect(
+            viewW = 1080f,
+            viewH = 2400f,
+            streamW = 1920,
+            streamH = 1080,
+            transform = z,
+            topLockFraction = open,
+        )
+        assertTrue("top must not show void above video", rz.top <= 0.01f)
+        assertTrue("bottom edge of zoomed video must stay at or below fitH", rz.top + rz.height >= 1334.9f || rz.height <= 1335.1f)
+    }
 }

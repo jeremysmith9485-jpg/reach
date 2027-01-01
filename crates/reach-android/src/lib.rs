@@ -1371,7 +1371,7 @@ pub fn start_session(
     let target = compute_android_display_target(width_px, height_px, density_dpi, refresh_hz);
     let init_scale_permille = settings.resolve_scale_permille(target.scale_permille as u16);
     let init_refresh_mhz = if settings.target_fps > 0 {
-        (settings.target_fps * 1000).clamp(30_000, 144_000)
+        (settings.target_fps * 1000).clamp(15_000, 144_000)
     } else {
         target.refresh_mhz
     };
@@ -1593,7 +1593,7 @@ async fn run_android_session(
             PerHostSettings::normalize_display_scale_pct(display_scale_atomic.load(Ordering::Relaxed) as u16);
         let eff_live_resize = live_resize_atomic.load(Ordering::Relaxed);
         let eff_refresh_mhz = if eff_fps > 0 {
-            (eff_fps * 1000).clamp(30_000, 144_000)
+            (eff_fps * 1000).clamp(15_000, 144_000)
         } else {
             current_display.refresh_mhz
         };
@@ -2998,7 +2998,7 @@ pub fn request_display_resize(
     }
     let active_target_fps = active.target_fps.load(Ordering::Relaxed);
     let req_refresh_mhz = if active_target_fps > 0 {
-        (active_target_fps * 1000).clamp(30_000, 144_000)
+        (active_target_fps * 1000).clamp(15_000, 144_000)
     } else {
         target.refresh_mhz
     };
@@ -3067,7 +3067,7 @@ pub fn set_session_display_scale(
     };
     let active_target_fps = active.target_fps.load(Ordering::Relaxed);
     let req_refresh_mhz = if active_target_fps > 0 {
-        (active_target_fps * 1000).clamp(30_000, 144_000)
+        (active_target_fps * 1000).clamp(15_000, 144_000)
     } else {
         target.refresh_mhz
     };
@@ -3126,7 +3126,7 @@ pub fn set_session_target_fps(target_fps: u32, display_refresh_hz: f32) -> bool 
         snap.target_fps = clamped;
     }
     let req_refresh_mhz = if clamped > 0 {
-        (clamped * 1000).clamp(30_000, 144_000)
+        (clamped * 1000).clamp(15_000, 144_000)
     } else {
         (display_refresh_hz.clamp(30.0, 144.0) * 1000.0).round() as u32
     };

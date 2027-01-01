@@ -1656,7 +1656,7 @@ async fn run_net_attempt(
         .and_then(|g| *g)
         .unwrap_or(initial_display);
     let initial_refresh_mhz = if prefs.target_fps > 0 {
-        (prefs.target_fps * 1000).clamp(30_000, 144_000)
+        (prefs.target_fps * 1000).clamp(15_000, 144_000)
     } else {
         current_display.refresh_mhz
     };
@@ -2637,7 +2637,7 @@ impl App {
 
     fn effective_refresh_mhz(&self) -> u32 {
         if self.target_fps_override > 0 {
-            (self.target_fps_override * 1000).clamp(30_000, 144_000)
+            (self.target_fps_override * 1000).clamp(15_000, 144_000)
         } else {
             self.detected_refresh_mhz.clamp(30_000, 144_000)
         }
@@ -5110,7 +5110,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                                 hdr_enabled: app.hdr_enabled,
                             });
                             app.quick_menu_open = false;
-                            let lbl = if eff <= 30_000 {
+                            let lbl = if eff <= 15_000 {
+                                "15 fps (Low BW)".to_string()
+                            } else if eff <= 30_000 {
                                 "30 fps (Stability)".to_string()
                             } else {
                                 format!("{} fps", eff / 1000)

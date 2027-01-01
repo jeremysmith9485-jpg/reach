@@ -133,8 +133,17 @@ pub fn list_monitors() -> Vec<MonitorHandleInfo> {
             .find(|(d, _)| d == &gdi_name)
             .map(|(_, a)| a.clone())
             .unwrap_or_default();
-        let rect = info.monitorInfo.rcMonitor;
-        let (w, h, hz, left, top) = current_mode(&gdi_name).unwrap_or((
+        let mode_opt = current_mode(&gdi_name);
+        let rect = match mode_opt {
+            Some((mw, mh, _, ml, mt)) if mw > 0 && mh > 0 => RECT {
+                left: ml,
+                top: mt,
+                right: ml + mw as i32,
+                bottom: mt + mh as i32,
+            },
+            _ => info.monitorInfo.rcMonitor,
+        };
+        let (w, h, hz, left, top) = mode_opt.unwrap_or((
             (rect.right - rect.left).max(0) as u32,
             (rect.bottom - rect.top).max(0) as u32,
             60,

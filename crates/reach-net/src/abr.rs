@@ -31,6 +31,21 @@ const CONGESTION_CEILING_TTL: Duration = Duration::from_secs(25);
 const LAN_CONGESTION_CEILING_TTL: Duration = Duration::from_secs(6);
 const STREAM_RESET_GRACE: Duration = Duration::from_millis(300);
 
+/// Compute ABR `(min_bps, max_bps)` bounds for the active client bitrate cap and target FPS.
+/// At <= 15 fps (Low Bandwidth mode), caps bitrate to <= 4 Mbps with a 1 Mbps floor.
+pub fn effective_bitrate_bounds(client_cap_bps: u64, target_hz: u32) -> (u64, u64) {
+    let cap = client_cap_bps.max(1_000_000);
+    if target_hz > 0 && target_hz <= 15 {
+        let max_bps = cap.min(4_000_000);
+        let min_bps = 1_000_000.min(max_bps);
+        (min_bps, max_bps)
+    } else {
+        let max_bps = cap.max(3_000_000);
+        let min_bps = 4_000_000.min(max_bps);
+        (min_bps, max_bps)
+    }
+}
+
 pub struct AbrController {
     cfg: AbrConfig,
     current_bps: u64,
@@ -118,6 +133,12 @@ impl AbrController {
     pub fn set_max_bps(&mut self, max_bps: u64) {
         self.cfg.max_bps = max_bps.max(self.cfg.min_bps);
         self.current_bps = self.current_bps.min(self.cfg.max_bps);
+    }
+
+    pub fn set_bounds(&mut self, min_bps: u64, max_bps: u64) {
+        self.cfg.min_bps = min_bps;
+        self.cfg.max_bps = max_bps.max(min_bps);
+        self.current_bps = self.current_bps.clamp(self.cfg.min_bps, self.cfg.max_bps);
     }
 
     pub fn fec_parity_permille(&self) -> u16 {
@@ -688,5 +709,24 @@ mod tests {
             (net_ms - 1.5).abs() < 0.2,
             "expected ~1.5ms one-way net latency, got {net_ms}"
         );
+    }
+
+    #[test]
+    fn low_bandwidth_15fps_caps_bitrate_bounds() {
+        assert_eq!(effective_bitrate_bounds(30_000_000, 15), (1_000_000, 4_000_000));
+        assert_eq!(effective_bitrate_bounds(2_500_000, 15), (1_000_000, 2_500_000));
+        assert_eq!(effective_bitrate_bounds(30_000_000, 30), (4_000_000, 30_000_000));
+        assert_eq!(effective_bitrate_bounds(30_000_000, 60), (4_000_000, 30_000_000));
+
+        let mut abr = AbrController::new(AbrConfig {
+            min_bps: 4_000_000,
+            max_bps: 30_000_000,
+            initial_bps: 25_000_000,
+        });
+        let (min_b, max_b) = effective_bitrate_bounds(30_000_000, 15);
+        abr.set_bounds(min_b, max_b);
+        assert_eq!(abr.current_bps(), 4_000_000);
+        abr.set_bounds(4_000_000, 30_000_000);
+        assert_eq!(abr.current_bps(), 4_000_000);
     }
 }

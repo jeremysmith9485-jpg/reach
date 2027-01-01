@@ -117,6 +117,7 @@ fun HostSettingsDialog(
                 ) {
                     listOf(
                         0 to "Auto",
+                        15 to "15 Hz (Low BW)",
                         30 to "30 Hz (Stability)",
                         60 to "60 Hz",
                         120 to "120 Hz",

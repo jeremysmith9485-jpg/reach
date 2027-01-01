@@ -452,7 +452,7 @@ pub struct TransferProgressOverlayData {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuickMenuAction {
     Close,
-    SetTargetFps(u32),   // 0 = Auto, 30, 60, 120
+    SetTargetFps(u32),   // 0 = Auto, 15, 30, 60, 120
     SetVideoCodec(u8),   // 0 = Auto, 1 = AV1, 2 = HEVC, 3 = H.264
     SetLowLatency(bool), // true = Low-Latency, false = Smooth VSync
     ToggleCrispText,
@@ -1294,10 +1294,11 @@ pub fn render_clickable_quick_menu(d: &QuickMenuOverlayData) -> (OverlaySurface,
     // Row 1: Frame Rate
     let r1 = 60u32;
     draw_text(&mut rgba, width, height, label_x, r1 + 11, "FRAME RATE", label_fg);
-    let fps_items = [(0u32, "Auto"), (30, "30 fps"), (60, "60 fps"), (120, "120 fps")];
+    let w5 = (ctrl_w - gap * 4) / 5;
+    let fps_items = [(0u32, "Auto"), (15, "15 fps"), (30, "30 fps"), (60, "60 fps"), (120, "120 fps")];
     for (i, (fps, lbl)) in fps_items.iter().enumerate() {
-        let bx = ctrl_x + i as u32 * (w4 + gap);
-        let bw = if i == 3 { width - pad - bx } else { w4 };
+        let bx = ctrl_x + i as u32 * (w5 + gap);
+        let bw = if i == 4 { width - pad - bx } else { w5 };
         draw_button(
             &mut rgba,
             width,

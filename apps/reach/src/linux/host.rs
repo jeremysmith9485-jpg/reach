@@ -926,9 +926,9 @@ async fn handle_session(
         settings.live_resize_virtual && initial_display.width >= 640 && initial_display.height >= 480,
     ));
     let initial_fps = if settings.target_fps > 0 {
-        settings.target_fps.clamp(30, 144)
+        settings.target_fps.clamp(15, 144)
     } else {
-        (initial_display.refresh_mhz / 1000).clamp(30, 144)
+        (initial_display.refresh_mhz / 1000).clamp(15, 144)
     };
     let target_fps = Arc::new(AtomicU32::new(initial_fps));
     let client_hdr_supported = Arc::new(AtomicBool::new(false));
@@ -1064,7 +1064,7 @@ async fn handle_session(
                         } => {
                             if host_target_fps == 0 {
                                 target_fps.store(
-                                    (target_refresh_mhz / 1000).clamp(30, 144),
+                                    (target_refresh_mhz / 1000).clamp(15, 144),
                                     Ordering::Relaxed,
                                 );
                             }
@@ -1574,16 +1574,18 @@ fn capture_encode_loop(
 
     let mut cur_w = (first_frame.width & !1).max(64);
     let mut cur_h = (first_frame.height & !1).max(64);
-    let mut last_cap_bps = client_max_bps.load(Ordering::Relaxed).max(3_000_000);
+    let mut cur_fps = target_fps.load(Ordering::Relaxed).clamp(15, 144);
+    let mut last_cap_bps = client_max_bps.load(Ordering::Relaxed).max(1_000_000);
+    let (init_min_bps, init_max_bps) =
+        reach_net::abr::effective_bitrate_bounds(last_cap_bps, cur_fps);
     let mut abr = AbrController::new(AbrConfig {
-        min_bps: 4_000_000.min(last_cap_bps),
-        max_bps: last_cap_bps,
-        initial_bps: last_cap_bps,
+        min_bps: init_min_bps,
+        max_bps: init_max_bps,
+        initial_bps: init_max_bps,
     });
     let mut net_sim = settings.net_sim.config().map(NetImpairment::new);
     let mut last_abr_tick = Instant::now();
 
-    let mut cur_fps = target_fps.load(Ordering::Relaxed).clamp(30, 144);
     let mut hdr_init_failed = false;
     let build_linux_enc = |codec: Codec, w: u32, h: u32, fps: u32, bps: u64, want_hdr: bool|
         -> Result<(Box<dyn super::encode::LinuxEncoder>, bool)>
@@ -1804,10 +1806,11 @@ fn capture_encode_loop(
                 let _ = msg_tx.send(msg);
             }
         }
-        let cur_cap_bps = client_max_bps.load(Ordering::Relaxed).max(3_000_000);
+        let cur_cap_bps = client_max_bps.load(Ordering::Relaxed).max(1_000_000);
         if cur_cap_bps != last_cap_bps {
             last_cap_bps = cur_cap_bps;
-            abr.set_max_bps(cur_cap_bps);
+            let (min_b, max_b) = reach_net::abr::effective_bitrate_bounds(cur_cap_bps, cur_fps);
+            abr.set_bounds(min_b, max_b);
             enc.set_bitrate(abr.current_bps());
         }
 
@@ -1925,7 +1928,7 @@ fn capture_encode_loop(
 
         let fw = (frame.width & !1).max(64);
         let fh = (frame.height & !1).max(64);
-        let next_fps = target_fps.load(Ordering::Relaxed).clamp(30, 144);
+        let next_fps = target_fps.load(Ordering::Relaxed).clamp(15, 144);
         let next_hdr = settings.hdr_p010
             && client_hdr_supported.load(Ordering::Relaxed)
             && client_hdr_enabled.load(Ordering::Relaxed)
@@ -1936,6 +1939,8 @@ fn capture_encode_loop(
             cur_w = fw;
             cur_h = fh;
             cur_fps = next_fps;
+            let (min_b, max_b) = reach_net::abr::effective_bitrate_bounds(last_cap_bps, cur_fps);
+            abr.set_bounds(min_b, max_b);
             if need_rebuild {
                 if let Ok((new_enc, hdr_ok)) = build_linux_enc(
                     requested_codec,
@@ -2108,8 +2113,8 @@ fn capture_encode_loop(
             last_report = Instant::now();
         }
 
-        // Pace capture/encode loop to the negotiated target FPS (30..=144 Hz).
-        let frame_budget = Duration::from_micros(1_000_000 / cur_fps.clamp(30, 144) as u64);
+        // Pace capture/encode loop to the negotiated target FPS (15..=144 Hz).
+        let frame_budget = Duration::from_micros(1_000_000 / cur_fps.clamp(15, 144) as u64);
         let elapsed = loop_start.elapsed();
         if elapsed < frame_budget {
             std::thread::sleep(frame_budget - elapsed);

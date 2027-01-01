@@ -1383,16 +1383,19 @@ impl ReachApp {
                                 .text("Max Bitrate (Mbps)"),
                         );
                         ui.horizontal(|ui| {
-                            let fps_label = if s.target_fps == 0 {
-                                "Auto (Match Client)".to_string()
-                            } else {
-                                format!("{} Hz", s.target_fps)
+                            let fps_label = match s.target_fps {
+                                0 => "Auto (Match Client)".to_string(),
+                                15 => "15 Hz (Low BW)".to_string(),
+                                30 => "30 Hz (Stability)".to_string(),
+                                hz => format!("{hz} Hz"),
                             };
                             egui::ComboBox::from_label("Target Refresh")
                                 .selected_text(fps_label)
                                 .show_ui(ui, |ui| {
                                     for (hz, lbl) in [
                                         (0u32, "Auto (Match Client)"),
+                                        (15, "15 Hz (Low BW)"),
+                                        (30, "30 Hz (Stability)"),
                                         (60, "60 Hz"),
                                         (120, "120 Hz"),
                                         (144, "144 Hz"),
@@ -2169,6 +2172,7 @@ impl ReachApp {
                     );
                     let host_fps_lbl = match s.target_fps {
                         0 => "Auto (Match Client)".to_string(),
+                        15 => "15 Hz (Low BW)".to_string(),
                         30 => "30 Hz (Stability)".to_string(),
                         hz => format!("{hz} Hz"),
                     };
@@ -2177,6 +2181,7 @@ impl ReachApp {
                         .show_ui(ui, |ui| {
                             for (hz, lbl) in [
                                 (0u32, "Auto (Match Client)"),
+                                (15, "15 Hz (Low BW)"),
                                 (30, "30 Hz (Stability)"),
                                 (60, "60 Hz"),
                                 (120, "120 Hz"),
@@ -3232,6 +3237,7 @@ impl ReachApp {
                                     );
                                     let client_fps_lbl = match edited.target_fps {
                                         0 => "Auto (Match Display)".to_string(),
+                                        15 => "15 Hz (Low BW)".to_string(),
                                         30 => "30 Hz (Stability)".to_string(),
                                         hz => format!("{hz} Hz"),
                                     };
@@ -3243,6 +3249,7 @@ impl ReachApp {
                                     .show_ui(ui, |ui| {
                                         for (hz, lbl) in [
                                             (0u32, "Auto (Match Display)"),
+                                            (15, "15 Hz (Low BW)"),
                                             (30, "30 Hz (Stability)"),
                                             (60, "60 Hz"),
                                             (120, "120 Hz"),

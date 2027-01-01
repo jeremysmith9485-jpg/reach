@@ -25,6 +25,43 @@ fun isPortraitHandheldMode(
 ): Boolean = virtualGamepadVisible && viewportW > 0 && viewportH > viewportW
 
 /**
+ * Returns true on compact portrait phones (width < 600dp in vertical orientation), excluding
+ * tablets where centered/full-screen behavior is preferred.
+ */
+fun isPortraitPhoneLayout(
+    viewportW: Int,
+    viewportH: Int,
+    density: Float,
+): Boolean =
+    viewportW > 0 && viewportH > viewportW && (viewportW / density.coerceAtLeast(1f)) < 600f
+
+/**
+ * Resolves the top-locked viewport height fraction in vertical orientation:
+ * - Portrait virtual gamepad handheld mode -> [PORTRAIT_HANDHELD_TOP_FRACTION] (`0.50f`).
+ * - Vertical phone with soft keyboard open -> fits cleanly above keyboard + Quick-Keys bar.
+ * - Vertical phone with keyboard closed -> `1.0f` (keeps video flush to top edge of screen).
+ * - Landscape or portrait tablet without gamepad -> `null` (standard centered viewport).
+ */
+fun computePortraitTopLockFraction(
+    viewportW: Int,
+    viewportH: Int,
+    density: Float,
+    virtualGamepadVisible: Boolean,
+    imeInsetPx: Int,
+    keysBarHeightPx: Int,
+): Float? {
+    if (viewportW <= 0 || viewportH <= viewportW) return null
+    if (virtualGamepadVisible) return PORTRAIT_HANDHELD_TOP_FRACTION
+    if (!isPortraitPhoneLayout(viewportW, viewportH, density)) return null
+    if (imeInsetPx > 0) {
+        val reserved = (imeInsetPx + keysBarHeightPx).coerceAtLeast(0)
+        val availH = (viewportH - reserved).coerceAtLeast((viewportH * 0.25f).toInt())
+        return (availH.toFloat() / viewportH.toFloat()).coerceIn(0.25f, 0.85f)
+    }
+    return 1.0f
+}
+
+/**
  * Current viewport zoom & pan transform applied to the remote desktop video surface.
  *
  * `panX` and `panY` are in view-pixel offsets relative to the centered aspect-fitted video rect
@@ -496,16 +533,16 @@ class ViewportTransformController {
                 field = next
                 if (next != null) {
                     allowOverscroll = false
-                    transform = ViewportTransform()
-                } else if (viewW > 0 && viewH > 0) {
+                }
+                if (viewW > 0 && viewH > 0) {
                     transform = ViewportGeometry.clamp(
                         current = transform,
                         viewW = viewW.toFloat(),
                         viewH = viewH.toFloat(),
                         streamW = streamW,
                         streamH = streamH,
-                        allowOverscroll = allowOverscroll,
-                        topLockFraction = null,
+                        allowOverscroll = allowOverscroll && next == null,
+                        topLockFraction = next,
                     )
                 }
                 applyMatrixToTextureView()
@@ -616,10 +653,6 @@ class ViewportTransformController {
     }
 
     fun centerOnCursor(cursorX: Float, cursorY: Float) {
-        if (topLockFraction != null) {
-            applyTransform(ViewportTransform(transform.zoom, 0f, transform.panY))
-            return
-        }
         val vw = viewW.toFloat().coerceAtLeast(1f)
         val vh = viewH.toFloat().coerceAtLeast(1f)
         applyTransform(
@@ -638,10 +671,6 @@ class ViewportTransformController {
     }
 
     fun zoomCenteredOnCursor(scaleFactor: Float, cursorX: Float, cursorY: Float) {
-        if (topLockFraction != null) {
-            zoomBy(scaleFactor)
-            return
-        }
         val safeScale = scaleFactor.coerceIn(0.5f, 2.0f)
         val nextZoom = (transform.zoom * safeScale).coerceIn(ViewportTransform.MIN_ZOOM, ViewportTransform.MAX_ZOOM)
         val vw = viewW.toFloat().coerceAtLeast(1f)
