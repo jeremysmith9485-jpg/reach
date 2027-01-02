@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reach_proto::datagram::{VideoFlags, VideoShardHeader};
 
@@ -168,10 +168,78 @@ pub struct ReassemblyStats {
     pub malformed: u64,
 }
 
+/// Effective FEC parity permille for a frame: boosts IDR keyframes to 25-35% parity so a burst
+/// of shards survives Wi-Fi/NAT tail-drop without triggering a keyframe-loss death spiral.
+pub fn effective_frame_parity_permille(base_permille: u16, is_keyframe: bool) -> u32 {
+    if is_keyframe {
+        base_permille.clamp(250, 350) as u32
+    } else {
+        base_permille as u32
+    }
+}
+
+/// Lightweight inter-burst datagram pacer that spreads large frames (especially keyframes) over
+/// a few milliseconds instead of blasting 150-350 UDP datagrams back-to-back in <0.3ms.
+#[derive(Debug, Clone, Copy)]
+pub struct DatagramPacer {
+    burst_packets: usize,
+    inter_burst_delay: Duration,
+    sent_in_burst: usize,
+}
+
+impl DatagramPacer {
+    const BURST_PACKETS: usize = 8;
+
+    pub fn for_frame(total_shards: usize, target_bps: u64, fps: u32, is_keyframe: bool) -> Self {
+        if total_shards <= Self::BURST_PACKETS + 4 {
+            return Self {
+                burst_packets: Self::BURST_PACKETS,
+                inter_burst_delay: Duration::ZERO,
+                sent_in_burst: 0,
+            };
+        }
+        let bursts = total_shards.div_ceil(Self::BURST_PACKETS).saturating_sub(1).max(1);
+        let frame_period_us = 1_000_000u64 / fps.clamp(15, 144) as u64;
+        let max_spread_us = if is_keyframe {
+            12_000u64.min(frame_period_us * 3 / 4)
+        } else {
+            8_000u64.min(frame_period_us / 2)
+        };
+        let total_bytes = (total_shards as u64) * 1200;
+        let paced_bps = target_bps.max(2_000_000).saturating_mul(5) / 2;
+        let rate_spread_us = total_bytes.saturating_mul(8_000_000) / paced_bps;
+        let spread_us = rate_spread_us.clamp(1_000, max_spread_us.max(1_000));
+        let delay_us = (spread_us / bursts as u64).clamp(150, 1_500);
+        Self {
+            burst_packets: Self::BURST_PACKETS,
+            inter_burst_delay: Duration::from_micros(delay_us),
+            sent_in_burst: 0,
+        }
+    }
+
+    pub fn inter_burst_delay(&self) -> Duration {
+        self.inter_burst_delay
+    }
+
+    pub fn next_delay(&mut self) -> Option<Duration> {
+        self.sent_in_burst += 1;
+        if self.inter_burst_delay.is_zero() {
+            return None;
+        }
+        if self.sent_in_burst >= self.burst_packets {
+            self.sent_in_burst = 0;
+            Some(self.inter_burst_delay)
+        } else {
+            None
+        }
+    }
+}
+
 struct Partial {
     header: VideoShardHeader,
     shards: Vec<Option<Vec<u8>>>,
     received: usize,
+    first_seen: Instant,
 }
 
 /// Collects video shards and yields complete frames in order of completion.
@@ -305,6 +373,23 @@ impl Reassembler {
         self.stats
     }
 
+    /// Expire incomplete partial frames that have sat longer than `max_age` without completing.
+    /// Critical on static screens where no newer frame arrives to evict a lost keyframe/tail frame.
+    pub fn expire_stale(&mut self, now: Instant, max_age: Duration) -> u64 {
+        let expired: Vec<u32> = self
+            .partial
+            .iter()
+            .filter(|(_, p)| now.saturating_duration_since(p.first_seen) >= max_age)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in &expired {
+            self.partial.remove(id);
+        }
+        let count = expired.len() as u64;
+        self.stats.frames_lost += count;
+        count
+    }
+
     /// Feed one video datagram. Returns a frame if this shard completed one.
     pub fn push(&mut self, datagram: &[u8]) -> Option<CompleteFrame> {
         let (h, payload) = match VideoShardHeader::decode(datagram) {
@@ -343,6 +428,7 @@ impl Reassembler {
             header: h,
             shards: vec![None; total],
             received: 0,
+            first_seen: Instant::now(),
         });
         // Header fields that define the layout must agree across shards.
         let e = &entry.header;
@@ -675,5 +761,51 @@ mod tests {
 
         q.close();
         assert!(q.pop_timeout(Duration::from_millis(1)).is_err());
+    }
+
+    #[test]
+    fn expire_stale_clears_abandoned_static_screen_partials() {
+        let mut p = Packetizer::new(PacketizerConfig::default()).unwrap();
+        let mut r = Reassembler::new();
+        let f = frame(10_000, 5);
+        let pk = packets(&mut p, &f, 7);
+        assert!(r.push(&pk[0]).is_none());
+        assert_eq!(r.partial.len(), 1);
+        assert_eq!(r.expire_stale(Instant::now(), Duration::from_millis(500)), 0);
+        let expired = r.expire_stale(
+            Instant::now() + Duration::from_millis(200),
+            Duration::from_millis(160),
+        );
+        assert_eq!(expired, 1);
+        assert!(r.partial.is_empty());
+        assert_eq!(r.stats().frames_lost, 1);
+    }
+
+    #[test]
+    fn keyframe_fec_boost_and_datagram_pacer_behave_cleanly() {
+        assert_eq!(effective_frame_parity_permille(100, false), 100);
+        assert_eq!(effective_frame_parity_permille(100, true), 250);
+        assert_eq!(effective_frame_parity_permille(275, true), 275);
+        assert_eq!(effective_frame_parity_permille(400, true), 350);
+
+        let mut small = DatagramPacer::for_frame(10, 10_000_000, 60, false);
+        assert_eq!(small.inter_burst_delay(), Duration::ZERO);
+        for _ in 0..10 {
+            assert!(small.next_delay().is_none());
+        }
+
+        let mut kf = DatagramPacer::for_frame(200, 20_000_000, 60, true);
+        let d = kf.inter_burst_delay();
+        assert!(d >= Duration::from_micros(150) && d <= Duration::from_micros(1_500));
+        let mut total_wait = Duration::ZERO;
+        for _ in 0..200 {
+            if let Some(w) = kf.next_delay() {
+                total_wait += w;
+            }
+        }
+        assert!(
+            total_wait <= Duration::from_millis(40),
+            "unexpectedly large total keyframe pacing wait: {total_wait:?}"
+        );
     }
 }

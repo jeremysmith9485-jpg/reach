@@ -3767,6 +3767,7 @@ async fn run_viewer_attempt(
     let mut last_lost = 0u64;
     let mut need_kf = false;
     let mut last_lost_kf = Instant::now() - Duration::from_secs(1);
+    let mut last_host_activity = Instant::now();
     let mut last_stream_cfg: Option<(Codec, u32, u32, bool)> = None;
     let mut outcome_kind = DisconnectKind::UnexpectedDrop;
     let mut outcome_reason = "Connection lost".to_string();
@@ -3792,14 +3793,33 @@ async fn run_viewer_attempt(
                     outcome_reason.clear();
                     break;
                 }
-                if need_kf && session_established && last_lost_kf.elapsed() >= Duration::from_millis(450) {
+                let expired = reasm.expire_stale(Instant::now(), Duration::from_millis(160));
+                if expired > 0 {
+                    let stats = reasm.stats();
+                    fec_lost_atomic.store(stats.frames_lost, Ordering::Relaxed);
+                    last_lost = stats.frames_lost;
+                    need_kf = true;
+                    if session_established && last_lost_kf.elapsed() >= Duration::from_millis(350) {
+                        last_lost_kf = Instant::now();
+                        let _ = ctrl_tx.send(ClientMsg::RequestKeyframe);
+                    }
+                } else if need_kf && session_established && last_lost_kf.elapsed() >= Duration::from_millis(450) {
                     last_lost_kf = Instant::now();
                     let _ = ctrl_tx.send(ClientMsg::RequestKeyframe);
+                }
+                if session_established
+                    && !is_local_loopback
+                    && last_host_activity.elapsed() >= Duration::from_secs(9)
+                {
+                    tracing::warn!("Windows viewer host unresponsive for 9s; reconnecting");
+                    outcome_reason = "Host stopped responding".into();
+                    break;
                 }
             }
             r = recv_stream.read(&mut ctrl_buf) => {
                 match r {
                     Ok(Some(n)) => {
+                        last_host_activity = Instant::now();
                         dec_ctrl.push(&ctrl_buf[..n]);
                         while let Ok(Some(msg)) = dec_ctrl.next::<HostMsg>() {
                             match msg {
@@ -4147,7 +4167,9 @@ async fn run_viewer_attempt(
             }
             d = conn.read_datagram() => {
                 match d {
-                    Ok(bytes) => match datagram::kind_of(&bytes) {
+                    Ok(bytes) => {
+                        last_host_activity = Instant::now();
+                        match datagram::kind_of(&bytes) {
                         Ok(DatagramKind::Video) => {
                             let maybe_frame = reasm.push(&bytes);
                             let stats = reasm.stats();
@@ -4201,7 +4223,8 @@ async fn run_viewer_attempt(
                             }
                         }
                         _ => {}
-                    },
+                        }
+                    }
                     Err(e) => {
                         outcome_reason = format!("Connection dropped: {e}");
                         break;

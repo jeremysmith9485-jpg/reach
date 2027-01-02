@@ -698,6 +698,7 @@ async fn run_takeover_end_to_end() -> Result<String> {
                         let (done_tx, done_rx) = oneshot::channel::<()>();
                         *sg = Some(crate::win::host::ActiveSessionSlot {
                             peer_id: peer_id.clone(),
+                            conn: conn.clone(),
                             stop: sess_stop.clone(),
                             taken_over: Arc::new(AtomicBool::new(false)),
                             msg_tx: msg_tx.clone(),

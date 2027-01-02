@@ -40,10 +40,17 @@ pub fn effective_bitrate_bounds(client_cap_bps: u64, target_hz: u32) -> (u64, u6
         let min_bps = 1_000_000.min(max_bps);
         (min_bps, max_bps)
     } else {
-        let max_bps = cap.max(3_000_000);
-        let min_bps = 4_000_000.min(max_bps);
+        let max_bps = cap.max(2_000_000);
+        let min_bps = 2_000_000.min(max_bps);
         (min_bps, max_bps)
     }
+}
+
+/// Safe conservative starting bitrate so the very first IDR keyframe does not immediately
+/// saturate Wi-Fi, WAN, or relay links before ABR has observed RTT and loss.
+pub fn initial_bitrate_for_bounds(min_bps: u64, max_bps: u64, is_direct_lan: bool) -> u64 {
+    let cap = if is_direct_lan { 20_000_000 } else { 10_000_000 };
+    max_bps.min(cap).max(min_bps)
 }
 
 pub struct AbrController {
@@ -267,7 +274,7 @@ impl AbrController {
                             .map_or(prev, |c| c.min(prev).max(eff_min)),
                     );
                     self.last_congestion_at = now;
-                    self.fec_parity_permille = (self.fec_parity_permille + 25).min(200);
+                    self.fec_parity_permille = (self.fec_parity_permille + 25).min(250);
                 }
                 self.last_decrease = now;
                 self.last_increase = now;
@@ -715,18 +722,22 @@ mod tests {
     fn low_bandwidth_15fps_caps_bitrate_bounds() {
         assert_eq!(effective_bitrate_bounds(30_000_000, 15), (1_000_000, 4_000_000));
         assert_eq!(effective_bitrate_bounds(2_500_000, 15), (1_000_000, 2_500_000));
-        assert_eq!(effective_bitrate_bounds(30_000_000, 30), (4_000_000, 30_000_000));
-        assert_eq!(effective_bitrate_bounds(30_000_000, 60), (4_000_000, 30_000_000));
+        assert_eq!(effective_bitrate_bounds(30_000_000, 30), (2_000_000, 30_000_000));
+        assert_eq!(effective_bitrate_bounds(30_000_000, 60), (2_000_000, 30_000_000));
+
+        assert_eq!(initial_bitrate_for_bounds(2_000_000, 30_000_000, true), 20_000_000);
+        assert_eq!(initial_bitrate_for_bounds(2_000_000, 30_000_000, false), 10_000_000);
+        assert_eq!(initial_bitrate_for_bounds(1_000_000, 4_000_000, false), 4_000_000);
 
         let mut abr = AbrController::new(AbrConfig {
-            min_bps: 4_000_000,
+            min_bps: 2_000_000,
             max_bps: 30_000_000,
             initial_bps: 25_000_000,
         });
         let (min_b, max_b) = effective_bitrate_bounds(30_000_000, 15);
         abr.set_bounds(min_b, max_b);
         assert_eq!(abr.current_bps(), 4_000_000);
-        abr.set_bounds(4_000_000, 30_000_000);
+        abr.set_bounds(2_000_000, 30_000_000);
         assert_eq!(abr.current_bps(), 4_000_000);
     }
 }

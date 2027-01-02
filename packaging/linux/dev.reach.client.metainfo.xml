@@ -22,6 +22,11 @@
     <binary>reach</binary>
   </provides>
   <releases>
+    <release version="0.12.6" date="2027-01-01">
+      <description>
+        <p>Patch release v0.12.6 focused on rock-solid stream stability, permanent freeze elimination, and lower frame-time jitter across Windows, Linux, and Android: adds path-aware startup bitrates, boosted keyframe FEC parity (25-35%), and inter-burst datagram micro-pacing to eliminate keyframe-loss death spirals; fixes infinite AMF_INPUT_FULL spins and session takeover SoloGuard races; upgrades Windows WGC to event-driven FrameArrived capture with 1ms timer resolution, newest-frame draining, universal stall/close watchdogs, and encoder auto-recovery; expires stale incomplete frames on static screens with periodic keyframe retries and 9s liveness watchdogs; lowers QUIC keepalive/idle timeouts (2s/10s); closes Android connections immediately on disconnect; and makes Android MediaCodec self-recovering with tighter output draining and a 1.5s output stall watchdog.</p>
+      </description>
+    </release>
     <release version="0.12.5" date="2027-01-01">
       <description>
         <p>Patch release v0.12.5 making Android two-finger tap for right-click much more forgiving across both Trackpad and Direct Touch modes: extracts TwoFingerGestureTracker with raised pinch/scroll engagement thresholds and a 420ms tap window, falls back to right-click when lift-peel jitter never emitted scroll/pan or meaningful zoom, restores tiny pre-landing cursor drift on staggered trackpad touchdown, adds two-finger tap right-click (with hold-and-tap target selection) to Direct Touch mode, and adds subtle context-click haptic feedback.</p>

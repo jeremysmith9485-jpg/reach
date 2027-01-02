@@ -1850,6 +1850,7 @@ async fn run_net_attempt(
             let mut fps = 0u64;
             let mut last_rep = Instant::now();
             let mut last_kf_req = Instant::now() - Duration::from_secs(1);
+            let mut consecutive_dec_errors: u32 = 0;
             while !dec_stop.load(Ordering::Relaxed) && !dec_user_stop.load(Ordering::Relaxed) {
                 while let Ok((new_c, w, h)) = codec_rx.try_recv() {
                     last_dims = (w, h);
@@ -1926,6 +1927,7 @@ async fn run_net_attempt(
                         let t0 = Instant::now();
                         match dec.decode_raw(&qf.data, qf.capture_ts_us) {
                             Ok(Some(raw)) => {
+                                consecutive_dec_errors = 0;
                                 last_dims = (raw.width(), raw.height());
                                 let _ = hist.record(t0.elapsed().as_micros().max(1) as u64);
                                 fps += 1;
@@ -1934,7 +1936,29 @@ async fn run_net_attempt(
                             }
                             Ok(None) => {}
                             Err(e) => {
-                                tracing::warn!("decode error: {e:#}");
+                                consecutive_dec_errors += 1;
+                                tracing::warn!("decode error ({consecutive_dec_errors}): {e:#}");
+                                if consecutive_dec_errors >= 3 {
+                                    consecutive_dec_errors = 0;
+                                    if let Some(c) = active_codec {
+                                        drop(decoder.take());
+                                        if let Some(prev_gen) = active_ext_gen.take() {
+                                            let _ = to_wl_dec.send(NetToWayland::ExternalRingDetached(prev_gen));
+                                            wake_up(&mut wake_dec);
+                                        }
+                                        let rw = last_dims.0.max(64);
+                                        let rh = last_dims.1.max(64);
+                                        match reach_media::create_decoder_with_size(c, rw, rh) {
+                                            Ok(d) => {
+                                                tracing::info!("decoder recreated after errors: {} ({c:?} {rw}x{rh})", d.name());
+                                                decoder = Some(d);
+                                            }
+                                            Err(re) => {
+                                                tracing::error!("decoder recreate failed: {re:#}");
+                                            }
+                                        }
+                                    }
+                                }
                                 if last_kf_req.elapsed() >= Duration::from_millis(500) {
                                     let _ = ctrl_kf.send(ClientMsg::RequestKeyframe);
                                     last_kf_req = Instant::now();
@@ -2020,6 +2044,7 @@ async fn run_net_attempt(
     let mut last_lost = 0u64;
     let mut need_kf = false;
     let mut last_lost_kf = Instant::now() - Duration::from_secs(1);
+    let mut last_host_activity = Instant::now();
     let mut audio_stats_tick = tokio::time::interval(Duration::from_millis(500));
     let mut stop_poll = tokio::time::interval(Duration::from_millis(100));
     let mut outcome_kind = DisconnectKind::UnexpectedDrop;
@@ -2039,9 +2064,24 @@ async fn run_net_attempt(
                     outcome_reason.clear();
                     break;
                 }
-                if need_kf && session_established && last_lost_kf.elapsed() >= Duration::from_millis(450) {
+                let expired = reasm.expire_stale(Instant::now(), Duration::from_millis(160));
+                if expired > 0 {
+                    let stats = reasm.stats();
+                    fec_lost.store(stats.frames_lost, Ordering::Relaxed);
+                    last_lost = stats.frames_lost;
+                    need_kf = true;
+                    if session_established && last_lost_kf.elapsed() >= Duration::from_millis(350) {
+                        last_lost_kf = Instant::now();
+                        let _ = ctrl_tx.send(ClientMsg::RequestKeyframe);
+                    }
+                } else if need_kf && session_established && last_lost_kf.elapsed() >= Duration::from_millis(450) {
                     last_lost_kf = Instant::now();
                     let _ = ctrl_tx.send(ClientMsg::RequestKeyframe);
+                }
+                if session_established && last_host_activity.elapsed() >= Duration::from_secs(9) {
+                    tracing::warn!("Linux viewer host unresponsive for 9s; reconnecting");
+                    outcome_reason = "Host stopped responding".into();
+                    break;
                 }
             }
             _ = audio_stats_tick.tick() => {
@@ -2070,6 +2110,7 @@ async fn run_net_attempt(
             r = recv_stream.read(&mut ctrl_buf) => {
                 match r {
                     Ok(Some(n)) => {
+                        last_host_activity = Instant::now();
                         dec_ctrl.push(&ctrl_buf[..n]);
                         while let Ok(Some(msg)) = dec_ctrl.next::<HostMsg>() {
                             match &msg {
@@ -2287,6 +2328,7 @@ async fn run_net_attempt(
             d = conn.read_datagram() => {
                 match d {
                     Ok(bytes) => {
+                        last_host_activity = Instant::now();
                         match datagram::kind_of(&bytes) {
                             Ok(DatagramKind::Video) => {
                                 let maybe_frame = reasm.push(&bytes);

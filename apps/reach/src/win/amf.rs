@@ -2,6 +2,7 @@
 
 use std::ffi::c_void;
 use std::ptr::{null_mut, NonNull};
+use std::time::Duration;
 
 use anyhow::{bail, Context as _, Result};
 use reach_amf_sys::*;
@@ -641,31 +642,43 @@ impl AmfEncoder {
                 let r = c.submit(&surface);
                 anyhow::ensure!(r == AMF_RESULT::AMF_OK, "converter submit: {}", r.0);
                 let mut d = None;
-                for _ in 0..100 {
+                for i in 0..200 {
                     d = c.query()?;
                     if d.is_some() {
                         break;
                     }
-                    std::thread::yield_now();
+                    if i < 10 {
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(Duration::from_micros(500));
+                    }
                 }
                 d.context("converter produced no output")?.into_surface()?
             }
             None => surface,
         };
 
-        loop {
+        let mut submitted = false;
+        for _ in 0..40 {
             let r = self.enc.submit(&enc_in);
             if r == AMF_RESULT::AMF_OK {
+                submitted = true;
                 break;
             }
             anyhow::ensure!(r == AMF_RESULT::AMF_INPUT_FULL, "encoder submit: {}", r.0);
-            let _ = self.enc.query()?;
+            if self.enc.query()?.is_none() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
+        anyhow::ensure!(submitted, "AMF encoder input queue wedged (AMF_INPUT_FULL)");
         let mut got = None;
-        for _ in 0..20 {
+        for i in 0..60 {
             got = self.enc.query()?;
             if got.is_some() {
                 break;
+            }
+            if i >= 10 {
+                std::thread::sleep(Duration::from_millis(1));
             }
         }
         let data = got.context("encoder produced no output within timeout")?;

@@ -2,7 +2,7 @@
 
 Low-latency, open-source remote desktop that behaves like **just another resizable window** across **Windows**, **Linux (Wayland/Hyprland)**, and **Android**. Every platform works as both **host** and **client**.
 
-> **Current milestone:** **`v0.12.5`** — download ready-to-run installers from [GitHub Releases](https://github.com/jeremysmith9485-jpg/reach/releases/latest).
+> **Current milestone:** **`v0.12.6`** — download ready-to-run installers from [GitHub Releases](https://github.com/jeremysmith9485-jpg/reach/releases/latest).
 
 ## Highlights
 

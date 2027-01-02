@@ -136,6 +136,8 @@ private class LowLatencyVideoDecoder(
     private var awaitingKeyframe = true
     private var lastKfReqMs = 0L
     private var consecutiveInputTimeouts = 0
+    private var inFlightFrames = 0
+    private var firstUnrenderedInputMs = 0L
 
     private val submitNsByPts = ConcurrentHashMap<Long, Long>()
     private val latencyWindow = ArrayDeque<Double>(128)
@@ -173,47 +175,69 @@ private class LowLatencyVideoDecoder(
         runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
         try {
             while (running && surface.isValid) {
-                val frame = pollNextVideoFrame(30u)
-                if (!running || !surface.isValid) break
-
-                if (frame == null) {
-                    drainOutput(timeoutUs = 0)
-                    maybeReportStats()
-                    continue
-                }
-
-                val cfg = StreamConfig(
-                    codec = frame.codec,
-                    width = frame.width.toInt().coerceAtLeast(16),
-                    height = frame.height.toInt().coerceAtLeast(16),
-                    streamGen = frame.streamGen,
-                    isHdr10Bit = frame.isHdr10bit,
-                )
-
-                if (activeKey != cfg || activeCodec == null) {
-                    reconfigure(cfg)
-                }
-
-                if (awaitingKeyframe && !frame.isKeyframe) {
-                    drainOutput(timeoutUs = 0)
-                    val nowMs = System.currentTimeMillis()
-                    if (nowMs - lastKfReqMs >= 450L) {
-                        lastKfReqMs = nowMs
-                        requestKeyframe()
+                try {
+                    if (inFlightFrames > 0) {
+                        drainOutput(timeoutUs = 4_000)
+                        if (inFlightFrames > 0 &&
+                            firstUnrenderedInputMs > 0L &&
+                            System.currentTimeMillis() - firstUnrenderedInputMs >= 1_500L
+                        ) {
+                            logInfo("MediaCodec output stalled for 1.5s ($inFlightFrames in-flight); resetting decoder")
+                            releaseCodec()
+                            awaitingKeyframe = true
+                            triggerKeyframeRequest()
+                            continue
+                        }
                     }
-                    continue
-                }
-                if (frame.isKeyframe) {
-                    awaitingKeyframe = false
-                }
 
-                val codec = activeCodec ?: continue
-                feedFrame(codec, frame)
-                drainOutput(timeoutUs = 2_000)
-                maybeReportStats()
+                    val pollMs = if (inFlightFrames > 0) 4u else 20u
+                    val frame = pollNextVideoFrame(pollMs)
+                    if (!running || !surface.isValid) break
+
+                    if (frame == null) {
+                        drainOutput(timeoutUs = 0)
+                        if (awaitingKeyframe) {
+                            triggerKeyframeRequest()
+                        }
+                        maybeReportStats()
+                        continue
+                    }
+
+                    val cfg = StreamConfig(
+                        codec = frame.codec,
+                        width = frame.width.toInt().coerceAtLeast(16),
+                        height = frame.height.toInt().coerceAtLeast(16),
+                        streamGen = frame.streamGen,
+                        isHdr10Bit = frame.isHdr10bit,
+                    )
+
+                    if (activeKey != cfg || activeCodec == null) {
+                        reconfigure(cfg)
+                    }
+
+                    if (awaitingKeyframe && !frame.isKeyframe) {
+                        drainOutput(timeoutUs = 0)
+                        triggerKeyframeRequest()
+                        continue
+                    }
+                    if (frame.isKeyframe) {
+                        awaitingKeyframe = false
+                    }
+
+                    val codec = activeCodec ?: continue
+                    feedFrame(codec, frame)
+                    drainOutput(timeoutUs = 4_000)
+                    maybeReportStats()
+                } catch (t: Throwable) {
+                    logInfo("Android MediaCodec recoverable error: ${t.message ?: t}")
+                    releaseCodec()
+                    awaitingKeyframe = true
+                    triggerKeyframeRequest()
+                    if (running && surface.isValid) {
+                        runCatching { Thread.sleep(120) }
+                    }
+                }
             }
-        } catch (t: Throwable) {
-            logInfo("Android MediaCodec loop error: ${t.message ?: t}")
         } finally {
             releaseCodec()
             reportDecodeStats(0u, 0.0, 0.0, "")
@@ -321,17 +345,13 @@ private class LowLatencyVideoDecoder(
         releaseCodec()
         awaitingKeyframe = true
         consecutiveInputTimeouts = 0
+        inFlightFrames = 0
+        firstUnrenderedInputMs = 0L
         submitNsByPts.clear()
 
         if (!surface.isValid) return
         val mime = mimeForCodec(cfg.codec)
-        val codec = selectDecoder(mime, cfg.isHdr10Bit)
-        val name = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            codec.canonicalName
-        } else {
-            codec.name
-        }
-
+        var codec = selectDecoder(mime, cfg.isHdr10Bit)
         var vendorKeysApplied = true
         try {
             codec.configure(
@@ -340,18 +360,36 @@ private class LowLatencyVideoDecoder(
                 null,
                 0,
             )
+            codec.start()
         } catch (_: Throwable) {
             vendorKeysApplied = false
-            codec.reset()
-            codec.configure(
-                buildFormat(mime, cfg.width, cfg.height, cfg.isHdr10Bit, includeVendorKeys = false),
-                surface,
-                null,
-                0,
-            )
+            try {
+                codec.reset()
+                codec.configure(
+                    buildFormat(mime, cfg.width, cfg.height, cfg.isHdr10Bit, includeVendorKeys = false),
+                    surface,
+                    null,
+                    0,
+                )
+                codec.start()
+            } catch (_: Throwable) {
+                runCatching { codec.release() }
+                codec = MediaCodec.createDecoderByType(mime)
+                codec.configure(
+                    buildFormat(mime, cfg.width, cfg.height, isHdr10Bit = false, includeVendorKeys = false),
+                    surface,
+                    null,
+                    0,
+                )
+                codec.start()
+            }
+        }
+        val name = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            codec.canonicalName
+        } else {
+            codec.name
         }
         runCatching { codec.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT) }
-        codec.start()
 
         activeCodec = codec
         activeCodecName = name
@@ -367,6 +405,8 @@ private class LowLatencyVideoDecoder(
         val c = activeCodec
         activeCodec = null
         activeKey = null
+        inFlightFrames = 0
+        firstUnrenderedInputMs = 0L
         if (c != null) {
             runCatching { c.stop() }
             runCatching { c.release() }
@@ -444,6 +484,10 @@ private class LowLatencyVideoDecoder(
         val flags = if (frame.isKeyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
         try {
             codec.queueInputBuffer(inIdx, 0, payload.size, ptsUs, flags)
+            inFlightFrames += 1
+            if (firstUnrenderedInputMs == 0L) {
+                firstUnrenderedInputMs = System.currentTimeMillis()
+            }
         } catch (t: Throwable) {
             logInfo("MediaCodec queueInputBuffer failed: ${t.message}")
             releaseCodec()
@@ -469,6 +513,8 @@ private class LowLatencyVideoDecoder(
                     val render = bufInfo.size > 0
                     val doneNs = System.nanoTime()
                     codec.releaseOutputBuffer(outIdx, render)
+                    inFlightFrames = (inFlightFrames - 1).coerceAtLeast(0)
+                    firstUnrenderedInputMs = if (inFlightFrames == 0) 0L else System.currentTimeMillis()
                     if (render) {
                         renderedInWindow += 1u
                         val subNs = submitNsByPts.remove(bufInfo.presentationTimeUs)

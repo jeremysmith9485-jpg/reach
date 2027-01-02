@@ -272,11 +272,14 @@ pub fn update_peer_permissions_offline(
 }
 
 fn transport_config() -> QuicTransportConfig {
-    QuicTransportConfig::builder()
+    let mut b = QuicTransportConfig::builder()
         .datagram_receive_buffer_size(Some(4 << 20))
         .datagram_send_buffer_size(2 << 20)
-        .keep_alive_interval(Duration::from_secs(5))
-        .build()
+        .keep_alive_interval(Duration::from_secs(2));
+    if let Ok(idle) = Duration::from_secs(10).try_into() {
+        b = b.max_idle_timeout(Some(idle));
+    }
+    b.build()
 }
 
 pub fn choose_linux_codec(
@@ -1578,11 +1581,22 @@ fn capture_encode_loop(
     let mut last_cap_bps = client_max_bps.load(Ordering::Relaxed).max(1_000_000);
     let (init_min_bps, init_max_bps) =
         reach_net::abr::effective_bitrate_bounds(last_cap_bps, cur_fps);
+    let init_path = crate::net_cfg::describe_connection_path(&conn);
+    let init_is_lan = settings.net_sim == NetSimPreset::Off
+        && init_path.kind == crate::net_cfg::PathKind::Direct
+        && init_path.rtt_ms > 0.0
+        && init_path.rtt_ms < 8.0;
     let mut abr = AbrController::new(AbrConfig {
         min_bps: init_min_bps,
         max_bps: init_max_bps,
-        initial_bps: init_max_bps,
+        initial_bps: reach_net::abr::initial_bitrate_for_bounds(
+            init_min_bps,
+            init_max_bps,
+            init_is_lan,
+        ),
     });
+    abr.set_direct_path(init_is_lan);
+    let mut pk_cache: Option<(usize, Packetizer)> = None;
     let mut net_sim = settings.net_sim.config().map(NetImpairment::new);
     let mut last_abr_tick = Instant::now();
 
@@ -2033,11 +2047,28 @@ fn capture_encode_loop(
             pending_bp_kf = true;
             continue;
         }
-        let mut pk = Packetizer::new(PacketizerConfig {
-            max_datagram: max_dgram,
-            parity_permille: parity_permille as u32,
-            min_parity: 1,
-        })?;
+        let parity_permille =
+            reach_net::fec::effective_frame_parity_permille(parity_permille, is_kf);
+        let need_new_pk = pk_cache
+            .as_ref()
+            .is_none_or(|(cached_max, _)| *cached_max != max_dgram);
+        if need_new_pk {
+            let new_pk = Packetizer::new(PacketizerConfig {
+                max_datagram: max_dgram,
+                parity_permille,
+                min_parity: 1,
+            })?;
+            pk_cache = Some((max_dgram, new_pk));
+        }
+        let pk = &mut pk_cache.as_mut().unwrap().1;
+        pk.set_parity_permille(parity_permille);
+        let (k_shards, _, m_shards) = pk.layout(bits.len())?;
+        let mut pacer = reach_net::fec::DatagramPacer::for_frame(
+            k_shards + m_shards,
+            abr.current_bps(),
+            cur_fps,
+            is_kf,
+        );
         let mut flag_bits = if is_kf { VideoFlags::KEYFRAME } else { 0 };
         if active_hdr_p010 {
             flag_bits |= VideoFlags::HDR_10BIT;
@@ -2050,6 +2081,9 @@ fn capture_encode_loop(
         };
         let mut send_failed = false;
         pk.packetize(&bits, meta, |d| {
+            if sess_stop.load(Ordering::Relaxed) {
+                return;
+            }
             let now = Instant::now();
             if let Some(sim) = net_sim.as_mut() {
                 if sim.should_drop(d.len(), now) {
@@ -2062,6 +2096,9 @@ fn capture_encode_loop(
                 send_failed = true;
             }
             sent_bytes += d.len() as u64;
+            if let Some(delay) = pacer.next_delay() {
+                std::thread::sleep(delay);
+            }
         })?;
         if send_failed {
             dropped_bp += 1;

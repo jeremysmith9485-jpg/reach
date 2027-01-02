@@ -371,11 +371,41 @@ pub fn collect_local_wol_macs() -> Vec<String> {
 }
 
 fn transport_config() -> QuicTransportConfig {
-    QuicTransportConfig::builder()
+    let mut b = QuicTransportConfig::builder()
         .datagram_receive_buffer_size(Some(4 << 20))
         .datagram_send_buffer_size(2 << 20)
-        .keep_alive_interval(Duration::from_secs(5))
-        .build()
+        .keep_alive_interval(Duration::from_secs(2));
+    if let Ok(idle) = Duration::from_secs(10).try_into() {
+        b = b.max_idle_timeout(Some(idle));
+    }
+    b.build()
+}
+
+/// RAII guard raising Windows multimedia timer resolution to 1 ms while streaming so pacing
+/// and short waits don't quantize to the default 15.6 ms system tick.
+struct WinTimerResGuard(bool);
+
+#[link(name = "winmm")]
+extern "system" {
+    fn timeBeginPeriod(uperiod: u32) -> u32;
+    fn timeEndPeriod(uperiod: u32) -> u32;
+}
+
+impl WinTimerResGuard {
+    fn enter() -> Self {
+        let ok = unsafe { timeBeginPeriod(1) == 0 };
+        Self(ok)
+    }
+}
+
+impl Drop for WinTimerResGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                let _ = timeEndPeriod(1);
+            }
+        }
+    }
 }
 
 fn persist_recent_vdd_mode(shared: &SharedHandle, is_service: bool, w: u32, h: u32) {
@@ -612,6 +642,7 @@ async fn run_host(
 
 pub struct ActiveSessionSlot {
     pub peer_id: String,
+    pub conn: Connection,
     pub stop: Arc<AtomicBool>,
     pub taken_over: Arc<AtomicBool>,
     pub msg_tx: mpsc::UnboundedSender<HostMsg>,
@@ -773,7 +804,9 @@ async fn handle_incoming_conn(
             let _ = prev.msg_tx.send(HostMsg::TakenOver);
             prev.taken_over.store(true, Ordering::Relaxed);
             prev.stop.store(true, Ordering::Relaxed);
-            let _ = tokio::time::timeout(Duration::from_secs(3), prev.done_rx).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            prev.conn.close(0u32.into(), b"taken-over");
+            let _ = tokio::time::timeout(Duration::from_secs(6), prev.done_rx).await;
         }
         let sess_stop = Arc::new(AtomicBool::new(false));
         let taken_over = Arc::new(AtomicBool::new(false));
@@ -781,6 +814,7 @@ async fn handle_incoming_conn(
         let (done_tx, done_rx) = oneshot::channel::<()>();
         *slot = Some(ActiveSessionSlot {
             peer_id: peer_id.clone(),
+            conn: conn.clone(),
             stop: sess_stop.clone(),
             taken_over: taken_over.clone(),
             msg_tx: msg_tx.clone(),
@@ -1205,6 +1239,7 @@ async fn handle_session(
     let text_focus = Arc::new(crate::win::input::TextFocusDetector::spawn(msg_tx.clone()));
     let force_keyframe = Arc::new(AtomicBool::new(true));
     let abr_kf_reqs = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let last_input_at_ms = Arc::new(AtomicU64::new(0));
     let force_resize_now = Arc::new(AtomicBool::new(false));
     let mouse_policy = Arc::new(Mutex::new(MouseModePolicy::Auto));
     let pending_resize: Arc<Mutex<Option<(DisplayRequest, Instant)>>> = Arc::new(Mutex::new(None));
@@ -1266,6 +1301,7 @@ async fn handle_session(
         let ctx_dgram = egui_ctx.clone();
         let active_input_rect_dgram = active_input_rect.clone();
         let active_perms_dgram = active_perms.clone();
+        let last_input_dgram = last_input_at_ms.clone();
         let sess_stop = sess_stop.clone();
         let master_stop = master_stop.clone();
         tokio::spawn(async move {
@@ -1282,6 +1318,8 @@ async fn handle_session(
                     Ok(DatagramKind::MouseAbs) => {
                         if perms.allow_input {
                             if let Ok(m) = MouseAbs::decode(&d) {
+                                last_input_dgram
+                                    .store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
                                 let mon_rect = *active_input_rect_dgram.lock().unwrap();
                                 injector.lock().unwrap().inject_abs(m, mon_rect);
                             }
@@ -1290,6 +1328,8 @@ async fn handle_session(
                     Ok(DatagramKind::MouseRel) => {
                         if perms.allow_input {
                             if let Ok(m) = MouseRel::decode(&d) {
+                                last_input_dgram
+                                    .store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
                                 injector.lock().unwrap().inject_rel(&m);
                             }
                         }
@@ -1364,6 +1404,7 @@ async fn handle_session(
         let text_focus = text_focus.clone();
         let force_keyframe = force_keyframe.clone();
         let abr_kf_reqs = abr_kf_reqs.clone();
+        let last_input_at_ms = last_input_at_ms.clone();
         let force_resize_now = force_resize_now.clone();
         let mouse_policy = mouse_policy.clone();
         let pending_resize = pending_resize.clone();
@@ -1387,6 +1428,7 @@ async fn handle_session(
         let list_sources_ctrl = list_sources_now.clone();
         let capture_cursor_ctrl = capture_cursor.clone();
         let active_perms_ctrl = active_perms.clone();
+        let last_input_ctrl = last_input_at_ms.clone();
         let dnd_ctrl = dnd_bridge.clone();
         let reboot_ctrl = reboot_requested.clone();
         tokio::spawn(async move {
@@ -1592,6 +1634,8 @@ async fn handle_session(
                             if !perms.allow_input {
                                 continue;
                             }
+                            last_input_ctrl
+                                .store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
                             let send_sas = {
                                 let mut g = injector.lock().unwrap();
                                 let chord = is_service && g.is_ctrl_alt_del_chord(usage, down);
@@ -1609,6 +1653,8 @@ async fn handle_session(
                             if !perms.allow_input {
                                 continue;
                             }
+                            last_input_ctrl
+                                .store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
                             let ibeam = if !down && button == reach_proto::control::MouseButton::Left {
                                 crate::win::input::is_cursor_ibeam()
                             } else {
@@ -1626,12 +1672,16 @@ async fn handle_session(
                             if !perms.allow_input {
                                 continue;
                             }
+                            last_input_ctrl
+                                .store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
                             injector.lock().unwrap().inject_scroll(dx, dy);
                         }
                         ClientMsg::Text(text) => {
                             if !perms.allow_input {
                                 continue;
                             }
+                            last_input_ctrl
+                                .store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
                             injector.lock().unwrap().inject_text(&text);
                         }
                         ClientMsg::ReleaseAll => {
@@ -1962,6 +2012,7 @@ async fn handle_session(
                     msg_tx,
                     force_keyframe,
                     abr_kf_reqs,
+                    last_input_at_ms,
                     force_resize_now,
                     mouse_policy,
                     pending_resize,
@@ -2249,6 +2300,7 @@ fn capture_encode_loop(
     msg_tx: mpsc::UnboundedSender<HostMsg>,
     force_keyframe: Arc<AtomicBool>,
     abr_kf_reqs: Arc<std::sync::atomic::AtomicU64>,
+    last_input_at_ms: Arc<AtomicU64>,
     force_resize_now: Arc<AtomicBool>,
     mouse_policy: Arc<Mutex<MouseModePolicy>>,
     pending_resize: Arc<Mutex<Option<(DisplayRequest, Instant)>>>,
@@ -2266,6 +2318,7 @@ fn capture_encode_loop(
     egui_ctx: Option<egui::Context>,
     is_service: bool,
 ) -> Result<()> {
+    let _timer_guard = WinTimerResGuard::enter();
     if is_service {
         crate::win::service::attach_to_input_desktop();
     }
@@ -2335,11 +2388,21 @@ fn capture_encode_loop(
     let mut last_cap_bps = client_max_bps.load(Ordering::Relaxed).max(1_000_000);
     let (init_min_bps, init_max_bps) =
         reach_net::abr::effective_bitrate_bounds(last_cap_bps, cur_hz);
+    let init_path = crate::net_cfg::describe_connection_path(&conn);
+    let init_is_lan = settings.net_sim == NetSimPreset::Off
+        && init_path.kind == crate::net_cfg::PathKind::Direct
+        && init_path.rtt_ms > 0.0
+        && init_path.rtt_ms < 8.0;
     let mut abr = AbrController::new(AbrConfig {
         min_bps: init_min_bps,
         max_bps: init_max_bps,
-        initial_bps: init_max_bps,
+        initial_bps: reach_net::abr::initial_bitrate_for_bounds(
+            init_min_bps,
+            init_max_bps,
+            init_is_lan,
+        ),
     });
+    abr.set_direct_path(init_is_lan);
     let mut net_sim = settings.net_sim.config().map(NetImpairment::new);
     let mut last_abr_tick = Instant::now();
 
@@ -2573,6 +2636,10 @@ fn capture_encode_loop(
     let mut last_requested_vdd_mode: (u32, u32) = (cur_w & !1, cur_h & !1);
     let mut last_captured_at: Option<Instant> = None;
     let mut post_vdd_resize: Option<((u32, u32), Instant, u8)> = None;
+    let mut last_reopen_at = Instant::now() - Duration::from_secs(10);
+    let mut kf_pending_since: Option<Instant> = None;
+    let mut consecutive_enc_errors: u32 = 0;
+    let mut pk_cache: Option<(usize, Packetizer)> = None;
 
     while !sess_stop.load(Ordering::Relaxed) && !master_stop.load(Ordering::Relaxed) {
         let want_capture_cursor = capture_cursor.load(Ordering::Relaxed);
@@ -3025,36 +3092,77 @@ fn capture_encode_loop(
             }
         }
 
-        // Self-heal WGC capture if DWM closed the GraphicsCaptureItem or stalled after a
-        // ReachVDD mode switch.
-        if matches!(active_target, CaptureTarget::Monitor(_)) && active_is_virtual {
+        // Self-heal WGC capture if DWM closed the GraphicsCaptureItem, stalled after a
+        // ReachVDD mode switch, or silently stopped delivering frames.
+        if matches!(active_target, CaptureTarget::Monitor(_)) {
+            if force_keyframe.load(Ordering::Relaxed) {
+                if kf_pending_since.is_none() {
+                    kf_pending_since = Some(Instant::now());
+                }
+            } else {
+                kf_pending_since = None;
+            }
             let item_died = cap.is_closed();
-            let resize_stalled = post_vdd_resize.is_some_and(|((sw, sh), since, tries)| {
-                tries < 3
-                    && (((cur_w & !1, cur_h & !1) != (sw, sh))
-                        || last_captured_at.is_none_or(|t| t < since))
-                    && since.elapsed() >= Duration::from_millis(if tries == 0 { 90 } else { 220 })
-            });
-            if item_died || resize_stalled {
+            let resize_stalled = active_is_virtual
+                && post_vdd_resize.is_some_and(|((sw, sh), since, tries)| {
+                    tries < 6
+                        && (((cur_w & !1, cur_h & !1) != (sw, sh))
+                            || last_captured_at.is_none_or(|t| t < since))
+                        && since.elapsed() >= Duration::from_millis(if tries == 0 { 90 } else { 220 })
+                });
+            let can_watchdog_reopen = last_reopen_at.elapsed() >= Duration::from_millis(2500);
+            let no_frame_while_kf = can_watchdog_reopen
+                && kf_pending_since.is_some_and(|t| t.elapsed() >= Duration::from_millis(1500))
+                && cap.last_frame().is_none();
+            let input_ms = last_input_at_ms.load(Ordering::Relaxed);
+            let recent_input = input_ms > 0
+                && (epoch.elapsed().as_millis() as u64).saturating_sub(input_ms) <= 2000;
+            let active_input_stall = can_watchdog_reopen
+                && recent_input
+                && last_captured_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(2500));
+
+            if item_died || resize_stalled || no_frame_while_kf || active_input_stall {
+                let reason = if item_died {
+                    "item closed"
+                } else if resize_stalled {
+                    "VDD resize settle"
+                } else if no_frame_while_kf {
+                    "no initial frame for keyframe"
+                } else {
+                    "active-input capture stall"
+                };
                 let next_try = post_vdd_resize.map(|(_, _, t)| t + 1).unwrap_or(1);
+                last_reopen_at = Instant::now();
                 match cap.reopen_monitor(cur_capture_cursor, settings.hdr_p010) {
                     Ok((nw, nh)) => {
+                        let resolved_dev = cap.device_name().to_string();
+                        if !resolved_dev.is_empty() && !resolved_dev.eq_ignore_ascii_case(&active_device) {
+                            active_device = resolved_dev;
+                            active_is_virtual = vdd::is_device_virtual(&active_device);
+                            active_target = CaptureTarget::Monitor(active_device.clone());
+                        }
                         last_rect = target_rect_for(&active_target, &active_device);
                         *active_input_rect.lock().unwrap() = last_rect;
                         force_keyframe.store(true, Ordering::Relaxed);
-                        post_vdd_resize = if next_try >= 3 {
-                            None
-                        } else {
-                            Some(((nw & !1, nh & !1), Instant::now(), next_try))
-                        };
+                        kf_pending_since = Some(Instant::now());
+                        if resize_stalled || active_is_virtual {
+                            post_vdd_resize = if next_try >= 6 {
+                                None
+                            } else {
+                                Some(((nw & !1, nh & !1), Instant::now(), next_try))
+                            };
+                        }
+                        tracing::info!("WGC reopened ({reason}, try {next_try}) on {active_device} ({nw}x{nh})");
                     }
                     Err(e) => {
-                        tracing::warn!("WGC reopen after VDD resize failed (try {next_try}): {e:#}");
-                        post_vdd_resize = if next_try >= 3 {
-                            None
-                        } else {
-                            post_vdd_resize.map(|(dims, _, _)| (dims, Instant::now(), next_try))
-                        };
+                        tracing::warn!("WGC reopen failed ({reason}, try {next_try}): {e:#}");
+                        if resize_stalled {
+                            post_vdd_resize = if next_try >= 6 {
+                                None
+                            } else {
+                                post_vdd_resize.map(|(dims, _, _)| (dims, Instant::now(), next_try))
+                            };
+                        }
                     }
                 }
             }
@@ -3086,7 +3194,7 @@ fn capture_encode_loop(
                     && last_captured_at.is_some_and(|t| t.elapsed() >= refine_delay)
                     && vdd_resize_worker.in_flight_target().is_none()
                     && conn.datagram_send_buffer_space() >= 384 * 1024;
-                if (want_static_kf || want_static_refine) && post_vdd_resize.is_none() {
+                if want_static_kf || (want_static_refine && post_vdd_resize.is_none()) {
                     if let Some(cached) = cap.last_frame() {
                         if (cached.width & !1, cached.height & !1) == (cur_w & !1, cur_h & !1) {
                             if !want_static_kf && want_static_refine {
@@ -3255,7 +3363,37 @@ fn capture_encode_loop(
         let t_enc0 = Instant::now();
         // Force IDR on frame 0 or when recovering from backpressure with headroom.
         let req_kf = force_keyframe.swap(false, Ordering::Relaxed) || promote_bp_kf;
-        let is_kf = enc.as_mut().unwrap().encode_texture(&frame.texture, req_kf, &mut bits)?;
+        let is_kf = match enc.as_mut().unwrap().encode_texture(&frame.texture, req_kf, &mut bits) {
+            Ok(kf) => {
+                consecutive_enc_errors = 0;
+                kf
+            }
+            Err(e) => {
+                consecutive_enc_errors += 1;
+                tracing::warn!(
+                    "encode_texture failed (attempt {consecutive_enc_errors}/3): {e:#}; reopening encoder"
+                );
+                if consecutive_enc_errors >= 3 {
+                    return Err(e);
+                }
+                reopen_win_encoder(
+                    &mut enc,
+                    &rt,
+                    &cap,
+                    &EncoderConfig {
+                        codec,
+                        width: cur_w & !1,
+                        height: cur_h & !1,
+                        fps: cur_hz,
+                        bitrate: abr.current_bps(),
+                        hdr_p010: want_hdr,
+                    },
+                    frame.dxgi_format,
+                )?;
+                force_keyframe.store(true, Ordering::Relaxed);
+                continue;
+            }
+        };
         if bits.is_empty() {
             if req_kf {
                 force_keyframe.store(true, Ordering::Relaxed);
@@ -3264,11 +3402,13 @@ fn capture_encode_loop(
         }
         let _ = h_enc.record(t_enc0.elapsed().as_micros().max(1) as u64);
 
-        let parity_permille = if settings.adaptive_bitrate {
+        let base_parity_permille = if settings.adaptive_bitrate {
             abr.fec_parity_permille()
         } else {
             100
         };
+        let parity_permille =
+            reach_net::fec::effective_frame_parity_permille(base_parity_permille, is_kf);
         let max_dgram = conn.max_datagram_size().unwrap_or(1160);
         let space = conn.datagram_send_buffer_space();
         let needed_space = bits.len()
@@ -3296,11 +3436,26 @@ fn capture_encode_loop(
             pending_bp_kf = true;
             continue;
         }
-        let mut pk = Packetizer::new(PacketizerConfig {
-            max_datagram: max_dgram,
-            parity_permille: parity_permille as u32,
-            min_parity: 1,
-        })?;
+        let need_new_pk = pk_cache
+            .as_ref()
+            .is_none_or(|(cached_max, _)| *cached_max != max_dgram);
+        if need_new_pk {
+            let new_pk = Packetizer::new(PacketizerConfig {
+                max_datagram: max_dgram,
+                parity_permille,
+                min_parity: 1,
+            })?;
+            pk_cache = Some((max_dgram, new_pk));
+        }
+        let pk = &mut pk_cache.as_mut().unwrap().1;
+        pk.set_parity_permille(parity_permille);
+        let (k_shards, _, m_shards) = pk.layout(bits.len())?;
+        let mut pacer = reach_net::fec::DatagramPacer::for_frame(
+            k_shards + m_shards,
+            abr.current_bps(),
+            cur_hz,
+            is_kf,
+        );
         let mut flag_bits = if is_kf { VideoFlags::KEYFRAME } else { 0 };
         if enc.as_ref().unwrap().is_10bit() {
             flag_bits |= VideoFlags::HDR_10BIT;
@@ -3313,6 +3468,9 @@ fn capture_encode_loop(
         };
         let mut send_failed = false;
         pk.packetize(&bits, meta, |d| {
+            if sess_stop.load(Ordering::Relaxed) {
+                return;
+            }
             let now = Instant::now();
             if let Some(sim) = net_sim.as_mut() {
                 if sim.should_drop(d.len(), now) {
@@ -3325,6 +3483,9 @@ fn capture_encode_loop(
                 send_failed = true;
             }
             sent_bytes += d.len() as u64;
+            if let Some(delay) = pacer.next_delay() {
+                std::thread::sleep(delay);
+            }
         })?;
         if send_failed {
             dropped_bp += 1;

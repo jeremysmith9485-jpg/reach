@@ -59,11 +59,14 @@ pub fn configured_relay_mode(is_service: bool) -> (RelayMode, String, String) {
 }
 
 pub fn stream_transport_config() -> QuicTransportConfig {
-    QuicTransportConfig::builder()
+    let mut b = QuicTransportConfig::builder()
         .datagram_receive_buffer_size(Some(4 << 20))
         .datagram_send_buffer_size(2 << 20)
-        .keep_alive_interval(Duration::from_secs(5))
-        .build()
+        .keep_alive_interval(Duration::from_secs(2));
+    if let Ok(idle) = Duration::from_secs(10).try_into() {
+        b = b.max_idle_timeout(Some(idle));
+    }
+    b.build()
 }
 
 pub fn endpoint_builder(is_service: bool) -> (Builder, String) {

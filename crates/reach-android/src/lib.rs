@@ -514,6 +514,13 @@ impl VideoFrameQueue {
         }
     }
 
+    fn needs_keyframe(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|g| g.need_keyframe && g.surface_active && !g.closed)
+            .unwrap_or(false)
+    }
+
     /// Push a reassembled frame onto the decode queue without ever corrupting the P-frame chain.
     /// Returns `true` when the caller should ask the host for a fresh keyframe.
     fn push(&self, mut frame: EncodedVideoFrame) -> bool {
@@ -1771,13 +1778,16 @@ async fn run_android_session_attempt(
         .relay_mode(relay_mode)
         .secret_key(secret_key)
         .alpns(vec![reach_proto::ALPN.to_vec()])
-        .transport_config(
-            iroh::endpoint::QuicTransportConfig::builder()
+        .transport_config({
+            let mut b = iroh::endpoint::QuicTransportConfig::builder()
                 .datagram_receive_buffer_size(Some(4 << 20))
                 .datagram_send_buffer_size(2 << 20)
-                .keep_alive_interval(Duration::from_secs(5))
-                .build(),
-        )
+                .keep_alive_interval(Duration::from_secs(2));
+            if let Ok(idle) = Duration::from_secs(10).try_into() {
+                b = b.max_idle_timeout(Some(idle));
+            }
+            b.build()
+        })
         .bind()
         .await
     {
@@ -1932,6 +1942,7 @@ async fn run_android_session_attempt(
     let mut session_established = false;
     let mut saw_prestart_video = false;
     let mut last_kf_request = Instant::now() - Duration::from_secs(5);
+    let mut last_host_activity = Instant::now();
     let mut audio_out = aaudio::AAudioOutput::new(settings.audio_enabled, audio_muted.clone());
     let mut mic_in: Option<aaudio::AAudioMicInput> = None;
     let mut outcome_kind = DisconnectKind::UnexpectedDrop;
@@ -1948,6 +1959,27 @@ async fn run_android_session_attempt(
                 if user_stop.load(Ordering::Relaxed) {
                     outcome_kind = DisconnectKind::Terminal;
                     outcome_reason.clear();
+                    break;
+                }
+                let expired = reasm.expire_stale(Instant::now(), Duration::from_millis(160));
+                if expired > 0 {
+                    last_lost = reasm.stats().frames_lost;
+                    video_queue.mark_need_keyframe();
+                    if session_established && last_kf_request.elapsed() >= Duration::from_millis(350) {
+                        last_kf_request = Instant::now();
+                        let _ = ctrl_tx.send(ClientMsg::RequestKeyframe);
+                    }
+                } else if session_established
+                    && stream_started
+                    && video_queue.needs_keyframe()
+                    && last_kf_request.elapsed() >= Duration::from_millis(450)
+                {
+                    last_kf_request = Instant::now();
+                    let _ = ctrl_tx.send(ClientMsg::RequestKeyframe);
+                }
+                if session_established && last_host_activity.elapsed() >= Duration::from_secs(9) {
+                    tracing::warn!("Android host unresponsive for 9s; reconnecting");
+                    outcome_reason = "Host stopped responding".into();
                     break;
                 }
             }
@@ -2088,6 +2120,7 @@ async fn run_android_session_attempt(
             r = recv_stream.read(&mut ctrl_buf) => {
                 match r {
                     Ok(Some(n)) => {
+                        last_host_activity = Instant::now();
                         dec_ctrl.push(&ctrl_buf[..n]);
                         while let Ok(Some(msg)) = dec_ctrl.next::<HostMsg>() {
                             match msg {
@@ -2433,6 +2466,7 @@ async fn run_android_session_attempt(
             d = conn.read_datagram() => {
                 match d {
                     Ok(bytes) => {
+                        last_host_activity = Instant::now();
                         match datagram::kind_of(&bytes) {
                             Ok(DatagramKind::Video) => {
                                 if let Some(frame) = reasm.push(&bytes) {
@@ -2825,6 +2859,7 @@ pub fn poll_next_video_frame(timeout_ms: u32) -> Option<EncodedVideoFrame> {
 pub fn request_keyframe() {
     if let Ok(slot) = session_slot().lock() {
         if let Some(active) = slot.as_ref() {
+            active.video_queue.mark_need_keyframe();
             let _ = active.ctrl_tx.send(ClientMsg::RequestKeyframe);
         }
     }
@@ -3517,6 +3552,11 @@ pub fn stop_session() {
             active.mic_transmitting.store(false, Ordering::Release);
             active.mic_level_permille.store(0, Ordering::Relaxed);
             active.video_queue.close();
+            if let Ok(mut cg) = active.conn.lock() {
+                if let Some(conn) = cg.take() {
+                    conn.close(0u32.into(), b"user-disconnect");
+                }
+            }
             if let Ok(mut snap) = active.snapshot.lock() {
                 snap.state = "closed".into();
                 snap.status_message = "Disconnected".into();
@@ -3950,6 +3990,13 @@ mod tests {
         }
         assert!(q.push(mk(26, false)));
         assert!(q.poll(5).is_none());
+        assert!(q.needs_keyframe());
+        assert!(!q.push(mk(30, true)));
+        assert!(!q.needs_keyframe());
+        q.mark_need_keyframe();
+        assert!(q.needs_keyframe());
+        q.set_surface_active(false);
+        assert!(!q.needs_keyframe());
     }
 
     #[test]
