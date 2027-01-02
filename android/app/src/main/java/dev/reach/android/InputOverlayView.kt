@@ -134,13 +134,6 @@ class ReachInputOverlayView(context: Context) : View(context) {
     private val imeBridge = RemoteImeTextBridge()
     private var activeStylusPointerId: Int = MotionEvent.INVALID_POINTER_ID
 
-    private enum class TwoFingerMode {
-        UNDECIDED,
-        PINCH_ZOOM,
-        SCROLL,
-        ZOOM_PAN,
-    }
-
     private data class CachedCursorBitmap(
         val bitmap: Bitmap,
         val width: Int,
@@ -203,16 +196,12 @@ class ReachInputOverlayView(context: Context) : View(context) {
     private var lastTapX = 0f
     private var lastTapY = 0f
     private var trackpadDragLocked = false
-    private var twoFingerStartMs = 0L
-    private var twoFingerMode = TwoFingerMode.UNDECIDED
-    private var twoFingerStartSpan = 0f
-    private var twoFingerPrevSpan = 0f
-    private var twoFingerStartFocalX = 0f
-    private var twoFingerStartFocalY = 0f
-    private var twoFingerPrevFocalX = 0f
-    private var twoFingerPrevFocalY = 0f
-    private var twoFingerMaxFocalTravelPx = 0f
-    private var twoFingerMaxSpanDeltaPx = 0f
+    private val twoFingerTracker = TwoFingerGestureTracker()
+    private var downCursorX = 0.5f
+    private var downCursorY = 0.5f
+    private var threeFingerStartMs = 0L
+    private var threeFingerTravelPx = 0f
+    private var threeFingerFired = false
     private var threeFingerPrevFocalX = 0f
     private var threeFingerPrevFocalY = 0f
     private var threeFingerPanning = false
@@ -908,8 +897,10 @@ class ReachInputOverlayView(context: Context) : View(context) {
         }
         activePointerId = MotionEvent.INVALID_POINTER_ID
         maxPointerCount = 0
-        twoFingerMode = TwoFingerMode.UNDECIDED
+        twoFingerTracker.reset()
         threeFingerPanning = false
+        threeFingerTravelPx = 0f
+        threeFingerFired = false
     }
 
     private fun dispatchStylusActions(actions: List<StylusAction>) {
@@ -1055,86 +1046,57 @@ class ReachInputOverlayView(context: Context) : View(context) {
     }
 
     private fun initTwoFingerTracking(event: MotionEvent, now: Long) {
-        twoFingerStartMs = now
-        twoFingerMode = TwoFingerMode.UNDECIDED
-        twoFingerStartSpan = pointerSpan(event)
-        twoFingerPrevSpan = twoFingerStartSpan
         val (fx, fy) = focalPoint(event)
-        twoFingerStartFocalX = fx
-        twoFingerStartFocalY = fy
-        twoFingerPrevFocalX = fx
-        twoFingerPrevFocalY = fy
-        twoFingerMaxFocalTravelPx = 0f
-        twoFingerMaxSpanDeltaPx = 0f
+        val span = pointerSpan(event)
+        twoFingerTracker.start(
+            nowMs = now,
+            spanPx = span,
+            focalX = fx,
+            focalY = fy,
+            density = density,
+            preLandingElapsedMs = (now - gestureStartMs).coerceAtLeast(0L),
+            preLandingTravelPx = maxTravelPx,
+        )
         scrollAccumX = 0f
         scrollAccumY = 0f
     }
 
     private fun handleTwoFingerMove(event: MotionEvent, panWhenZoomed: Boolean) {
-        val curSpan = pointerSpan(event)
         val (fx, fy) = focalPoint(event)
-        val spanDeltaFromStart = abs(curSpan - twoFingerStartSpan)
-        val focalTravelFromStart = hypot(fx - twoFingerStartFocalX, fy - twoFingerStartFocalY)
-        val spanRatio = if (twoFingerStartSpan > 1f) curSpan / twoFingerStartSpan else 1f
-        twoFingerMaxFocalTravelPx = max(twoFingerMaxFocalTravelPx, focalTravelFromStart)
-        twoFingerMaxSpanDeltaPx = max(twoFingerMaxSpanDeltaPx, spanDeltaFromStart)
+        val res = twoFingerTracker.onMove(
+            spanPx = pointerSpan(event),
+            focalX = fx,
+            focalY = fy,
+            density = density,
+            allowPinch = transformController != null,
+            panWhenZoomed = panWhenZoomed,
+            isZoomed = transformController?.transform?.isZoomed == true,
+        )
 
-        if (twoFingerMode == TwoFingerMode.UNDECIDED) {
-            val isPinch = (spanDeltaFromStart >= 10f * density && spanDeltaFromStart >= focalTravelFromStart * 0.42f) ||
-                (abs(spanRatio - 1f) >= 0.08f && spanDeltaFromStart >= 8f * density)
-            if (isPinch && transformController != null) {
-                twoFingerMode = TwoFingerMode.PINCH_ZOOM
-                twoFingerPrevSpan = curSpan
-                twoFingerPrevFocalX = fx
-                twoFingerPrevFocalY = fy
-            } else if (focalTravelFromStart >= 14f * density) {
-                val isZoomed = transformController?.transform?.isZoomed == true
-                twoFingerMode = if (panWhenZoomed && isZoomed) TwoFingerMode.ZOOM_PAN else TwoFingerMode.SCROLL
-                twoFingerPrevFocalX = fx
-                twoFingerPrevFocalY = fy
-            }
-        } else if ((twoFingerMode == TwoFingerMode.SCROLL || twoFingerMode == TwoFingerMode.ZOOM_PAN) &&
-            transformController != null &&
-            spanDeltaFromStart >= 22f * density &&
-            abs(spanRatio - 1f) >= 0.15f
-        ) {
-            // Upgrade to pinch-zoom even after one finger starts moving before the second diverges.
-            twoFingerMode = TwoFingerMode.PINCH_ZOOM
-            twoFingerPrevSpan = curSpan
-            twoFingerPrevFocalX = fx
-            twoFingerPrevFocalY = fy
-        }
-
-        val dxPx = fx - twoFingerPrevFocalX
-        val dyPx = fy - twoFingerPrevFocalY
-
-        when (twoFingerMode) {
+        when (res.mode) {
             TwoFingerMode.PINCH_ZOOM -> {
-                val scaleFactor = (curSpan / twoFingerPrevSpan.coerceAtLeast(1f)).coerceIn(0.75f, 1.35f)
                 if (isCenteredPanActive()) {
-                    transformController?.zoomCenteredOnCursor(scaleFactor, cursorX, cursorY)
+                    transformController?.zoomCenteredOnCursor(res.scaleFactor, cursorX, cursorY)
                 } else {
                     transformController?.applyPinch(
-                        oldFocalX = twoFingerPrevFocalX,
-                        oldFocalY = twoFingerPrevFocalY,
-                        newFocalX = fx,
-                        newFocalY = fy,
-                        scaleFactor = scaleFactor,
+                        oldFocalX = res.oldFocalX,
+                        oldFocalY = res.oldFocalY,
+                        newFocalX = res.newFocalX,
+                        newFocalY = res.newFocalY,
+                        scaleFactor = res.scaleFactor,
                     )
                 }
-                twoFingerPrevSpan = curSpan
-                twoFingerPrevFocalX = fx
-                twoFingerPrevFocalY = fy
             }
             TwoFingerMode.ZOOM_PAN -> {
-                transformController?.panBy(dxPx, dyPx)
-                twoFingerPrevFocalX = fx
-                twoFingerPrevFocalY = fy
+                if (res.dxPx != 0f || res.dyPx != 0f) {
+                    transformController?.panBy(res.dxPx, res.dyPx)
+                    twoFingerTracker.markScrollOrPanEmitted()
+                }
             }
             TwoFingerMode.SCROLL -> {
-                emitTwoFingerScroll(dxPx, dyPx)
-                twoFingerPrevFocalX = fx
-                twoFingerPrevFocalY = fy
+                if (emitTwoFingerScroll(res.dxPx, res.dyPx)) {
+                    twoFingerTracker.markScrollOrPanEmitted()
+                }
             }
             TwoFingerMode.UNDECIDED -> Unit
         }
@@ -1147,7 +1109,11 @@ class ReachInputOverlayView(context: Context) : View(context) {
                 activePointerId = event.getPointerId(0)
                 gestureStartMs = now
                 maxPointerCount = 1
-                twoFingerMode = TwoFingerMode.UNDECIDED
+                downCursorX = cursorX
+                downCursorY = cursorY
+                twoFingerTracker.reset()
+                threeFingerFired = false
+                threeFingerTravelPx = 0f
                 threeFingerPanning = false
                 downX = event.x
                 downY = event.y
@@ -1177,10 +1143,12 @@ class ReachInputOverlayView(context: Context) : View(context) {
                     initTwoFingerTracking(event, now)
                 } else if (event.pointerCount == 3) {
                     val (fx, fy) = focalPoint(event)
+                    threeFingerStartMs = now
                     threeFingerPrevFocalX = fx
                     threeFingerPrevFocalY = fy
                     threeFingerPanning = false
-                    twoFingerMaxFocalTravelPx = 0f
+                    threeFingerTravelPx = 0f
+                    threeFingerFired = false
                 }
                 return true
             }
@@ -1205,9 +1173,9 @@ class ReachInputOverlayView(context: Context) : View(context) {
                     val dyPx = fy - threeFingerPrevFocalY
                     threeFingerPrevFocalX = fx
                     threeFingerPrevFocalY = fy
-                    twoFingerMaxFocalTravelPx += hypot(dxPx, dyPx)
+                    threeFingerTravelPx += hypot(dxPx, dyPx)
                     if (transformController?.transform?.isZoomed == true) {
-                        if (threeFingerPanning || twoFingerMaxFocalTravelPx >= 10f * density) {
+                        if (threeFingerPanning || threeFingerTravelPx >= 10f * density) {
                             threeFingerPanning = true
                             if (isCenteredPanActive()) {
                                 val tc = transformController
@@ -1228,26 +1196,39 @@ class ReachInputOverlayView(context: Context) : View(context) {
                 return true
             }
             MotionEvent.ACTION_POINTER_UP -> {
-                if (event.pointerCount == 2 && twoFingerMode == TwoFingerMode.PINCH_ZOOM) {
-                    transformController?.snapIfNearReset(if (isCenteredPanActive()) cursorX to cursorY else null)
-                }
-                if (event.pointerCount == 2 && maxPointerCount == 2) {
-                    if (twoFingerMode == TwoFingerMode.UNDECIDED &&
-                        now - twoFingerStartMs <= 240L &&
-                        twoFingerMaxFocalTravelPx <= 28f * density &&
-                        twoFingerMaxSpanDeltaPx <= 20f * density
-                    ) {
-                        sendMouseButton(1u, true)
-                        sendMouseButton(1u, false)
-                        triggerClickPulse()
-                        twoFingerStartMs = 0L // prevent double-firing on 2nd finger lift
+                if (event.pointerCount == 2) {
+                    if (twoFingerTracker.mode == TwoFingerMode.PINCH_ZOOM) {
+                        transformController?.snapIfNearReset(if (isCenteredPanActive()) cursorX to cursorY else null)
+                    }
+                    if (maxPointerCount == 2) {
+                        val outcome = twoFingerTracker.onPointerUp(now, density)
+                        if (outcome.shouldRightClick) {
+                            if (outcome.restorePreLandingCursor && !isRelativeTarget()) {
+                                cursorX = downCursorX
+                                cursorY = downCursorY
+                                sendMouseAbs(cursorX, cursorY)
+                                if (isCenteredPanActive()) {
+                                    transformController?.centerOnCursor(cursorX, cursorY)
+                                }
+                                invalidate()
+                            }
+                            sendMouseButton(1u, true)
+                            sendMouseButton(1u, false)
+                            performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
+                            triggerClickPulse()
+                        }
                     }
                 } else if (event.pointerCount == 3 && maxPointerCount == 3) {
-                    if (!threeFingerPanning && now - gestureStartMs <= 260L && twoFingerMaxFocalTravelPx <= 32f * density) {
+                    if (!threeFingerFired &&
+                        !threeFingerPanning &&
+                        now - threeFingerStartMs <= 380L &&
+                        threeFingerTravelPx <= 38f * density
+                    ) {
+                        threeFingerFired = true
                         sendMouseButton(2u, true)
                         sendMouseButton(2u, false)
+                        performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
                         triggerClickPulse()
-                        gestureStartMs = 0L
                     }
                 }
                 // Rebase remaining pointer if lifting primary pointer.
@@ -1264,7 +1245,7 @@ class ReachInputOverlayView(context: Context) : View(context) {
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 val isCancel = event.actionMasked == MotionEvent.ACTION_CANCEL
-                if (twoFingerMode == TwoFingerMode.PINCH_ZOOM) {
+                if (twoFingerTracker.mode == TwoFingerMode.PINCH_ZOOM) {
                     transformController?.snapIfNearReset(if (isCenteredPanActive()) cursorX to cursorY else null)
                 }
                 if (trackpadDragLocked) {
@@ -1286,8 +1267,10 @@ class ReachInputOverlayView(context: Context) : View(context) {
                 }
                 activePointerId = MotionEvent.INVALID_POINTER_ID
                 maxPointerCount = 0
-                twoFingerMode = TwoFingerMode.UNDECIDED
+                twoFingerTracker.reset()
                 threeFingerPanning = false
+                threeFingerTravelPx = 0f
+                threeFingerFired = false
                 return true
             }
         }
@@ -1337,7 +1320,7 @@ class ReachInputOverlayView(context: Context) : View(context) {
         }
     }
 
-    private fun emitTwoFingerScroll(dxPx: Float, dyPx: Float) {
+    private fun emitTwoFingerScroll(dxPx: Float, dyPx: Float): Boolean {
         // Two-finger drag-to-scroll in WHEEL_DELTA units (120 per detent).
         val scrollSign = if (naturalScroll) 1f else -1f
         scrollAccumX += (dxPx / density) * 4.0f * scrollSign
@@ -1348,7 +1331,9 @@ class ReachInputOverlayView(context: Context) : View(context) {
             scrollAccumX -= sendX
             scrollAccumY -= sendY
             sendMouseScroll(sendX, sendY)
+            return true
         }
+        return false
     }
 
     private fun handleDirectTouch(event: MotionEvent): Boolean {
@@ -1356,8 +1341,10 @@ class ReachInputOverlayView(context: Context) : View(context) {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 activePointerId = event.getPointerId(0)
+                gestureStartMs = now
                 maxPointerCount = 1
-                twoFingerMode = TwoFingerMode.UNDECIDED
+                maxTravelPx = 0f
+                twoFingerTracker.reset()
                 downX = event.x
                 downY = event.y
                 directDragging = false
@@ -1393,7 +1380,9 @@ class ReachInputOverlayView(context: Context) : View(context) {
                 if (idx >= 0 && !directRightClicked && maxPointerCount == 1) {
                     val x = event.getX(idx)
                     val y = event.getY(idx)
-                    if (!directDragging && hypot(x - downX, y - downY) > touchSlopPx) {
+                    val travel = hypot(x - downX, y - downY)
+                    maxTravelPx = max(maxTravelPx, travel)
+                    if (!directDragging && travel > touchSlopPx) {
                         cancelDirectLongPress()
                         directDragging = true
                         val (dxNorm, dyNorm) = viewCoordsToNormalized(downX, downY)
@@ -1410,14 +1399,31 @@ class ReachInputOverlayView(context: Context) : View(context) {
                 return true
             }
             MotionEvent.ACTION_POINTER_UP -> {
-                if (event.pointerCount == 2 && twoFingerMode == TwoFingerMode.PINCH_ZOOM) {
-                    transformController?.snapIfNearReset()
+                if (event.pointerCount == 2) {
+                    if (twoFingerTracker.mode == TwoFingerMode.PINCH_ZOOM) {
+                        transformController?.snapIfNearReset()
+                    }
+                    if (maxPointerCount == 2) {
+                        val outcome = twoFingerTracker.onPointerUp(now, density)
+                        if (outcome.shouldRightClick) {
+                            val (tx, ty) = twoFingerTracker.chooseDirectTapTarget(downX, downY, density)
+                            val (nx, ny) = viewCoordsToNormalized(tx, ty)
+                            cursorX = nx
+                            cursorY = ny
+                            sendMouseAbs(nx, ny)
+                            sendMouseButton(1u, true)
+                            sendMouseButton(1u, false)
+                            performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
+                            triggerClickPulse()
+                            directRightClicked = true
+                        }
+                    }
                 }
                 return true
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 cancelDirectLongPress()
-                if (twoFingerMode == TwoFingerMode.PINCH_ZOOM) {
+                if (twoFingerTracker.mode == TwoFingerMode.PINCH_ZOOM) {
                     transformController?.snapIfNearReset()
                 }
                 val isCancel = event.actionMasked == MotionEvent.ACTION_CANCEL
@@ -1435,7 +1441,7 @@ class ReachInputOverlayView(context: Context) : View(context) {
                 }
                 activePointerId = MotionEvent.INVALID_POINTER_ID
                 maxPointerCount = 0
-                twoFingerMode = TwoFingerMode.UNDECIDED
+                twoFingerTracker.reset()
                 return true
             }
         }

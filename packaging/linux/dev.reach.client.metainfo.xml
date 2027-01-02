@@ -22,6 +22,11 @@
     <binary>reach</binary>
   </provides>
   <releases>
+    <release version="0.12.5" date="2027-01-01">
+      <description>
+        <p>Patch release v0.12.5 making Android two-finger tap for right-click much more forgiving across both Trackpad and Direct Touch modes: extracts TwoFingerGestureTracker with raised pinch/scroll engagement thresholds and a 420ms tap window, falls back to right-click when lift-peel jitter never emitted scroll/pan or meaningful zoom, restores tiny pre-landing cursor drift on staggered trackpad touchdown, adds two-finger tap right-click (with hold-and-tap target selection) to Direct Touch mode, and adds subtle context-click haptic feedback.</p>
+      </description>
+    </release>
     <release version="0.12.4" date="2027-01-01">
       <description>
         <p>Patch release v0.12.4 adding full Android swipe/glide keyboard support (Gboard Glide Typing, Samsung Keyboard Swipe, SwiftKey Flow): adds InputMethodManager.updateSelection notifications and fixed endBatchEdit nesting, implements Android 14+ (API 34) InputConnection.replaceText for swipe candidate swaps and undo, supports tail selections and swipe-backspace whole-word deletion, fixes SurroundingText slice offsets and EditorInfo initial surrounding text/caps/multiline flags, and mirrors printable KeyEvents such as space into RemoteImeTextBridge for reliable auto-spacing.</p>
